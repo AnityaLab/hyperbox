@@ -11,13 +11,15 @@ use mail_parser::{
 };
 
 use crate::automated::{automated, list_post};
+use crate::rfc2047::merge_encoded_words;
 use crate::snippet::snippet;
 
 /// Read a server draft for editing, including private recipients and decoded attachment bytes.
 pub fn parse_draft(raw: &[u8]) -> Result<hyperbox_core::contract::model::Draft> {
     use hyperbox_core::contract::model::{Draft, DraftAttachment};
+    let normalized = merge_encoded_words(raw);
     let m = MessageParser::default()
-        .parse(raw)
+        .parse(&normalized)
         .filter(|m| !m.parts.is_empty())
         .ok_or_else(|| Error::Parse("Could not read this draft.".into()))?;
     let attachments = attachment_ids(&m)
@@ -71,8 +73,9 @@ pub fn parse(
     remote_id: &str,
     received: Option<Timestamp>,
 ) -> Result<(MessageMeta, MessageBody)> {
+    let normalized = merge_encoded_words(raw);
     let message = MessageParser::default()
-        .parse(raw)
+        .parse(&normalized)
         .filter(|message| !message.parts.is_empty())
         .ok_or_else(|| Error::Parse(format!("{remote_id}: no message headers")))?;
     let headers: Vec<(&str, &str)> = message.headers_raw().collect();
