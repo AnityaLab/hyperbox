@@ -223,6 +223,7 @@ fn main() {
         };
         builder
             .qt_module("Quick")
+            .qt_module("QuickTemplates2")
             .qt_module("Pdf")
             .files([
                 "src/account_setup.rs",
@@ -261,6 +262,7 @@ fn main() {
                 "src/thread_reader.rs",
                 "src/tray.rs",
                 "src/wheel.rs",
+                "src/hidden_popups.rs",
                 "src/qml_dev.rs",
             ])
             .cpp_file("cpp/instance.cpp")
@@ -269,6 +271,7 @@ fn main() {
             .cpp_file("cpp/diagnostics.cpp")
             .cpp_file("cpp/memory.cpp")
             .cpp_file("cpp/wheel.cpp")
+            .cpp_file("cpp/hidden_popups.cpp")
             .cpp_file("cpp/qml_dev.cpp")
             .cpp_file("cpp/clipboard_file.cpp")
             .cpp_file("cpp/attachment_cache.cpp")
@@ -287,10 +290,21 @@ fn main() {
                 if wayland {
                     cc.define("HYPERBOX_QT_WAYLAND", None);
                 }
-                for module in ["QtCore", "QtGui", "QtWaylandClient", "QtWaylandGlobal"] {
+                // QtQml, QtQuick and QtQuickTemplates2: the popups in hidden_popups.cpp.
+                for module in [
+                    "QtCore",
+                    "QtGui",
+                    "QtQml",
+                    "QtQuick",
+                    "QtQuickTemplates2",
+                    "QtWaylandClient",
+                    "QtWaylandGlobal",
+                ] {
                     let private = qt.private(module);
                     cc.include(private.join(module));
                     cc.include(private);
+                    // A private header names its module's public headers without the folder.
+                    cc.include(qt.public(module));
                 }
             })
             .build();
@@ -332,6 +346,15 @@ impl QtHeaders {
             }
         }
         panic!("qmake not found: set QMAKE")
+    }
+
+    /// The public headers of `module`: under the header root, or in the module's framework on macOS.
+    fn public(&self, module: &str) -> PathBuf {
+        let plain = self.headers.join(module);
+        if plain.is_dir() {
+            return plain;
+        }
+        self.libs.join(format!("{module}.framework/Headers"))
     }
 
     /// The private headers of `module` (`<module>/<version>/`): under the header root, or in the
