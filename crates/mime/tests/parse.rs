@@ -423,3 +423,49 @@ fn rfc2047_split_utf8_characters_across_adjacent_words_decode_cleanly() {
     let (meta, _) = parse(win1253, AccountId(7), "1:46", None).unwrap();
     assert_eq!(meta.subject, "Ενημέρωση");
 }
+
+#[test]
+fn rfc2047_split_utf8_characters_in_part_headers_and_attached_messages() {
+    // `β` (0xCE 0xB2) split across two encoded words in `filename=`, `name=`, and an attached
+    // message's Subject, while identical encoded-word text in a text/plain part body stays literal.
+    let raw = concat!(
+        "From: Lina <lina@example.com>\r\n",
+        "Subject: Files\r\n",
+        "Content-Type: multipart/mixed; boundary=\"outer\"\r\n",
+        "\r\n",
+        "--outer\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Literal =?utf-8?Q?=CE=B1=CE?= =?utf-8?Q?=B2?=\r\n",
+        "--outer\r\n",
+        "Content-Type: application/pdf\r\n",
+        "Content-Disposition: attachment;\r\n",
+        " filename=\"=?utf-8?Q?=CE=B1=CE?= =?utf-8?Q?=B2.pdf?=\"\r\n",
+        "\r\n",
+        "%PDF-1.4\r\n",
+        "--outer\r\n",
+        "Content-Type: text/plain;\r\n",
+        " name=\"=?utf-8?Q?=CE=B1=CE?=\r\n",
+        " =?utf-8?Q?=B2.txt?=\"\r\n",
+        "\r\n",
+        "Notes\r\n",
+        "--outer\r\n",
+        "Content-Type: message/rfc822\r\n",
+        "Content-Disposition: attachment\r\n",
+        "\r\n",
+        "From: Karim <karim@example.com>\r\n",
+        "Subject: =?utf-8?Q?=CE=B1=CE?= =?utf-8?Q?=B2?=\r\n",
+        "\r\n",
+        "Inner body\r\n",
+        "--outer--\r\n",
+    )
+    .as_bytes();
+
+    let (meta, body) = parse(raw, AccountId(7), "1:47", None).unwrap();
+    assert_eq!(
+        body.text.as_deref().map(str::trim),
+        Some("Literal =?utf-8?Q?=CE=B1=CE?= =?utf-8?Q?=B2?=")
+    );
+    let names: Vec<_> = meta.attachments.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["αβ.pdf", "αβ.txt", "αβ.eml"]);
+}

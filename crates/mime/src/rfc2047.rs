@@ -1,4 +1,4 @@
-//! Merges adjacent RFC 2047 encoded-words of the same charset in the top-level header block
+//! Merges adjacent RFC 2047 encoded-words of the same charset in message and MIME part headers
 //! before `mail-parser` decodes them.
 //!
 //! `mail-parser` decodes each encoded-word into a `String` on its own. Some mailers (such as
@@ -7,54 +7,57 @@
 //! encoded-words (`...=CF?= =?utf-8?Q?=84...`). Decoding each word separately turns the split
 //! character into U+FFFD replacement characters. Joining the raw decoded bytes of adjacent
 //! same-charset encoded-words into one `B`-encoded word preserves every multi-byte character
-//! across the boundary while keeping non-adjacent words and differing charsets untouched.
+//! across the boundary while keeping bodies, non-adjacent words, and differing charsets untouched.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
-/// Returns `raw` with adjacent same-charset RFC 2047 encoded-words in the top-level header block
-/// merged into one `B`-encoded word. Borrows `raw` with no allocation when nothing needs merging.
+/// Maximum MIME container nesting depth walked when collecting part and attached-message headers.
+const MAX_MIME_DEPTH: usize = 32;
+
+/// Returns `raw` with adjacent same-charset RFC 2047 encoded-words in the top-level header block,
+/// every MIME part header block, and attached `message/rfc822` / `message/global` headers merged
+/// into one `B`-encoded word. Borrows `raw` with no allocation when nothing needs merging.
 pub(crate) fn merge_encoded_words(raw: &[u8]) -> Cow<'_, [u8]> {
-    let header_end = header_block_end(raw);
-    let header = &raw[..header_end];
+    if find_encoded_start(raw).is_none() {
+        return Cow::Borrowed(raw);
+    }
+
     let mut out: Option<Vec<u8>> = None;
     let mut copied = 0;
-    let mut i = 0;
+    // DFS pre-order with children pushed in reverse visits every header block in strictly
+    // increasing, non-overlapping byte order.
+    let mut stack = vec![(0..raw.len(), false, 0usize)];
 
-    while let Some(rel) = find_encoded_start(&header[i..]) {
-        let start = i + rel;
-        let Some(first) = parse_word(&header[start..]) else {
-            i = start + 2;
+    while let Some((range, default_message, depth)) = stack.pop() {
+        let (header_end, body_start) = split_header_and_body(raw, range.clone());
+        if range.start < header_end {
+            merge_block(raw, range.start, header_end, &mut out, &mut copied);
+        }
+        if body_start >= range.end
+            || depth >= MAX_MIME_DEPTH
+            || find_encoded_start(&raw[body_start..range.end]).is_none()
+        {
             continue;
-        };
-        let mut end = start + first.len;
-        let mut combined = first.bytes;
-        let mut merged = 1usize;
-
-        loop {
-            let ws = skip_fws(&header[end..]);
-            let next_start = end + ws;
-            let Some(next) = parse_word(&header[next_start..]) else {
-                break;
-            };
-            if !next.base_charset.eq_ignore_ascii_case(first.base_charset) {
-                break;
+        }
+        let header = &raw[range.start..header_end];
+        match content_kind(header, default_message) {
+            ContentKind::Multipart {
+                boundary,
+                is_digest,
+            } => {
+                let parts = split_multipart_parts(raw, body_start..range.end, &boundary);
+                for child in parts.into_iter().rev() {
+                    stack.push((child, is_digest, depth + 1));
+                }
             }
-            combined.extend_from_slice(&next.bytes);
-            end = next_start + next.len;
-            merged += 1;
+            ContentKind::Message => {
+                if !has_encoded_transfer(header) {
+                    stack.push((body_start..range.end, false, depth + 1));
+                }
+            }
+            ContentKind::Other => {}
         }
-
-        if merged >= 2 {
-            let buf = out.get_or_insert_with(|| Vec::with_capacity(raw.len()));
-            buf.extend_from_slice(&raw[copied..start]);
-            buf.extend_from_slice(b"=?");
-            buf.extend_from_slice(first.charset);
-            buf.extend_from_slice(b"?B?");
-            encode_base64(&combined, buf);
-            buf.extend_from_slice(b"?=");
-            copied = end;
-        }
-        i = end;
     }
 
     match out {
@@ -66,22 +69,339 @@ pub(crate) fn merge_encoded_words(raw: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Byte offset where the top-level RFC 5322 header block ends (at the first blank line, or
-/// `raw.len()` for header-only inputs).
-fn header_block_end(raw: &[u8]) -> usize {
-    let mut start = 0;
-    while start < raw.len() {
-        let end = raw[start..]
+fn merge_block(
+    raw: &[u8],
+    block_start: usize,
+    block_end: usize,
+    out: &mut Option<Vec<u8>>,
+    copied: &mut usize,
+) {
+    let header = &raw[block_start..block_end];
+    let mut cursor = LineCursor::new();
+    let mut i = 0;
+
+    while let Some(rel) = find_encoded_start(&header[i..]) {
+        let start = i + rel;
+        let first = match cursor.parse_word(header, start) {
+            WordResult::Word(w) => w,
+            WordResult::NoCloseOnLine => {
+                i = cursor.line_end;
+                continue;
+            }
+            WordResult::Invalid => {
+                i = start + 2;
+                continue;
+            }
+        };
+        let mut end = start + first.len;
+        let mut combined = first.bytes;
+        let mut merged = 1usize;
+
+        loop {
+            let ws = skip_fws(&header[end..]);
+            let next_start = end + ws;
+            let WordResult::Word(next) = cursor.parse_word(header, next_start) else {
+                break;
+            };
+            if !next.base_charset.eq_ignore_ascii_case(first.base_charset) {
+                break;
+            }
+            combined.extend_from_slice(&next.bytes);
+            end = next_start + next.len;
+            merged += 1;
+        }
+
+        if merged >= 2 {
+            let abs_start = block_start + start;
+            let abs_end = block_start + end;
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(raw.len()));
+            buf.extend_from_slice(&raw[*copied..abs_start]);
+            buf.extend_from_slice(b"=?");
+            buf.extend_from_slice(first.charset);
+            buf.extend_from_slice(b"?B?");
+            encode_base64(&combined, buf);
+            buf.extend_from_slice(b"?=");
+            *copied = abs_end;
+        }
+        i = end;
+    }
+}
+
+/// Returns `(header_end, body_start)` inside `range`. `header_end` is the offset of the blank
+/// line ending the header block (or `range.end` when there is none); `body_start` is the first
+/// byte after that blank line.
+fn split_header_and_body(raw: &[u8], range: Range<usize>) -> (usize, usize) {
+    let mut start = range.start;
+    while start < range.end {
+        let end = raw[start..range.end]
             .iter()
             .position(|&b| b == b'\n')
-            .map_or(raw.len(), |n| start + n + 1);
+            .map_or(range.end, |n| start + n + 1);
         let line = &raw[start..end];
         if line == b"\r\n" || line == b"\n" {
-            return start;
+            return (start, end);
         }
         start = end;
     }
-    raw.len()
+    (range.end, range.end)
+}
+
+enum ContentKind {
+    Multipart { boundary: Vec<u8>, is_digest: bool },
+    Message,
+    Other,
+}
+
+fn header_value<'a>(block: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
+    let mut found: Option<&'a [u8]> = None;
+    let mut current: Option<(Range<usize>, Range<usize>)> = None;
+    let mut pos = 0;
+
+    while pos < block.len() {
+        let end = block[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(block.len(), |n| pos + n + 1);
+        let line = &block[pos..end];
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if let Some((_, value)) = current.as_mut() {
+                value.end = end;
+            }
+        } else {
+            if let Some((name, value)) = current.take()
+                && block[name].trim_ascii().eq_ignore_ascii_case(wanted)
+            {
+                found = Some(&block[value]);
+            }
+            if let Some(colon) = line.iter().position(|&b| b == b':') {
+                current = Some((pos..pos + colon, pos + colon + 1..end));
+            }
+        }
+        pos = end;
+    }
+    if let Some((name, value)) = current
+        && block[name].trim_ascii().eq_ignore_ascii_case(wanted)
+    {
+        found = Some(&block[value]);
+    }
+    found
+}
+
+fn unfold_value(raw: &[u8]) -> Vec<u8> {
+    raw.iter()
+        .copied()
+        .filter(|&b| b != b'\r' && b != b'\n')
+        .collect()
+}
+
+fn skip_ws_and_comments(val: &[u8], i: &mut usize) {
+    while *i < val.len() {
+        match val[*i] {
+            b' ' | b'\t' => *i += 1,
+            b'(' => {
+                *i += 1;
+                let mut depth = 1usize;
+                while *i < val.len() && depth > 0 {
+                    match val[*i] {
+                        b'\\' => *i = (*i + 2).min(val.len()),
+                        b'(' => {
+                            depth += 1;
+                            *i += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            *i += 1;
+                        }
+                        _ => *i += 1,
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn content_kind(header: &[u8], default_message: bool) -> ContentKind {
+    let Some(raw_ct) = header_value(header, b"Content-Type") else {
+        return if default_message {
+            ContentKind::Message
+        } else {
+            ContentKind::Other
+        };
+    };
+    let val = unfold_value(raw_ct);
+    let mut i = 0;
+    skip_ws_and_comments(&val, &mut i);
+    let ctype_start = i;
+    while i < val.len() && !matches!(val[i], b'/' | b';' | b'(' | b' ' | b'\t') {
+        i += 1;
+    }
+    let ctype = &val[ctype_start..i];
+    skip_ws_and_comments(&val, &mut i);
+    let subtype = if val.get(i) == Some(&b'/') {
+        i += 1;
+        skip_ws_and_comments(&val, &mut i);
+        let sub_start = i;
+        while i < val.len() && !matches!(val[i], b';' | b'(' | b' ' | b'\t') {
+            i += 1;
+        }
+        &val[sub_start..i]
+    } else {
+        b"".as_slice()
+    };
+
+    if ctype.eq_ignore_ascii_case(b"message")
+        && (subtype.eq_ignore_ascii_case(b"rfc822") || subtype.eq_ignore_ascii_case(b"global"))
+    {
+        return ContentKind::Message;
+    }
+    if !ctype.eq_ignore_ascii_case(b"multipart") {
+        return ContentKind::Other;
+    }
+
+    let is_digest = subtype.eq_ignore_ascii_case(b"digest");
+    while i < val.len() {
+        // Advance to the next `;` outside quoted strings and comments.
+        let mut in_quotes = false;
+        while i < val.len() {
+            match val[i] {
+                b'\\' if in_quotes => i = (i + 2).min(val.len()),
+                b'"' => {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+                b'(' if !in_quotes => skip_ws_and_comments(&val, &mut i),
+                b';' if !in_quotes => {
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        skip_ws_and_comments(&val, &mut i);
+        let name_start = i;
+        while i < val.len() && !matches!(val[i], b'=' | b';' | b'(' | b' ' | b'\t') {
+            i += 1;
+        }
+        let param_name = &val[name_start..i];
+        skip_ws_and_comments(&val, &mut i);
+        if val.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        skip_ws_and_comments(&val, &mut i);
+
+        let mut param_value = Vec::new();
+        if val.get(i) == Some(&b'"') {
+            i += 1;
+            while i < val.len() {
+                match val[i] {
+                    b'\\' => {
+                        if let Some(&escaped) = val.get(i + 1) {
+                            param_value.push(escaped);
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    b => {
+                        param_value.push(b);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            let val_start = i;
+            while i < val.len() && !matches!(val[i], b';' | b'(' | b' ' | b'\t') {
+                i += 1;
+            }
+            param_value.extend_from_slice(&val[val_start..i]);
+        }
+
+        if param_name.eq_ignore_ascii_case(b"boundary") && !param_value.is_empty() {
+            return ContentKind::Multipart {
+                boundary: param_value,
+                is_digest,
+            };
+        }
+    }
+
+    ContentKind::Other
+}
+
+fn has_encoded_transfer(header: &[u8]) -> bool {
+    let Some(raw_cte) = header_value(header, b"Content-Transfer-Encoding") else {
+        return false;
+    };
+    let val = unfold_value(raw_cte);
+    let mut i = 0;
+    skip_ws_and_comments(&val, &mut i);
+    let start = i;
+    while i < val.len() && !matches!(val[i], b';' | b'(' | b' ' | b'\t') {
+        i += 1;
+    }
+    let token = &val[start..i];
+    token.eq_ignore_ascii_case(b"base64") || token.eq_ignore_ascii_case(b"quoted-printable")
+}
+
+/// Splits a multipart body range on `--<boundary>` delimiter lines, returning each part's byte
+/// range in document order.
+fn split_multipart_parts(raw: &[u8], body: Range<usize>, boundary: &[u8]) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut part_start: Option<usize> = None;
+    let mut pos = body.start;
+
+    while pos < body.end {
+        let line_end = raw[pos..body.end]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(body.end, |n| pos + n + 1);
+        let mut content_end = line_end;
+        if content_end > pos && raw[content_end - 1] == b'\n' {
+            content_end -= 1;
+        }
+        if content_end > pos && raw[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+
+        let line = &raw[pos..content_end];
+        if let Some(after_dashes) = line.strip_prefix(b"--")
+            && let Some(tail) = after_dashes.strip_prefix(boundary)
+        {
+            let is_close = tail.starts_with(b"--");
+            let is_open = !is_close && tail.iter().all(|&b| b == b' ' || b == b'\t');
+            if is_close || is_open {
+                if let Some(ps) = part_start.take() {
+                    let mut pe = pos;
+                    if pe > ps && raw[pe - 1] == b'\n' {
+                        pe -= 1;
+                    }
+                    if pe > ps && raw[pe - 1] == b'\r' {
+                        pe -= 1;
+                    }
+                    if ps < pe {
+                        parts.push(ps..pe);
+                    }
+                }
+                if is_close {
+                    break;
+                }
+                part_start = Some(line_end);
+            }
+        }
+        pos = line_end;
+    }
+
+    if let Some(ps) = part_start
+        && ps < body.end
+    {
+        parts.push(ps..body.end);
+    }
+    parts
 }
 
 fn find_encoded_start(slice: &[u8]) -> Option<usize> {
@@ -110,52 +430,114 @@ struct Word<'a> {
     len: usize,
 }
 
-fn parse_word(slice: &[u8]) -> Option<Word<'_>> {
-    if !slice.starts_with(b"=?") {
-        return None;
-    }
-    let after_open = &slice[2..];
-    let q1 = after_open.iter().position(|&b| b == b'?')?;
-    let charset = &after_open[..q1];
-    if charset
-        .iter()
-        .any(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return None;
-    }
-    let base_charset = match charset.iter().position(|&b| b == b'*') {
-        Some(star) => &charset[..star],
-        None => charset,
-    };
-    if base_charset.len() < 2 {
-        return None;
+enum WordResult<'a> {
+    Word(Word<'a>),
+    Invalid,
+    NoCloseOnLine,
+}
+
+/// Tracks the current header line bounds and the next `?=` position on that line so repeated
+/// unclosed `=?` sequences stay linear in the header length.
+struct LineCursor {
+    line_end: usize,
+    close_cache: Option<(usize, usize)>,
+}
+
+impl LineCursor {
+    fn new() -> Self {
+        Self {
+            line_end: 0,
+            close_cache: None,
+        }
     }
 
-    let enc_idx = 2 + q1 + 1;
-    let enc = *slice.get(enc_idx)?;
-    if *slice.get(enc_idx + 1)? != b'?' {
-        return None;
-    }
-    let payload_start = enc_idx + 2;
-    let rest = &slice[payload_start..];
-    let close = rest.windows(2).position(|w| w == b"?=")?;
-    let payload = &rest[..close];
-    if payload.iter().any(|&b| b == b'\r' || b == b'\n') {
-        return None;
+    fn ensure_line(&mut self, header: &[u8], pos: usize) {
+        if pos >= self.line_end {
+            self.line_end = pos
+                + header[pos..]
+                    .iter()
+                    .position(|&b| b == b'\r' || b == b'\n')
+                    .unwrap_or(header.len() - pos);
+            self.close_cache = None;
+        }
     }
 
-    let bytes = match enc {
-        b'Q' | b'q' => decode_q(payload)?,
-        b'B' | b'b' => decode_b(payload)?,
-        _ => return None,
-    };
+    fn next_close(&mut self, header: &[u8], from: usize) -> Option<usize> {
+        if let Some((searched_from, close_pos)) = self.close_cache
+            && from >= searched_from
+        {
+            if close_pos == self.line_end {
+                return None;
+            }
+            if close_pos >= from {
+                return Some(close_pos);
+            }
+        }
+        let close_pos = header[from..self.line_end]
+            .windows(2)
+            .position(|w| w == b"?=")
+            .map_or(self.line_end, |rel| from + rel);
+        self.close_cache = Some((from, close_pos));
+        (close_pos < self.line_end).then_some(close_pos)
+    }
 
-    Some(Word {
-        charset,
-        base_charset,
-        bytes,
-        len: payload_start + close + 2,
-    })
+    fn parse_word<'a>(&mut self, header: &'a [u8], start: usize) -> WordResult<'a> {
+        self.ensure_line(header, start);
+        let line = &header[start..self.line_end];
+        if !line.starts_with(b"=?") {
+            return WordResult::Invalid;
+        }
+        let after_open = &line[2..];
+        let Some(q1) = after_open
+            .iter()
+            .position(|&b| matches!(b, b'?' | b'=' | b' ' | b'\t'))
+        else {
+            return WordResult::Invalid;
+        };
+        if after_open[q1] != b'?' {
+            return WordResult::Invalid;
+        }
+        let charset = &after_open[..q1];
+        let base_charset = match charset.iter().position(|&b| b == b'*') {
+            Some(star) => &charset[..star],
+            None => charset,
+        };
+        if base_charset.len() < 2 {
+            return WordResult::Invalid;
+        }
+
+        let enc_idx = 2 + q1 + 1;
+        let Some(&enc) = line.get(enc_idx) else {
+            return WordResult::Invalid;
+        };
+        if line.get(enc_idx + 1) != Some(&b'?') {
+            return WordResult::Invalid;
+        }
+        let payload_start = start + enc_idx + 2;
+        let Some(close_pos) = self.next_close(header, payload_start) else {
+            return WordResult::NoCloseOnLine;
+        };
+        let payload = &header[payload_start..close_pos];
+
+        let bytes = match enc {
+            b'Q' | b'q' => match decode_q(payload) {
+                Some(b) => b,
+                None => return WordResult::Invalid,
+            },
+            b'B' | b'b' => match decode_b(payload) {
+                Some(b) => b,
+                None => return WordResult::Invalid,
+            },
+            _ => return WordResult::Invalid,
+        };
+
+        WordResult::Word(Word {
+            charset,
+            base_charset,
+            bytes,
+            len: (close_pos - start) + 2,
+        })
+    }
 }
 
 fn decode_q(payload: &[u8]) -> Option<Vec<u8>> {
@@ -234,15 +616,15 @@ fn b64_val(b: u8) -> Option<u8> {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn encode_base64(input: &[u8], out: &mut Vec<u8>) {
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
         out.push(B64_ALPHABET[((n >> 18) & 0x3f) as usize]);
         out.push(B64_ALPHABET[((n >> 12) & 0x3f) as usize]);
         out.push(B64_ALPHABET[((n >> 6) & 0x3f) as usize]);
         out.push(B64_ALPHABET[(n & 0x3f) as usize]);
     }
-    match chunks.remainder() {
+    match remainder {
         [a] => {
             let n = u32::from(*a) << 16;
             out.push(B64_ALPHABET[((n >> 18) & 0x3f) as usize]);
@@ -263,6 +645,8 @@ fn encode_base64(input: &[u8], out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -284,8 +668,59 @@ mod tests {
     }
 
     #[test]
+    fn leaves_multipart_and_attached_message_bodies_alone() {
+        let raw = concat!(
+            "From: Lina <lina@example.com>\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "Preamble =?utf-8?Q?x?= =?utf-8?Q?y?=\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "=?utf-8?Q?x?= =?utf-8?Q?y?=\r\n",
+            "--m\r\n",
+            "Content-Type: message/rfc822\r\n",
+            "\r\n",
+            "Subject: Plain\r\n",
+            "\r\n",
+            "=?utf-8?Q?x?= =?utf-8?Q?y?=\r\n",
+            "--m--\r\n",
+        )
+        .as_bytes();
+        assert!(matches!(merge_encoded_words(raw), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn unclosed_256kb_header_stays_linear() {
+        for (pattern, suffix) in [
+            (b"=?utf-8?Q?x".as_slice(), b"".as_slice()),
+            (b"=?utf-8?Q?x ".as_slice(), b"".as_slice()),
+            (b"=?utf-8?Q?x\r\n ".as_slice(), b"".as_slice()),
+            (b"=?utf-8?B?YWJj ".as_slice(), b"".as_slice()),
+            (b"=?utf-8?Q?x ".as_slice(), b"?=".as_slice()),
+        ] {
+            let mut raw = Vec::with_capacity(264 * 1024);
+            raw.extend_from_slice(b"Subject: ");
+            while raw.len() < 256 * 1024 {
+                raw.extend_from_slice(pattern);
+            }
+            raw.extend_from_slice(suffix);
+            raw.extend_from_slice(b"\r\n\r\nBody\r\n");
+
+            let start = Instant::now();
+            let merged = merge_encoded_words(&raw);
+            let elapsed = start.elapsed();
+            assert!(matches!(merged, Cow::Borrowed(_)));
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "256 KB open-word header took {elapsed:?} for pattern {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
     fn survives_garbage_inputs() {
-        let alphabet = b"=?utf-8QB09AFaf+/ \t\r\n*:_x\xcf\x84";
+        let alphabet = b"=?utf-8QB09AFaf+/ \t\r\n*:_x\xcf\x84-;\"()";
         let mut state: u64 = 0x517C_C1B7_2722_0A95;
         let mut next = || {
             state ^= state << 13;

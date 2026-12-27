@@ -274,7 +274,8 @@ pub struct ContentPart {
 /// images by the ids they had in the original.
 pub fn content_parts(raw: &[u8]) -> Vec<ContentPart> {
     let mut found = Vec::new();
-    if let Some(message) = MessageParser::default().parse(raw) {
+    let normalized = merge_encoded_words(raw);
+    if let Some(message) = MessageParser::default().parse(&normalized) {
         collect_content_parts(&message, &mut found);
     }
     found
