@@ -75,7 +75,9 @@ Item {
         steps: [
             { what: "the first thread is open", until: () => shell.thread !== null },
             ...[].concat(...test.cases.map(c => [
-                { what: c.name + ": a new message", until: () => !compose.toast.visible, then: () => compose.newMessage() },
+                // Without a window manager, as in xvfb, no window gets the focus when the compose window hides.
+                { what: c.name + ": the focus goes back", then: () => test.Window.window.requestActivate() },
+                { what: c.name + ": a new message", until: () => test.Window.window.active && !compose.toast.visible, then: () => compose.newMessage() },
                 { what: c.name + ": a compose window", until: () => compose.sheet.opened, then: () => events.keyClick(Qt.Key_Return, Qt.ControlModifier | Qt.ShiftModifier, -1) },
                 { what: c.name + ": it opens", until: () => compose.windows.length === 1 && test.win.active && test.popups() === 0, then: () => {
                     test.closings = 0

@@ -5,6 +5,7 @@
 #include <QtCore/QPointer>
 #include <QtGui/QGuiApplication>
 #include <QtQuick/QQuickWindow>
+// The private headers below: checked with Qt 6.12.0.
 #include <QtQuick/private/qquickanimation_p.h>
 #include <QtQuick/private/qquickanimator_p.h>
 #include <QtQuick/private/qquicktransition_p.h>
