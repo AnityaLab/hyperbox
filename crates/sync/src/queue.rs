@@ -708,21 +708,26 @@ impl Queue {
     /// The send time (ms) of the Account's next queued Outbox Message.
     #[cfg(test)]
     pub fn next_due(&self, account: AccountId) -> Result<Option<i64>> {
-        self.next_due_synced(account, i64::MAX)
+        self.next_due_synced(account, i64::MAX, i64::MAX)
     }
 
-    /// The next send time of the Account's Outbox, without the Messages that its reply watches
-    /// hold: someone replied first, or the Account has not synced since their time (`synced`,
+    /// The next send time of the Account's Outbox, without the Messages that may not leave at
+    /// `now`: someone replied first, or the Account has not synced since their time (`synced`,
     /// ms; [`crate::replies`]).
-    pub fn next_due_synced(&self, account: AccountId, synced: i64) -> Result<Option<i64>> {
+    pub fn next_due_synced(
+        &self,
+        account: AccountId,
+        now: i64,
+        synced: i64,
+    ) -> Result<Option<i64>> {
         self.conn
             .query_row(
                 &format!(
                     "SELECT min(send_at) FROM outbox WHERE account = ?1 AND state = 'queued'
                      AND held_ms IS NULL AND NOT {}",
-                    crate::replies::held_sql("?2")
+                    crate::replies::held_sql("?3", "?2")
                 ),
-                params![account.0, synced],
+                params![account.0, now, synced],
                 |r| r.get(0),
             )
             .db()
@@ -751,7 +756,7 @@ impl Queue {
                          AND send_at <= ?2 AND NOT {}
                      ORDER BY send_at, id LIMIT 1)
                  RETURNING id, message_id, provider_thread, reply",
-                    crate::replies::held_sql("?3")
+                    crate::replies::held_sql("?3", "?2")
                 ),
                 params![account.0, now, synced],
                 |r| {
