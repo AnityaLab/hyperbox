@@ -126,6 +126,19 @@ impl Queue {
         tx.commit().db()
     }
 
+    /// The Account's jobs that are still `sending` go again. For the start of a batch: the
+    /// Account sends one job at a time, so nothing waits for the answer of such a job. Its batch
+    /// was cut before the end of the job was saved.
+    pub fn requeue_cut_jobs(&self, account: AccountId) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE actions SET state = 'queued' WHERE account = ? AND state = 'sending'",
+                [account.0],
+            )
+            .db()
+            .map(drop)
+    }
+
     /// The Account's oldest job that may go at `now_ms` (module doc), now `sending`.
     pub fn claim_job(&mut self, account: AccountId, now_ms: i64) -> Result<Option<Queued>> {
         let row = self

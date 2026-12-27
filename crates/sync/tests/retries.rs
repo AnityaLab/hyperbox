@@ -307,3 +307,43 @@ async fn a_restart_while_a_job_waits_keeps_its_count() {
     }
     assert!(failed);
 }
+
+/// The queue file cannot take the end of an archive (a full disk) after the server answered:
+/// the archive goes again once the file can be written, and so does the change behind it. Both
+/// do not wait for a restart.
+#[tokio::test(start_paused = true)]
+async fn a_change_whose_end_was_not_saved_goes_again_without_a_restart() {
+    let fake = Fake::new(gmail_folders());
+    fake.page(vec![inbox(1)], "c1", false);
+    let t = setup(gmail_account(), fake.clone()).await;
+    t.start();
+    run_for(1).await;
+    let queue = rusqlite::Connection::open(t.dir.path().join("queue.sqlite3")).unwrap();
+    queue
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE DELETE ON actions
+             BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END",
+        )
+        .unwrap();
+    archive_message(&t, 1).await;
+    run_for(1).await;
+    assert_eq!(fake.script().applied, [archive("m1")]);
+    assert!(matches!(
+        t.engine.account_state(t.account),
+        Some(AccountState::Failed(Error::Storage(_)))
+    ));
+
+    queue.execute_batch("DROP TRIGGER full").unwrap();
+    let change = FlagChanges {
+        starred: Some(true),
+        ..FlagChanges::default()
+    };
+    let id = t.message_id(1).await;
+    t.engine.set_flags(id, change).await.unwrap();
+    t.engine.wake(t.account);
+    run_for(ALL_TRIES).await;
+    assert_eq!(
+        fake.script().applied,
+        [archive("m1"), archive("m1"), star("m1")]
+    );
+}

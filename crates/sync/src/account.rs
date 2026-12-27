@@ -492,6 +492,9 @@ impl Worker {
     /// - any other error: the job is dropped and reported.
     async fn flush_queue(&self) -> Result<()> {
         let account = self.account;
+        self.db
+            .call(move |s| s.queue.requeue_cut_jobs(account))
+            .await?;
         let mut server_failed = false;
         loop {
             let now = self.clock.now_ms();
