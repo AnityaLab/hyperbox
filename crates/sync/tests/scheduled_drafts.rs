@@ -7,7 +7,9 @@ use hyperbox_conformance::mail::*;
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{Address, Draft, Flags, FolderRole};
 use hyperbox_core::contract::source::{Change, RemoteMessage};
-use hyperbox_sync::{EditorDraft, Event, OutboxId, OutboxState, Watch};
+use hyperbox_sync::{
+    DEFAULT_UNDO_WINDOW, EditorDraft, Engine, Event, OutboxId, OutboxState, Watch,
+};
 
 const HOUR: u64 = 3600;
 const KEY: &str = "44444444-1234-4123-8123-444444444444";
@@ -250,4 +252,112 @@ async fn a_send_without_a_time_waits_for_no_sync() {
     send(&t, false).await;
     run_for(20).await;
     assert_eq!((sent(&t), t.fake.calls("sync").len()), (1, syncs));
+}
+
+/// From here no sync works. Sending still does.
+fn no_sync(t: &Setup) {
+    let failure = || Err(Error::Offline("the connection broke".into()));
+    t.fake.script().pages.extend((0..10_000).map(|_| failure()));
+}
+
+/// A person who presses Send does not wait for a sync.
+#[tokio::test(start_paused = true)]
+async fn a_retry_of_a_refused_message_leaves_while_no_sync_works() {
+    let t = online().await;
+    saved(&t).await;
+    let refused = Err(Error::Rejected("not now".into()));
+    t.fake.script().send_answers.push_back(refused);
+    let id = send(&t, false).await;
+    run_for(20).await;
+    assert!(matches!(outbox(&t).await[..], [OutboxState::Failed(_)]));
+    no_sync(&t);
+    run_for(300).await;
+    let before = sent(&t);
+    t.engine.send_now(id).await.unwrap();
+    run_for(60).await;
+    assert_eq!((sent(&t) - before, outbox(&t).await), (1, vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_now_on_a_scheduled_message_leaves_while_no_sync_works() {
+    let t = online().await;
+    saved(&t).await;
+    let id = send(&t, true).await;
+    no_sync(&t);
+    run_for(300).await;
+    assert_eq!(sent(&t), 0, "before its time");
+    t.engine.send_now(id).await.unwrap();
+    run_for(60).await;
+    assert_eq!((sent(&t), outbox(&t).await), (1, vec![]));
+}
+
+/// The quit question holds the undo window of a send that just started. A message for later stays.
+#[tokio::test(start_paused = true)]
+async fn send_now_and_quit_leaves_while_no_sync_works() {
+    let t = online().await;
+    saved(&t).await;
+    no_sync(&t);
+    let id = send(&t, false).await;
+    t.engine.set_undo_held(id, true).await.unwrap();
+    run_for(120).await;
+    assert_eq!((sent(&t), outbox(&t).await), (0, vec![OutboxState::Queued]));
+    t.engine.send_all_queued_now().await.unwrap();
+    run_for(60).await;
+    assert_eq!((sent(&t), outbox(&t).await), (1, vec![]));
+}
+
+/// The last sync that worked said that the draft is gone: Hyperbox asks once, also when no sync
+/// works now.
+#[tokio::test(start_paused = true)]
+async fn send_now_is_held_once_when_the_draft_is_known_to_be_gone() {
+    let t = online().await;
+    saved(&t).await;
+    let id = send(&t, true).await;
+    let remote_id = "remote-1".into();
+    t.fake
+        .page(vec![Change::Deleted { remote_id }], "gone", false);
+    t.engine.wake(t.account);
+    run_for(2).await;
+    no_sync(&t);
+    t.engine.send_now(id).await.unwrap();
+    run_for(60).await;
+    let held = vec![OutboxState::Failed(HELD.into())];
+    assert_eq!((sent(&t), outbox(&t).await), (0, held));
+    t.engine.send_now(id).await.unwrap();
+    run_for(60).await;
+    assert_eq!((sent(&t), outbox(&t).await), (1, vec![]));
+}
+
+/// A send that gets a time while it can be undone is scheduled from then on.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_gets_a_time_waits_for_a_sync() {
+    let t = online().await;
+    saved(&t).await;
+    let id = send(&t, false).await;
+    let at = t.engine.outbox().await.unwrap()[0].send_at + HOUR as i64;
+    t.engine.reschedule(id, at).await.unwrap();
+    no_sync(&t);
+    run_for(3 * HOUR).await;
+    assert_eq!((sent(&t), outbox(&t).await), (0, vec![OutboxState::Queued]));
+}
+
+/// An older Hyperbox saved the message, and its queue file does not say that a person chose a time.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_an_older_version_scheduled_waits_for_a_sync() {
+    let t = online().await;
+    saved(&t).await;
+    send(&t, true).await;
+    let file = t.dir.path().join("queue.sqlite3");
+    let queue = rusqlite::Connection::open(&file).unwrap();
+    queue.execute_batch("DROP TABLE scheduled").unwrap();
+    drop(queue);
+    let store = Box::new(hyperbox_store::SqliteStore::in_memory().unwrap());
+    drop(
+        Engine::open(store, &file, DEFAULT_UNDO_WINDOW)
+            .await
+            .unwrap(),
+    );
+    no_sync(&t);
+    run_for(3 * HOUR).await;
+    assert_eq!((sent(&t), outbox(&t).await), (0, vec![OutboxState::Queued]));
 }

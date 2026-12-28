@@ -306,6 +306,7 @@ impl Queue {
         // A cache that any version may lack or ignore: no version, so an older Hyperbox still
         // opens the file.
         tx.execute_batch(crate::sent_bodies::SCHEMA).db()?;
+        tx.execute_batch(crate::sent_elsewhere::SCHEMA).db()?;
         tx.execute(
             "UPDATE outbox SET state = 'failed', error = ?, submitting = 0 WHERE state = 'sending' AND submitting",
             [Error::SendUnconfirmed.to_string()],
@@ -493,6 +494,9 @@ impl Queue {
             !new.undo_window,
         );
         let id = insert_outbox(&tx, new)?;
+        if scheduled {
+            crate::sent_elsewhere::schedule(&tx, id, true)?;
+        }
         if let Some(watch) = watch {
             crate::replies::insert(
                 &tx,
@@ -630,6 +634,7 @@ impl Queue {
             .db()?;
         if let Some(account) = account {
             crate::replies::release(&self.conn, id)?;
+            crate::sent_elsewhere::schedule(&self.conn, id, false)?;
             return Ok(AccountId(account));
         }
         if self
@@ -646,8 +651,15 @@ impl Queue {
     }
 
     /// Bulk send may only expedite rows that are still queued when this statement runs. A
-    /// scheduled Message keeps its time.
+    /// scheduled Message keeps its time until that comes.
     pub fn send_all_queued_now(&self, now: i64) -> Result<HashSet<AccountId>> {
+        self.conn
+            .execute(
+                "DELETE FROM scheduled WHERE outbox IN
+                     (SELECT id FROM outbox WHERE state = 'queued' AND send_at <= ?)",
+                [now],
+            )
+            .db()?;
         self.conn
             .prepare_cached(
                 "UPDATE outbox SET send_at = ?1, undo_window = 0, held_ms = NULL
@@ -674,6 +686,7 @@ impl Queue {
             .optional()
             .db()?;
         if let Some(account) = account {
+            crate::sent_elsewhere::schedule(&self.conn, id, true)?;
             return Ok(AccountId(account));
         }
         if self
