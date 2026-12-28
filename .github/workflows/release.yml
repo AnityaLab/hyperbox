@@ -779,7 +779,7 @@ jobs:
   # It runs after publish, so the post links a public release; a failed post fails only this job.
   discord:
     needs: [prepare, publish]
-    if: ${{ !inputs.dry_run }}
+    if: ${{ !inputs.dry_run && !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
