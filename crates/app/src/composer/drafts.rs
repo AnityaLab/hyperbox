@@ -339,6 +339,9 @@ pub(super) fn from_mime(account: AccountId, draft: &Draft) -> Result<EditorDraft
 }
 
 pub(super) async fn refresh(s: &Service, qt: &CxxQtThread<qobject::Composer>) {
+    /// One read at a time: of two at once, the older list could reach the GUI last.
+    static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _reading = READING.lock().await;
     match s.engine.editor_summaries().await {
         Ok(rows) => {
             let json = format!("[{}]", rows.join(","));
@@ -389,14 +392,14 @@ impl Worker {
             }
             Action::DiscardMany(batch, json) => {
                 let targets: Vec<Target> = serde_json::from_str(&json).unwrap_or_default();
-                let (mut dropped, mut failed, mut reason) = (Vec::new(), 0, String::new());
-                for target in &targets {
+                let (mut dropped, mut failed, mut reason) = (Vec::new(), Vec::new(), String::new());
+                for (at, target) in targets.iter().enumerate() {
                     // One that fails stops none of the others.
                     match drop_one(s, target, &self.failures).await {
                         Ok(one) => dropped.push(one),
                         Err(e) => {
                             log::warn!("a selected draft was not discarded: {e}");
-                            failed += 1;
+                            failed.push(at);
                             if reason.is_empty() {
                                 reason = e.to_string();
                             }
@@ -406,8 +409,14 @@ impl Worker {
                 let done = dropped.len() as i32;
                 self.batches.keep(batch.clone(), dropped);
                 refresh(s, qt).await;
+                let failed = to_json(&failed);
                 let _ = qt.queue(move |c| {
-                    c.drafts_discarded(QString::from(batch), done, failed, QString::from(reason))
+                    c.drafts_discarded(
+                        QString::from(batch),
+                        done,
+                        QString::from(failed.as_str()),
+                        QString::from(reason),
+                    )
                 });
                 return;
             }
@@ -562,12 +571,23 @@ fn opened(qt: &CxxQtThread<qobject::Composer>, asked: String, result: Result<Str
         let asked = QString::from(asked.as_str());
         match result {
             Ok(json) => c.draft_opened(QString::from(json.as_str()), asked),
-            Err(e) => c.draft_open_failed(
-                QString::from(format!("Hyperbox could not open the draft: {e}").as_str()),
-                asked,
-            ),
+            Err(e) => {
+                log::warn!("a draft did not open: {e}");
+                c.draft_open_failed(QString::from(not_opened(&e).as_str()), asked)
+            }
         }
     });
+}
+
+/// Why a draft did not open, for the person. The keyring's own text is only for the log.
+fn not_opened(e: &Error) -> String {
+    match e {
+        Error::Storage(m) if m.starts_with("the keyring failed") => {
+            "Hyperbox could not open the draft, because the system keyring did not give the sign-in"
+                .into()
+        }
+        e => format!("Hyperbox could not open the draft: {e}"),
+    }
 }
 
 impl qobject::Composer {
@@ -798,6 +818,15 @@ mod tests {
             restore_one(s, &again).await.unwrap();
             assert_eq!(left().await, [true, true, true]);
         });
+    }
+
+    #[test]
+    fn a_keyring_failure_shows_no_raw_error() {
+        let raw = "the keyring failed: DBus error org.freedesktop.zbus.Error:";
+        let text = not_opened(&Error::Storage(raw.into()));
+        assert!(text.contains("keyring") && !text.contains("DBus"), "{text}");
+        let text = not_opened(&Error::Storage("disk I/O error".into()));
+        assert!(text.ends_with("storage: disk I/O error"), "{text}");
     }
 
     #[test]

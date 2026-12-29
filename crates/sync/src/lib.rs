@@ -63,6 +63,7 @@ mod search;
 pub use search::CachedMatches;
 mod sending;
 mod sent_bodies;
+mod sent_elsewhere;
 mod syncing;
 mod watching;
 
@@ -624,6 +625,7 @@ impl Engine {
             blocked: Default::default(),
             sync_works: std::sync::atomic::AtomicBool::new(true),
             jobs_wait_for_sync: Default::default(),
+            jobs_wait_for_keyring: Default::default(),
         });
         let running = Arc::clone(&worker);
         let task = self.inner.runtime.spawn(async move {

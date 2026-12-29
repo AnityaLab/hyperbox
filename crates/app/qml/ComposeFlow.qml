@@ -224,28 +224,38 @@ Item {
         if (saved) resumeDraft(saved.id)
         else askServerDraft(m.id)
     }
-    // A draft card's Discard: it opens the draft out of sight and discards it, with the toast's
-    // Undo, as Discard on a draft line does.
+    // A draft card's Discard, with the toast's Undo. A saved draft opens out of sight first, as
+    // Discard on a draft line does. A server draft goes to the trash without a download, as in a
+    // bulk discard, so this works offline and with no sign-in.
     function discardDraftMessage(m) {
         const saved = savedDraft(m.draft_key)
         if (saved) {
             discardSaved(saved.id)
+        } else if (!asking.includes(String(m.id))) {
+            dropServerDraft(m.id)
         } else if (!discarding.includes(String(m.id))) {
-            // Once: the answer to a second press would open the discarded draft again.
             discarding = discarding.concat([String(m.id)])
-            askServerDraft(m.id)
         }
     }
+    // Discards the server draft of message `id` unopened, once until Composer answers. Its batch
+    // has a name that no bulk discard has.
+    function dropServerDraft(id) {
+        const batch = "message:" + id
+        if (discarding.includes(batch)) return
+        discarding = discarding.concat([batch])
+        Composer.discardDrafts(batch, JSON.stringify([{ draft: "", message: Number(id) }]))
+    }
     // The server drafts asked for, by message id, until they come. Discard after Edit draft waits for
-    // the same answer: a second one would open the discarded draft again.
+    // that answer: it would open the discarded draft again.
     property var asking: []
     function askServerDraft(id) {
         if (asking.includes(String(id))) return
         asking = asking.concat([String(id)])
         Composer.openServerDraft(id)
     }
-    // The drafts asked for only to be discarded: a draft's id, or a server draft's message id, as
-    // Composer answers it (`asked`). Another draft or a new message can open before they come.
+    // The drafts to discard when Composer answers: a draft's id, or a server draft's message id, as
+    // it was asked for (`asked`), or the batch of dropServerDraft. Another draft or a new message can
+    // open before they come.
     property var discarding: []
     function discardSaved(id) {
         if (discarding.includes(id)) return
@@ -272,16 +282,27 @@ Item {
     }
     // Discards many drafts (the checked rows of DraftListModel) with one toast and one Undo, and
     // opens none of them. A draft on its way to the Outbox, or open in the sheet or a window,
-    // stays: its composer still holds it. One bulk discard runs at a time.
-    property var bulk: null
+    // stays: its composer still holds it. The rows leave the list and the toast shows at once;
+    // Composer works after that, and a draft that it could not discard comes back.
+    // The batches that Composer did not answer yet: { keys, kept, undone } by batch.
+    property var bulks: ({})
     property int lastBulk: 0
-    function discardDrafts(rows) {
-        if (bulk || !rows.length) return
-        const sent = r => [replyState, sheetState].concat(windows.map(w => w.state)).some(s => String(s?.draftId) === r.draftId && sends.submitting(s.key))
+    // The list takes the rows `keys` out; gives back those that stayed; gives back a whole batch
+    // that was undone.
+    signal draftsTaken(string batch, var keys)
+    signal draftsSettled(string batch, var stayed)
+    signal draftsReturned(string batch)
+    function canDiscard(r) {
+        if (r.draftId === "") return true
+        const sent = [replyState, sheetState].concat(windows.map(w => w.state)).some(s => String(s?.draftId) === r.draftId && sends.submitting(s.key))
             || sends.records.some(s => String(s.draftId) === r.draftId)
-        const open = r => windowOf(r.draftId) !== null || String(sheetState?.draftId) === r.draftId
-        const going = rows.filter(r => r.draftId === "" || !(sent(r) || open(r)))
-        const kept = rows.length - going.length
+        return !sent && windowOf(r.draftId) === null && String(sheetState?.draftId) !== r.draftId
+    }
+    // `keptBefore`: the drafts of the same action that the caller already left out.
+    function discardDrafts(rows, keptBefore = 0) {
+        if (!rows.length) return
+        const going = rows.filter(canDiscard)
+        const kept = keptBefore + rows.length - going.length
         const has = state => !!state?.draftId && going.some(r => r.draftId === String(state.draftId))
         // The box's last words are saved first, so Undo has them.
         if (has(replyState)) {
@@ -295,8 +316,21 @@ Item {
             notify(openReason(kept))
             return
         }
-        bulk = { id: String(++lastBulk), kept }
-        Composer.discardDrafts(bulk.id, JSON.stringify(going.map(r => ({ draft: r.draftId, message: r.serverMessage }))))
+        const batch = String(++lastBulk), keys = going.map(r => r.entryKey)
+        bulks = Object.assign({}, bulks, { [batch]: { keys, kept, undone: false } })
+        Composer.discardDrafts(batch, JSON.stringify(going.map(r => ({ draft: r.draftId, message: r.serverMessage }))))
+        draftsTaken(batch, keys)
+        saidDiscarded(batch, keys.length, kept)
+    }
+    // The toast of a batch: `done` drafts went, `stayed` did not. Composer runs its Undo after the
+    // discard, also when the person is faster.
+    function saidDiscarded(batch, done, stayed) {
+        const said = done === 1 ? qsTr("Draft discarded") : qsTr("%1 drafts discarded").arg(done.toLocaleString(Format.locale, "f", 0))
+        showToast({ message: stayed ? qsTr("%1, but Hyperbox could not discard %2").arg(said).arg(stayed.toLocaleString(Format.locale, "f", 0)) : said,
+                    icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
+            if (bulks[batch]) bulks[batch].undone = true
+            Composer.restoreDrafts(batch)
+        })
     }
     function openReason(kept) {
         return kept === 1 ? qsTr("The draft is open or on its way, so Hyperbox did not discard it")
@@ -1467,6 +1501,8 @@ Item {
         showToast({ message: qsTr("Draft discarded"), icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => { submit(state, false); show(state) })
     }
 
+    // A mail goes out now, not at a later time: its undo window starts.
+    signal sendPressed()
     // `options.at`: Send later's time (a Date); `options.archive`: Send and archive;
     // `options.checked`: the checks before a send already asked.
     function send(state, options = {}) {
@@ -1491,6 +1527,7 @@ Item {
         const r = sends.begin(state, options, origin, slotOf(host), undoMs)
         // After the checks no click or key pressed Send: its press plays now.
         stage?.press(r, !!options.checked)
+        if (!options.at) sendPressed()
         Composer.send(state.key, JSON.stringify({
             draftId: state.draftId, kind: state.kind, account: state.account, recipients: state.recipients,
             subject: state.subject, text: state.text, html: state.html ?? "", plain: !!state.plain, message: state.message,
@@ -2245,22 +2282,31 @@ Item {
         }
         function onDraftOpenFailed(text, asked) {
             flow.asking = flow.asking.filter(x => x !== asked)
-            if (!flow.takeDiscarding(asked) && flow.awaits(asked)) flow.awaiting = null
-            flow.notify(text)
+            if (flow.awaits(asked)) flow.awaiting = null
+            // Discard after Edit draft, and the server draft did not come: it goes unopened.
+            if (flow.takeDiscarding(asked) && /^\d+$/.test(asked)) flow.dropServerDraft(asked)
+            else flow.notify(text)
         }
         function onDraftsDiscarded(batch, done, failed, reason) {
-            if (flow.bulk?.id !== batch) return
-            const kept = flow.bulk.kept, stayed = kept + failed
-            flow.bulk = null
-            if (!done) {
-                if (stayed) flow.notify(failed ? reason : flow.openReason(kept))
+            // `failed`: the places in the batch of the drafts that stay, as JSON.
+            const stayed = JSON.parse(failed)
+            if (flow.takeDiscarding(batch)) {
+                if (done) flow.saidDiscarded(batch, done, stayed.length)
+                else if (stayed.length) flow.notify(reason)
                 return
             }
-            const said = done === 1 ? qsTr("Draft discarded") : qsTr("%1 drafts discarded").arg(done.toLocaleString(Format.locale, "f", 0))
-            flow.showToast({ message: stayed ? qsTr("%1, but Hyperbox could not discard %2").arg(said).arg(stayed.toLocaleString(Format.locale, "f", 0)) : said,
-                             icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => Composer.restoreDrafts(batch))
+            const bulk = flow.bulks[batch]
+            if (!bulk) return
+            const left = Object.assign({}, flow.bulks)
+            delete left[batch]
+            flow.bulks = left
+            flow.draftsSettled(batch, stayed.map(i => bulk.keys[i]))
+            if (!stayed.length || bulk.undone) return
+            if (done) flow.saidDiscarded(batch, done, bulk.kept + stayed.length)
+            else flow.notify(reason)
         }
         function onDraftsRestored(batch, failed, reason) {
+            flow.draftsReturned(batch)
             if (failed) flow.showToast({ message: failed === 1 ? qsTr("Hyperbox could not restore 1 draft") : qsTr("Hyperbox could not restore %1 drafts").arg(failed),
                                          tone: "error", action: qsTr("Retry") }, () => Composer.restoreDrafts(batch))
         }
