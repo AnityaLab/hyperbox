@@ -383,6 +383,14 @@ See you there.\r\n";
 }
 
 #[test]
+fn rfc2047_iso_2022_jp_words_decode_separately() {
+    let raw = b"Subject: =?ISO-2022-JP?B?GyRCTEBGfBsoQg==?=\r\n \
+                =?ISO-2022-JP?B?GyRCMnE1RBsoQg==?=\r\n\r\n";
+    let (meta, _) = parse(raw, AccountId(7), "1:45", None).unwrap();
+    assert_eq!(meta.subject, "明日会議");
+}
+
+#[test]
 fn rfc2047_split_utf8_characters_across_adjacent_words_decode_cleanly() {
     // `τ` (0xCF 0x84) split across adjacent UTF-8 Q-encoded words in From,
     // and final `ν` (0xCE 0xBD) split across folded UTF-8 B-encoded words in Subject.

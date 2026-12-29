@@ -69,6 +69,26 @@ pub(crate) fn merge_encoded_words(raw: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+// Each word starts with a fresh decoder. In ISO-2022-JP the reset at the end of
+// one word and the shift at the start of the next produce U+FFFD if joined.
+// Match the aliases and separators that mail-parser accepts.
+fn needs_word_boundary(charset: &[u8]) -> bool {
+    let starts_with = |name: &[u8]| {
+        charset.len() >= name.len()
+            && charset
+                .iter()
+                .zip(name)
+                .all(|(&a, &b)| a.eq_ignore_ascii_case(&b) || (a == b'_' && b == b'-'))
+    };
+    let matches = |name: &[u8]| charset.len() == name.len() && starts_with(name);
+    starts_with(b"iso-2022-")
+        || matches(b"csiso2022jp")
+        || matches(b"csiso2022kr")
+        || matches(b"utf-7")
+        || matches(b"csutf7")
+        || matches(b"hz-gb-2312")
+}
+
 fn merge_block(
     raw: &[u8],
     block_start: usize,
@@ -94,6 +114,10 @@ fn merge_block(
             }
         };
         let mut end = start + first.len;
+        if needs_word_boundary(first.base_charset) {
+            i = end;
+            continue;
+        }
         let mut combined = first.bytes;
         let mut merged = 1usize;
 
@@ -648,6 +672,25 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn preserves_word_boundaries_for_stateful_charsets() {
+        for charset in [
+            "csISO2022JP",
+            "iso_2022_jp",
+            "ISO-2022-KR",
+            "csISO2022KR",
+            "utf-7",
+            "csUTF7",
+            "HZ-GB-2312",
+        ] {
+            let raw = format!("Subject: =?{charset}?Q?A?= =?{charset}?Q?B?=\r\n\r\n");
+            assert!(
+                matches!(merge_encoded_words(raw.as_bytes()), Cow::Borrowed(_)),
+                "{charset}"
+            );
+        }
+    }
 
     #[test]
     fn borrows_when_no_adjacent_words_need_merging() {
