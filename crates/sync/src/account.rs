@@ -220,12 +220,10 @@ impl Worker {
             // After a failure nothing runs before the next try, unless the app wakes or kicks
             // the loop; after success, the next sync or Outbox send time.
             let mut idle = false;
-            let started = self.clock.now_ms();
             let deadline = match self.round(sync_due).await {
                 Ok(()) => {
                     backoff.reset();
                     if sync_due {
-                        self.synced.set(self.account, started);
                         sync_at = Instant::now() + self.poll();
                         self.report(&mut state, AccountState::Idle);
                     }
@@ -331,6 +329,7 @@ impl Worker {
         if let Err(e) = &local {
             log::warn!("account {}: outbox or actions: {e}", self.account.0);
         }
+        let started = self.clock.now_ms();
         let synced = match self.connect().await {
             Ok(()) => self.sync().await,
             Err(e) => {
@@ -340,6 +339,8 @@ impl Worker {
         };
         self.set_phase(None);
         if synced.is_ok() {
+            // Also when an action failed: the store has what the server had.
+            self.synced.set(self.account, started);
             self.older_work().await;
         }
         let local = match local {
@@ -439,11 +440,11 @@ impl Worker {
         let outbox = !self.is_blocked(Service::Submit);
         let mail = !self.is_blocked(Service::Mail);
         let drafts = mail && self.mirrors_drafts() == Some(true);
-        let synced = self.synced.get(account);
+        let (now, synced) = (self.clock.now_ms(), self.synced.get(account));
         self.db
             .call(move |s| {
                 let outbox = if outbox {
-                    s.queue.next_due_synced(account, synced)?
+                    s.queue.next_due_synced(account, now, synced)?
                 } else {
                     None
                 };
