@@ -105,7 +105,7 @@ fn plain_views(text: &str) -> Vec<usize> {
             PLAIN_TYPES.contains(&made)
         });
         let reason = previous.trim().strip_prefix("// plain view:");
-        if plain && !reason.is_some_and(|why| !why.trim().is_empty()) {
+        if plain && reason.is_none_or(|why| why.trim().is_empty()) {
             found.push(index + 1);
         }
         previous = line;
