@@ -2,7 +2,7 @@
 //! full sync. It is separate from the `Store`, so pending work survives a restart without a
 //! change to the store contract.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use hyperbox_core::contract::model::{AccountId, Draft, DraftAttachment, MessageId};
@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
-use crate::jobs::{self, Job};
+use crate::jobs::{self, Job, Taken};
 use crate::outcomes::{Ending, Outcomes};
 use crate::replies::NewWatch;
 use crate::{OutboxId, OutboxItem, OutboxState};
@@ -220,6 +220,9 @@ pub struct Queue {
     /// How the Outbox Messages of this run left the Outbox, in memory beside the rows: each
     /// outcome is recorded in the store call that drops its row, under the same lock.
     pub(crate) outcomes: Outcomes,
+    /// The changes that a server took and whose end this file could not save (a full disk), by
+    /// job. In memory: in this run they never go out again.
+    pub(crate) taken: HashMap<i64, Taken>,
 }
 
 impl Queue {
@@ -329,6 +332,7 @@ impl Queue {
             conn,
             edit_pending: true,
             outcomes: Outcomes::new(Clock::new()),
+            taken: HashMap::new(),
         })
     }
 
