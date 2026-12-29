@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Templates as T
 import Hyperbox.Ui
 
 // One Settings page: a centered column (at most 720 px of content; 48 px sides, 24 px when the
@@ -88,7 +89,8 @@ Rectangle {
         boundsBehavior: Flickable.StopAtBounds
         clip: true
 
-        WheelScroller { flickable: flick }
+        WheelScroller { id: scroller; flickable: flick }
+        T.ScrollBar.vertical: ScrollBar { scrolling: scroller.scrolling }
 
         ColumnLayout {
             id: page
