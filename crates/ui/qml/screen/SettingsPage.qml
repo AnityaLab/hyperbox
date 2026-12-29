@@ -90,7 +90,11 @@ Rectangle {
         clip: true
 
         WheelScroller { id: scroller; flickable: flick }
-        T.ScrollBar.vertical: ScrollBar { scrolling: scroller.scrolling }
+        // The app's window buttons (48 px tall) cover the bar's top: the thumb starts below them.
+        T.ScrollBar.vertical: ScrollBar {
+            scrolling: scroller.scrolling
+            topPadding: WindowFrame.buttonsRoom > 0 ? 48 : 2
+        }
 
         ColumnLayout {
             id: page

@@ -4,6 +4,7 @@ import Hyperbox.Ui
 import "support"
 
 // The shared Settings page scrolls with the wheel and with the kit's overlay thumb.
+// The thumb starts below the window buttons that the app draws over the page's corner.
 // A page whose groups fit has no scroll bar.
 Item {
     id: test
@@ -36,6 +37,13 @@ Item {
                 if (!test.bar.scrolling || !test.bar.shown || test.view.contentY <= 0)
                     console.error("FAIL: scrolling Settings with the wheel did not show the thumb")
                 page.scrollTop()
+                WindowFrame.buttonsRoom = 120
+            } },
+            { what: "the thumb starts below the app's window buttons", then: () => {
+                if (!test.bar) return
+                const top = test.bar.contentItem.mapToItem(page, 0, 0).y
+                if (top < 48) console.error("FAIL: the thumb starts under the window buttons, at", top)
+                WindowFrame.buttonsRoom = 0
             } },
             { what: "drag the thumb", then: () => {
                 if (!test.bar) return
