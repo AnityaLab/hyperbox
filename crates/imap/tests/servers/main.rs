@@ -13,5 +13,6 @@ mod no_uidnext;
 mod notify;
 mod pin;
 mod setup;
+mod shared;
 mod smtp;
 mod watch;

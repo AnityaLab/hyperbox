@@ -98,6 +98,8 @@ pub struct Server {
     pub idle_noise: Vec<String>,
     /// LIST sends mailbox names as literals.
     pub list_literals: bool,
+    /// The answer to NAMESPACE (RFC 2342), without its first two words.
+    pub namespace: String,
     /// SELECT and EXAMINE leave out UIDNEXT (Mailo).
     pub examine_omits_uidnext: bool,
     /// The server closes the connection on a longer command line.
@@ -274,6 +276,7 @@ impl FakeImap {
             noise: Vec::new(),
             idle_noise: Vec::new(),
             list_literals: false,
+            namespace: "NIL NIL NIL".into(),
             examine_omits_uidnext: false,
             max_line: None,
             status_partial: false,
@@ -668,6 +671,10 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                 out += &format!("* LIST ({}) \"/\" {name}\r\n", m.attributes.join(" "));
             }
             out += &ok("listed");
+        }
+        "NAMESPACE" => {
+            out += &format!("* NAMESPACE {}\r\n", server.namespace);
+            out += &ok("namespaces");
         }
         "STATUS" => {
             let path = rest[0].text();
