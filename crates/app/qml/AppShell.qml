@@ -488,6 +488,15 @@ AppFrame {
             if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
         })
     }
+    // The same after a move, one Undo for all its threads (`undo`, the action's number). `thread`,
+    // the first of them, opens again where it left the list, in every folder.
+    function offerUndoMove(message, undo, thread) {
+        const from = place
+        compose.showToast({ message, icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
+            MailService.undoAction(undo)
+            if (root.place === from && !inbox.searching && inbox.rowOf(thread) < 0) root.unarchived = thread
+        })
+    }
     // The same after a delete, from every path: Undo puts each message back in its own folders.
     function offerUndoTrash(ids) {
         compose.showToast({ message: qsTr("Moved %1 to Trash").arg(threadCount(ids.length)), icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
@@ -641,10 +650,13 @@ AppFrame {
     Connections {
         target: inbox
         function onNotice(text) { compose.notify(text) }
-        function onThreadsMoved(changed, asked, name) {
-            compose.showToast({ message: changed === 0 ? qsTr("Already in %1").arg(name)
-                                       : asked === 1 ? qsTr("Moved to %1").arg(name)
-                                       : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name), icon: "check" })
+        function onThreadsMoved(changed, asked, name, undo, thread) {
+            if (changed === 0) {
+                compose.showToast({ message: qsTr("Already in %1").arg(name), icon: "check" })
+                return
+            }
+            root.offerUndoMove(asked === 1 ? qsTr("Moved to %1").arg(name)
+                                           : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name), undo, thread)
         }
     }
     // Over the reader, 24 px above its bottom (.hb-toast; artboards Offline and ImapFirstSync).
@@ -762,7 +774,10 @@ AppFrame {
     Binding { target: compose.sends; property: "messages"; value: root.allMessages }
     Binding { target: compose.sends; property: "thread"; value: root.currentThread }
     Binding { target: compose.sends; property: "reader"; value: reader }
-    // The thread that Undo of Send and archive brings back: its row opens when it is in the list
+    // What the list shows. A thread that comes back after the person left this place does not open.
+    readonly property string place: [scope, mailbox, folderId, inbox.searching].join()
+    onPlaceChanged: unarchived = -1
+    // The thread that Undo of Send and archive, a delete or a move brings back: its row opens when it is in the list
     // again (not pendingThread: the row's insert moves the cursor, which clears that).
     property real unarchived: -1
     Connections {

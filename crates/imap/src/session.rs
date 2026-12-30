@@ -176,6 +176,8 @@ pub(crate) struct Session {
     statuses: HashMap<String, Mailbox>,
     /// The last command got a FETCH or VANISHED line that could not be read.
     unreadable: bool,
+    /// The server refused the last command.
+    refusal: Option<Refusal>,
     pub(crate) last_used: Instant,
     /// When the pool last handed it out, on the wall clock (seconds) and the monotonic one:
     /// a suspend stops only the monotonic clock (`ImapSource::went_quiet`).
@@ -252,6 +254,7 @@ impl Session {
             selected: None,
             statuses: HashMap::new(),
             unreadable: false,
+            refusal: None,
             last_used: Instant::now(),
             handed_out: None,
             limits,
@@ -287,6 +290,7 @@ impl Session {
                 selected: None,
                 statuses: HashMap::new(),
                 unreadable: false,
+                refusal: None,
                 last_used,
                 handed_out,
                 limits,
@@ -582,6 +586,35 @@ impl Session {
             Err(e) if e.is_refusal() && self.usable() => Ok(None),
             Err(e) => Err(e.into_error()),
         }
+    }
+
+    /// Gives `error` back when it is the server's refusal of the last command, in a mailbox that
+    /// it opened: only this mailbox cannot be read. Every other error is an `Err`: a limit of
+    /// the account, a lost connection, an answer that is too large. A `BAD` counts only while a
+    /// basic search still works, because Exchange answers `BAD User is authenticated but not
+    /// connected.` to every command of a session that failed.
+    pub(crate) async fn refused(&mut self, error: Error) -> Result<Error> {
+        let of_command = matches!(
+            error,
+            Error::Rejected(_)
+                | Error::Server {
+                    retry_after: None,
+                    ..
+                }
+        );
+        if !of_command || !self.usable() {
+            return Err(error);
+        }
+        let refused = match self.refusal {
+            None => false,
+            Some(Refusal::No) => true,
+            Some(Refusal::Bad) => match self.simple_search_works().await {
+                Ok(works) => works || self.refusal == Some(Refusal::No),
+                Err(_) if self.refusal == Some(Refusal::No) => true,
+                Err(e) => return Err(e),
+            },
+        };
+        if refused { Ok(error) } else { Err(error) }
     }
 
     async fn examined(&mut self, path: &str, mut mailbox: Mailbox) -> Result<Mailbox> {
@@ -1258,11 +1291,19 @@ impl Session {
         keep: impl Fn(&Response<'_>) -> bool,
     ) -> std::result::Result<Vec<Response<'static>>, ReplyError> {
         let name = command.name;
-        self.exchange(command, keep).await.map_err(|e| match e {
-            ReplyError::Other(Error::Offline(text)) => {
-                ReplyError::Other(Error::Offline(format!("{name}: {text}")))
+        self.refusal = None;
+        self.exchange(command, keep).await.map_err(|e| {
+            self.refusal = match &e {
+                ReplyError::Bad(_) => Some(Refusal::Bad),
+                e if e.is_refusal() => Some(Refusal::No),
+                _ => None,
+            };
+            match e {
+                ReplyError::Other(Error::Offline(text)) => {
+                    ReplyError::Other(Error::Offline(format!("{name}: {text}")))
+                }
+                e => e,
             }
-            e => e,
         })
     }
 
@@ -1577,6 +1618,13 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 fn info<'a>(outcome: &'a Outcome<'_>) -> &'a str {
     outcome.information.as_deref().unwrap_or("")
+}
+
+/// How the server refused the last command: a `NO` (a busy one too) or a `BAD`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    No,
+    Bad,
 }
 
 /// Keeps a tagged `BAD` apart from `NO` inside `session` so callers that learn unsupported

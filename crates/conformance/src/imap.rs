@@ -126,6 +126,9 @@ pub struct Server {
     /// Mailboxes that LIST shows and that do not open: SELECT, EXAMINE and STATUS give the
     /// answer (without the right to read, or broken on the server).
     pub refused: Vec<(String, String)>,
+    /// Mailboxes that open and refuse each command that has the text in it, with the answer
+    /// (the mail files cannot be read).
+    pub refused_mail: Vec<(String, String, String)>,
 }
 
 impl Server {
@@ -243,6 +246,17 @@ impl Server {
         self.refused.retain(|(refused, _)| refused != path);
     }
 
+    /// The mailbox opens, and each UID command in it that has `text` in it gets the answer, until
+    /// [`Server::give_mail`].
+    pub fn refuse_mail(&mut self, path: &str, text: &str, answer: &str) {
+        self.refused_mail
+            .push((path.into(), text.into(), answer.into()));
+    }
+
+    pub fn give_mail(&mut self, path: &str) {
+        self.refused_mail.retain(|(refused, ..)| refused != path);
+    }
+
     /// Log lines that start with `prefix`.
     pub fn logged(&self, prefix: &str) -> Vec<String> {
         self.log
@@ -305,6 +319,7 @@ impl FakeImap {
             garbled_fetches: 0,
             message_id_fetch_no: false,
             refused: Vec::new(),
+            refused_mail: Vec::new(),
             stale_status: Vec::new(),
             alpn: Vec::new(),
         }));
@@ -477,7 +492,15 @@ where
                     None
                 }
                 Some(i) => Some(server.failures.remove(i).2),
-                None => None,
+                None => server
+                    .refused_mail
+                    .iter()
+                    .find(|(path, text, _)| {
+                        conn.selected.as_ref() == Some(path)
+                            && upper.starts_with("UID ")
+                            && upper.contains(text)
+                    })
+                    .map(|(.., answer)| answer.clone()),
             }
         };
         if let Some(answer) = planned {

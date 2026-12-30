@@ -80,6 +80,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "undoTrash"]
         fn undo_trash(self: &MailService, thread: f64);
+        /// Undo of the action with this number (`threadsMoved`), once: every Thread it changed. A
+        /// refusal is one notice, and the other Threads still come back.
+        #[qinvokable]
+        #[cxx_name = "undoAction"]
+        fn undo_action(self: &MailService, number: i32);
         #[qinvokable]
         #[cxx_name = "markUnreadFrom"]
         fn mark_unread_from(self: &MailService, thread: f64, message: f64);
@@ -657,6 +662,13 @@ impl qobject::MailService {
         });
     }
 
+    fn undo_action(&self, number: i32) {
+        self.change(async move {
+            let s = service();
+            s.undo_log.undo(&s.engine, number).await
+        });
+    }
+
     fn mark_unread_from(&self, thread: f64, message: f64) {
         let qt = self.qt_thread();
         self.run(thread, move |s, id| async move {
@@ -961,11 +973,17 @@ impl qobject::MailService {
         if thread < 0.0 {
             return;
         }
-        let id = ThreadId(thread as i64);
+        self.change(action(service(), ThreadId(thread as i64)));
+    }
+
+    /// Runs a change of the person's; a refusal is a notice.
+    fn change<Fut>(&self, work: Fut)
+    where
+        Fut: std::future::Future<Output = hyperbox_core::contract::Result<()>> + Send + 'static,
+    {
         let qt = self.qt_thread();
-        let s = service();
-        s.spawn_change(async move {
-            if let Err(e) = action(s, id).await {
+        service().spawn_change(async move {
+            if let Err(e) = work.await {
                 let text = e.to_string();
                 let _ = qt.queue(move |service| service.notice(QString::from(text.as_str())));
             }

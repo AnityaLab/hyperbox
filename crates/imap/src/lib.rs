@@ -81,8 +81,10 @@ pub use rustls;
 pub use settings::{Credentials, ImapSettings, PasswordSource, Sasl, Security, Server};
 pub use smtp::SmtpSubmission;
 
+use actions::Content;
 use limits::Limits;
 use session::Session;
+use sync::ClosedCopies;
 
 /// A kept connection that was quiet this long is checked with NOOP before use.
 const IDLE_CHECK: Duration = Duration::from_secs(60);
@@ -131,6 +133,8 @@ pub struct ImapSource {
     /// A person asked to refresh (contract v14c): `sync` opens every mailbox while `done` is
     /// behind `requested`. A dropped, failed or cut call leaves `done` as it was.
     refresh: RefreshCount,
+    /// What the last sync knows about Messages in closed mailboxes. Empty until the first sync.
+    closed_copies: std::sync::Mutex<ClosedCopies>,
     window_days: Option<u32>,
     gmail: bool,
     clock: Arc<dyn Clock>,
@@ -163,6 +167,7 @@ impl ImapSource {
             limits: Arc::new(Limits::unlimited()),
             readers_share: AtomicBool::new(false),
             refresh: RefreshCount::default(),
+            closed_copies: Default::default(),
             window_days: None,
             gmail: false,
             clock: Arc::new(SystemClock),
@@ -332,11 +337,19 @@ impl ImapSource {
         let mut c = self.connection(&mut slot).await?;
         let now = self.clock.now();
         let result = sync::sync(&mut c, since, limit, self.window_days, now, full).await;
-        let result = Self::settle(&mut slot, c, result);
-        if full && result.as_ref().is_ok_and(|changes| !changes.more) {
+        let (changes, copies) = Self::settle(&mut slot, c, result)?;
+        {
+            let mut known = self.closed_copies.lock().expect("no panic holds it");
+            // Only the last page knows every closed mailbox.
+            if !changes.more {
+                known.clear();
+            }
+            known.extend(copies);
+        }
+        if full && !changes.more {
             self.refresh.done.store(seen, Ordering::Relaxed);
         }
-        result
+        Ok(changes)
     }
 
     /// The command connection for a download ahead of need: only while sync leaves it free,
@@ -358,28 +371,41 @@ impl ImapSource {
         tag: Tag,
     ) -> Result<Vec<u8>> {
         let sent = Instant::now();
-        let result = self.read_body(slot, remote_id, Lane::Now).await;
+        let result = self.read(slot, remote_id, Content::Body, Lane::Now).await;
         let what = "imap: network on the shared command connection";
         debug_fetch::stage(tag, what, Some(sent.elapsed()));
         result
     }
 
-    async fn read_body(
+    async fn read(
         &self,
         slot: &mut Option<Session>,
         remote_id: &str,
+        content: Content<'_>,
         lane: Lane,
     ) -> Result<Vec<u8>> {
-        let mut c = self.connection_in(slot, lane).await?;
-        let result = actions::body(&mut c, remote_id).await;
+        let c = self.connection_in(slot, lane).await?;
+        self.read_on(slot, c, remote_id, content).await
+    }
+
+    async fn read_on(
+        &self,
+        slot: &mut Option<Session>,
+        mut c: Session,
+        remote_id: &str,
+        content: Content<'_>,
+    ) -> Result<Vec<u8>> {
+        let copies = (self.closed_copies.lock().expect("no panic holds it"))
+            .get(remote_id)
+            .cloned();
+        let result = actions::read(&mut c, remote_id, content, copies).await;
         Self::settle(slot, c, result)
     }
 
     async fn fetch_attachment(&self, remote_id: &str, part: &str) -> Result<Vec<u8>> {
         let mut slot = self.connection.lock().await;
-        let mut c = self.connection_in(&mut slot, Lane::Now).await?;
-        let result = actions::attachment(&mut c, remote_id, part).await;
-        Self::settle(&mut slot, c, result)
+        self.read(&mut slot, remote_id, Content::Attachment(part), Lane::Now)
+            .await
     }
 
     /// IDLE on one folder. An IDLE subscription cannot share the command connection with reads
@@ -629,7 +655,7 @@ impl MailSource for ImapSource {
                 return self.shared_body(&mut commands, remote_id, tag).await;
             }
             let sent = Instant::now();
-            let mut session = match self.connection_in(&mut reader.session, Lane::Now).await {
+            let session = match self.connection_in(&mut reader.session, Lane::Now).await {
                 Ok(session) => session,
                 Err(error) if error.is_transient() => {
                     // Share only when the server refused a connection and no body command
@@ -657,16 +683,19 @@ impl MailSource for ImapSource {
             };
             reader.share_commands = false;
             self.readers_share.store(false, Ordering::Relaxed);
-            let result = actions::body(&mut session, remote_id).await;
+            let result = self
+                .read_on(&mut reader.session, session, remote_id, Content::Body)
+                .await;
             debug_fetch::stage(tag, "imap: sign-in and network", Some(sent.elapsed()));
-            Self::settle(&mut reader.session, session, result)
+            result
         })
     }
 
     fn prefetch_body<'a>(&'a self, remote_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
             let mut slot = self.connection.lock().await;
-            self.read_body(&mut slot, remote_id, Lane::Sync).await
+            self.read(&mut slot, remote_id, Content::Body, Lane::Sync)
+                .await
         })
     }
 
@@ -678,7 +707,7 @@ impl MailSource for ImapSource {
             let Some(mut slot) = self.free_for_background() else {
                 return Ok(None);
             };
-            self.read_body(&mut slot, remote_id, Lane::Background)
+            self.read(&mut slot, remote_id, Content::Body, Lane::Background)
                 .await
                 .map(Some)
         })
@@ -709,9 +738,9 @@ impl MailSource for ImapSource {
                     None => return Ok(None),
                 },
             };
-            let mut c = self.connection_in(&mut slot, lane).await?;
-            let result = actions::attachment(&mut c, remote_id, part).await;
-            let bytes = Self::settle(&mut slot, c, result)?;
+            let bytes = self
+                .read(&mut slot, remote_id, Content::Attachment(part), lane)
+                .await?;
             let n = bytes.len() as u64;
             progress(n, n);
             Ok(Some(bytes))

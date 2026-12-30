@@ -105,20 +105,26 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
             Ok(location) => location,
             // A lost canonical UID may still have copies. Let account sync resolve it.
             Err(Error::NotFound(_)) => continue,
-            // The mailbox is broken or busy. The next sync asks again.
-            Err(Error::Server {
-                retry_after: None, ..
-            }) if session.usable() => continue,
+            // The mailbox is closed, broken or busy. The next sync asks again.
+            Err(
+                Error::Rejected(_)
+                | Error::Server {
+                    retry_after: None, ..
+                },
+            ) if session.usable() => continue,
             Err(error) => return Err(error),
         };
-        let answer = session
-            .uid_fetch(
-                &uid.to_string(),
-                "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
-                None,
-                Budget::Listing,
-            )
-            .await?;
+        let items = "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+        let answer = match session
+            .uid_fetch(&uid.to_string(), items, None, Budget::Listing)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(e) => {
+                session.refused(e).await?;
+                continue;
+            }
+        };
         let Some(message) = answer.messages.iter().find(|message| message.uid == uid) else {
             continue;
         };
@@ -138,7 +144,15 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
             .filter(|id| id.bytes().all(|b| (0x20..0x7f).contains(&b)))
         {
             for folder in mailboxes.iter().filter(|f| f.remote_id != home) {
-                match copies_in(session, &folder.remote_id, &[&header]).await? {
+                let copies = match copies_in(session, &folder.remote_id, &[&header]).await {
+                    Ok(copies) => copies,
+                    // The mailbox opened, so the engine does not keep its copies by itself.
+                    Err(e) => {
+                        session.refused(e).await?;
+                        Copies::Refused
+                    }
+                };
+                match copies {
                     Copies::Found(copies) if !copies.is_empty() => {
                         paths.push(folder.remote_id.clone());
                     }
@@ -427,8 +441,57 @@ fn is_virtual(role: Option<FolderRole>) -> bool {
         Some(FolderRole::All | FolderRole::Starred | FolderRole::Important)
     )
 }
+/// What a person reads of a message.
+#[derive(Clone, Copy)]
+pub(crate) enum Content<'a> {
+    /// The complete message.
+    Body,
+    /// One part, by its IMAP section path.
+    Attachment(&'a str),
+}
+
+impl Content<'_> {
+    async fn fetch(self, session: &mut Session, remote_id: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Body => body(session, remote_id).await,
+            Self::Attachment(part) => attachment(session, remote_id, part).await,
+        }
+    }
+}
+
+/// Reads from the message's own copy, or from another one when the server refuses that.
+/// `copies` is what the last sync knows about messages in closed mailboxes
+/// ([`crate::sync::ClosedCopies`]). An email that is left only in a closed mailbox is never
+/// `NotFound`: nobody knows whether it is gone.
+pub(crate) async fn read(
+    session: &mut Session,
+    remote_id: &str,
+    content: Content<'_>,
+    copies: Option<Option<String>>,
+) -> Result<Vec<u8>> {
+    let refused = match content.fetch(session, remote_id).await {
+        Err(Error::NotFound(_)) if copies.is_some() => {
+            Error::Rejected("the mailbox that holds the message does not open".into())
+        }
+        Err(
+            e @ (Error::Rejected(_)
+            | Error::Server {
+                retry_after: None, ..
+            }),
+        ) if session.usable() => e,
+        result => return result,
+    };
+    let Some(copy) = copies.flatten() else {
+        return Err(refused);
+    };
+    match content.fetch(session, &copy).await {
+        Err(Error::NotFound(_) | Error::Rejected(_)) => Err(refused),
+        result => result,
+    }
+}
+
 /// Read one complete message without marking it as seen.
-pub(crate) async fn body(session: &mut Session, remote_id: &str) -> Result<Vec<u8>> {
+async fn body(session: &mut Session, remote_id: &str) -> Result<Vec<u8>> {
     let (_, uid) = open(session, remote_id, false).await?;
     session
         .uid_fetch(&uid.to_string(), "(UID BODY.PEEK[])", None, Budget::Bodies)
@@ -441,11 +504,7 @@ pub(crate) async fn body(session: &mut Session, remote_id: &str) -> Result<Vec<u
 }
 
 /// The bytes of one body part, decoded from its transfer encoding.
-pub(crate) async fn attachment(
-    session: &mut Session,
-    remote_id: &str,
-    part: &str,
-) -> Result<Vec<u8>> {
+async fn attachment(session: &mut Session, remote_id: &str, part: &str) -> Result<Vec<u8>> {
     let not_found = || Error::NotFound(format!("the message has no part {part}"));
     let path: Vec<u32> = part
         .split('.')
@@ -633,15 +692,18 @@ pub(crate) async fn open(
         session.examine(path).await
     };
     // An answer too large is the server's fault.
+    // A mailbox that is there and does not open says nothing about its message.
     let mailbox = match opened {
         Err(Error::Rejected(refused)) if session.usable() => {
-            return Err(if write && !is_gone(session, path, &refused).await? {
+            return Err(if is_gone(session, path, &refused).await? {
+                not_found()
+            } else if write {
                 Error::Server {
                     message: refused,
                     retry_after: None,
                 }
             } else {
-                not_found()
+                Error::Rejected(refused)
             });
         }
         other => other?,
