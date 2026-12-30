@@ -205,16 +205,16 @@ class ReplacedCopies(Repo):
         self.free = 0
         files = [self.build("test-lib-mail", hours) for hours in (0.1, 0.9, 1.1)]
         files += [self.incremental("mail", hours) for hours in (0.1, 0.2, 0.3, 0.9, 1.1)]
-        self.run_tool(disk_clean, "--apply")
+        self.assertIn("(2 old programs", self.run_tool(disk_clean, "--apply"))
         self.assert_left(files, files[:2] + files[3:7])
 
     def test_a_running_build_keeps_its_slot(self):
         self.free = 0
         files = [self.build("test-lib-mail", hours) for hours in (2, 3)]
         with self.process("cargo", cwd=self.path):
-            self.assertIn("a build runs", self.run_tool(disk_clean, "--apply"))
+            self.assertIn(f"keep   {self.path}  (a build runs)", self.run_tool(disk_clean, "--apply"))
         with self.process("rustc", str(self.path / "src" / "lib.rs"), cwd="/"):
-            self.assertIn("a build runs", self.run_tool(disk_clean, "--apply"))
+            self.assertIn(f"keep   {self.path}  (a build runs)", self.run_tool(disk_clean, "--apply"))
         self.assert_left(files, files)
 
     def test_a_build_that_starts_after_the_plan_keeps_its_files(self):
