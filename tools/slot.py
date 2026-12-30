@@ -12,19 +12,24 @@ cargo and sccache reuse almost everything and a new task builds in about the tim
 A slot is free when no process uses it, it has no uncommitted work, and its branch has commits of
 its own that are all in origin/main, or it has no branch. To give back a slot without commits, run
 `git switch --detach` in it. Nothing is deleted: `git switch` refuses if work is left.
+
+`claim` takes the free slot that built the app last, as it is the warmest. When no free slot has a build
+of the app, it takes the first one: it is cold, and its first build takes minutes and tens of GB.
 """
 
-import fcntl
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SLOTS = 4  # at most 2 cargo-heavy agents run at once; reviewers take the other slots
+FETCH_LIMIT = 60  # seconds
 
 sys.path.insert(0, str(Path(__file__).parent))
-from disk_clean import LOW_DISK, busy_paths, gb, git, is_busy  # noqa: E402
+from disk_clean import LOW_DISK, busy_paths, gb, git, is_busy, is_claimed, is_merged, lock  # noqa: E402
 from hb import match_qt  # noqa: E402
 
 
@@ -36,16 +41,25 @@ def slot_paths(repo):
     return [repo / ".claude" / "worktrees" / f"slot-{n}" for n in range(1, SLOTS + 1)]
 
 
-def lock(repo):
-    """Held from a look at the slots to the switch, so two claims at once never get the same slot."""
-    f = open(repo / ".git" / "hb-slots.lock", "w")
-    fcntl.flock(f, fcntl.LOCK_EX)
-    return f
-
-
 def fetch(repo):
-    if git("fetch", "-q", "origin", cwd=repo).returncode != 0:
-        sys.exit("git fetch failed; cannot tell which slots are free")
+    """Never call it in the lock: a fetch that hangs would hold every other claim. When two fetches get the
+    same new commit, one of them fails, as the other writes the ref: a failure gets two more tries."""
+    end = time.monotonic() + FETCH_LIMIT
+    for _ in range(3):
+        # Its own session: the limit also ends the program that talks to origin, and no password prompt waits.
+        with subprocess.Popen(["git", "fetch", "-q", "origin"], cwd=repo, stderr=subprocess.PIPE, text=True,
+                              start_new_session=True) as p:
+            try:
+                error = p.communicate(timeout=end - time.monotonic())[1].strip()
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGTERM)  # git removes its lock files
+                error = f"it did not end in {FETCH_LIMIT} s"
+                break
+        if p.returncode == 0:
+            return
+        time.sleep(1)
+    sys.exit(f"git fetch failed; cannot tell which slots are free: {error}\n"
+             "Run `git fetch` to find the cause, then run this command again.")
 
 
 def claim_file(path):
@@ -59,15 +73,15 @@ def state(path, busy):
         return "in use"
     if git("status", "--porcelain", cwd=path).stdout:
         return "uncommitted work"
-    if git("merge-base", "--is-ancestor", "HEAD", "origin/main", cwd=path).returncode != 0:
+    if not is_merged(path):
         return "work not merged"
-    # A new task looks merged too, also after it takes a newer main. Pull requests merge with a merge
-    # commit, so only a branch without a commit of its own has its tip on main's first-parent line.
-    branch = git("branch", "--show-current", cwd=path).stdout.strip()
-    head = git("rev-parse", "HEAD", cwd=path).stdout.strip()
-    if branch and head in git("rev-list", "--first-parent", "origin/main", cwd=path).stdout.split():
-        return "claimed, no commits"
-    return "free"
+    return "claimed, no commits" if is_claimed(path) else "free"
+
+
+def last_build(path):
+    """When this slot last built the app; 0 without one, as some crates in target/ do not make it warm."""
+    programs = [path / "target" / "debug" / name for name in ("hyperbox", "hyperbox-capture")]
+    return max((p.stat().st_mtime for p in programs if p.exists()), default=0)
 
 
 def main():
@@ -75,8 +89,8 @@ def main():
     if sys.argv[1:2] == ["warm"]:
         warm(repo)
         return
+    fetch(repo)
     with lock(repo):
-        fetch(repo)
         busy = busy_paths()
         if sys.argv[1:2] == ["list"]:
             for p in slot_paths(repo):
@@ -92,22 +106,20 @@ def main():
                     print(p)
                     return
             sys.exit(f"no slot holds {branch}")
-        for p in slot_paths(repo):
-            s = state(p, busy)
-            if s == "free (new)":
-                r = git("worktree", "add", "-b", branch, str(p), "origin/main", cwd=repo)
-            elif s.startswith("free"):
-                r = git("switch", "-c", branch, "origin/main", cwd=p)
-            else:
-                continue
-            if r.returncode != 0:
-                sys.exit(r.stderr.strip())
-            copy_env(repo, p)
-            # Copies of this tool on branches of an older main still look for it.
-            claim_file(p).write_text(f"{branch} {git('rev-parse', 'HEAD', cwd=p).stdout.strip()}\n")
-            print(p)
-            return
-        sys.exit("no free slot; use a normal worktree (it builds cold) or wait")
+        free = [p for p in slot_paths(repo) if state(p, busy).startswith("free")]
+        if not free:
+            sys.exit("no free slot; use a normal worktree (it builds cold) or wait")
+        p = max(free, key=last_build)  # the first one when all are cold
+        if p.exists():
+            r = git("switch", "-c", branch, "origin/main", cwd=p)
+        else:
+            r = git("worktree", "add", "-b", branch, str(p), "origin/main", cwd=repo)
+        if r.returncode != 0:
+            sys.exit(r.stderr.strip())
+        copy_env(repo, p)
+        # Copies of this tool on branches of an older main still look for it.
+        claim_file(p).write_text(f"{branch} {git('rev-parse', 'HEAD', cwd=p).stdout.strip()}\n")
+        print(p)
 
 
 def copy_env(repo, slot):
@@ -129,8 +141,7 @@ def warm(repo):
     """After a merge: each free slot moves to origin/main and builds the app and capture tool, so
     the next agent starts warm. A slot that is building counts as in use, so claim skips it. It stops
     before it fills the disk."""
-    with lock(repo):
-        fetch(repo)
+    fetch(repo)
     for p in slot_paths(repo):
         if low_disk(repo):
             return

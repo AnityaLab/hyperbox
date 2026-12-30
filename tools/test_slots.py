@@ -57,6 +57,7 @@ class Repo(unittest.TestCase):
         self.slots = [self.repo / ".claude" / "worktrees" / f"slot-{n}" for n in (1, 2)]
         for path in self.slots:
             git("worktree", "add", "-q", "--detach", path, "origin/main", cwd=self.repo)
+        self.path = self.slots[0]
         self.enterContext(contextlib.chdir(self.repo))
 
     def program(self, name, script):
@@ -64,6 +65,14 @@ class Repo(unittest.TestCase):
         path = self.root / "bin" / name
         path.write_text(f"#!/bin/sh\n{script}\n")
         path.chmod(0o755)
+
+    def file(self, name, hours, worktree=None):
+        """A build file of this age."""
+        path = (worktree or self.path) / "target" / "debug" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(0o755)  # programs can run; the 48 hour rule looks at this
+        os.utime(path, (time.time() - hours * HOUR,) * 2)
+        return path
 
     def run_tool(self, tool, *args):
         out = io.StringIO()
@@ -73,6 +82,28 @@ class Repo(unittest.TestCase):
 
     def claim(self, branch):
         return Path(self.run_tool(slot, "claim", branch).strip())
+
+    def start_claim(self, branch, reaches):
+        """A claim in a process of its own, when it has made this folder."""
+        claim = subprocess.Popen([sys.executable, TOOLS / "slot.py", "claim", branch], stdout=subprocess.PIPE, text=True)
+        while claim.poll() is None and not reaches.exists():
+            time.sleep(0.01)
+        return claim
+
+    def slow_switch(self):
+        """`git switch` waits until a second claim switches too, one second at most. It waits outside the
+        slot, as a process in the slot keeps the others out."""
+        switching = self.root / "switching"
+        self.program("git", f'''if [ "$1" = switch ]; then
+  slot=$PWD
+  cd /
+  mkdir -p "{switching}"
+  touch "{switching}/$$"
+  for _ in $(seq 100); do [ "$(ls "{switching}" | wc -l)" -ge 2 ] || sleep 0.01; done
+  cd "$slot"
+fi
+exec "{shutil.which("git")}" "$@"''')
+        return switching
 
     def state(self, path):
         return slot.state(path, disk_clean.busy_paths())
@@ -105,27 +136,65 @@ class Claim(Repo):
         self.assertEqual(self.state(path), "free")
 
     def test_two_claims_at_once_get_two_slots(self):
-        # `git switch` waits until the other claim switches too, one second at most. It waits outside
-        # the slot, as a process in the slot keeps the others out.
-        switching = self.root / "switching"
-        switching.mkdir()
-        self.program("git", f'''if [ "$1" = switch ]; then
-  slot=$PWD
-  cd /
-  touch "{switching}/$$"
-  for _ in $(seq 100); do [ "$(ls "{switching}" | wc -l)" -ge 2 ] || sleep 0.01; done
-  cd "$slot"
+        switching = self.slow_switch()
+        claims = [self.start_claim(branch, switching) for branch in ("fix/first", "fix/second")]
+        self.assertEqual([Path(claim.communicate()[0].strip()) for claim in claims], self.slots)
+
+    def test_the_slot_that_built_the_app_last_comes_first(self):
+        first, second = self.slots
+        self.file("deps/libmail-1.rlib", 1, first)  # some crates do not make a slot warm
+        self.file("hyperbox", 30, second)
+        self.assertEqual(self.claim("fix/warm"), second)
+        git("switch", "-q", "--detach", cwd=second)
+        self.file("hyperbox-capture", 40, first)
+        self.assertEqual(self.claim("fix/newest"), second)
+        git("switch", "-q", "--detach", cwd=second)
+        self.file("hyperbox-capture", 20, first)
+        self.assertEqual(self.claim("fix/newer"), first)
+
+    def hang_one_fetch(self):
+        """Origin does not answer the next fetch while this folder exists, 10 seconds at most."""
+        hanging = self.root / "hanging"
+        self.program("upload-pack", f'''if mkdir "{hanging}" 2>/dev/null; then
+  for _ in $(seq 1000); do [ ! -e "{hanging}" ] || sleep 0.01; done
+fi
+exec git upload-pack "$@"''')
+        git("config", "remote.origin.uploadpack", "upload-pack", cwd=self.repo)
+        return hanging
+
+    def test_a_fetch_that_hangs_does_not_hold_another_claim(self):
+        hanging = self.hang_one_fetch()
+        first = self.start_claim("fix/first", hanging)
+        self.assertEqual(self.claim("fix/second"), self.slots[0])
+        hanging.rmdir()
+        self.assertEqual(Path(first.communicate()[0].strip()), self.slots[1])
+
+    def test_a_fetch_that_hangs_ends_the_claim(self):
+        self.hang_one_fetch()
+        with mock.patch("slot.FETCH_LIMIT", 0.5), self.assertRaisesRegex(SystemExit, "did not end in 0.5 s\nRun `git"):
+            self.claim("fix/first")
+        self.assertEqual([self.state(path) for path in self.slots], ["free", "free"])
+        end = time.monotonic() + 5  # the program that talks to origin ends too
+        while (running := disk_clean.is_busy(self.root / "bin", disk_clean.busy_paths())) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertFalse(running)
+
+    def test_a_claim_fetches_again_when_another_fetch_holds_the_ref(self):
+        held = self.root / "held"
+        self.program("git", f'''if [ "$1" = fetch ] && mkdir "{held}" 2>/dev/null; then
+  echo "error: cannot lock ref" >&2
+  exit 1
 fi
 exec "{shutil.which("git")}" "$@"''')
+        with mock.patch("time.sleep"):
+            self.assertEqual(self.claim("fix/first"), self.slots[0])
+        self.assertTrue(held.exists())
 
-        def start(branch):
-            return subprocess.Popen([sys.executable, TOOLS / "slot.py", "claim", branch], stdout=subprocess.PIPE, text=True)
-
-        first = start("fix/first")
-        while first.poll() is None and not any(switching.iterdir()):
-            time.sleep(0.01)
-        paths = [Path(claim.communicate()[0].strip()) for claim in (first, start("fix/second"))]
-        self.assertEqual(paths, self.slots)
+    def test_a_claim_without_origin_takes_no_slot(self):
+        git("remote", "set-url", "origin", self.root / "gone", cwd=self.repo)
+        with mock.patch("time.sleep"), self.assertRaisesRegex(SystemExit, "(?s)gone.*\nRun `git fetch` to "):
+            self.claim("fix/first")
+        self.assertEqual([self.state(path) for path in self.slots], ["free", "free"])
 
 
 class Warm(Repo):
@@ -140,17 +209,36 @@ class Warm(Repo):
         self.assertIn("39.9 GB free", out.splitlines()[-1])
 
 
-class ReplacedCopies(Repo):
+class QuietSlots(Repo):
+    """Slots without a target/ after three quiet hours."""
+
     def setUp(self):
         super().setUp()
-        self.path, self.count = self.slots[0], 0
+        self.enterContext(mock.patch("time.time", return_value=time.time() + 3 * HOUR))
 
-    def file(self, name, hours):
-        path = self.path / "target" / "debug" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch(0o755)  # programs can run; the 48 hour rule looks at this
-        os.utime(path, (time.time() - hours * HOUR,) * 2)
-        return path
+    def test_a_claimed_slot_stays_and_a_free_one_goes(self):
+        claimed = self.claim("fix/quiet")
+        self.run_tool(disk_clean, "--apply")
+        self.assertEqual([path for path in self.slots if path.exists()], [claimed])
+
+    def test_a_slot_that_a_claim_takes_at_the_same_time_stays(self):
+        claim = self.start_claim("fix/late", self.slow_switch())
+        self.run_tool(disk_clean, "--apply")
+        self.assertEqual(Path(claim.communicate()[0].strip()), self.slots[0])
+        self.assertEqual([path for path in self.slots if path.exists()], self.slots[:1])
+
+    def test_a_slot_with_a_commit_after_the_plan_stays(self):
+        def take(path):  # the clean-up asks for the size when the slot is in its plan
+            git("commit", "-q", "--allow-empty", "-m", "Work", cwd=self.claim(f"fix/{path.name}"))
+            return 0
+
+        with mock.patch("disk_clean.size", take):
+            self.run_tool(disk_clean, "--apply")
+        self.assertEqual([path for path in self.slots if path.exists()], self.slots)
+
+
+class ReplacedCopies(Repo):
+    count = 0
 
     def build(self, kind, hours, package="mail", folder="deps", end=""):
         """What cargo leaves of one build: its record, and the file with the same hash."""
