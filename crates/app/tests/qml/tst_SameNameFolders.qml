@@ -153,7 +153,10 @@ Item {
                 return !!test.win?.pane?.thread && test.win.actions.current !== null && test.win.active
             }, then: () => shell.go(gmail.id, "", test.gmail.rows.find(r => r.id === test.travel)) },
             { what: "the main window shows Travel", until: () => test.settled(test.travel) && shell.threads.threadCount === 2, then: () => test.key(Qt.Key_V) },
-            { what: "the window's Move", until: () => test.picking(test.win.actions), then: () => test.pick("travel") },
+            { what: "the window's Move", until: () => test.picking(test.win.actions), then: () => {
+                check(test.win.actions.shell.scope === gmail.id, "the window knows the account that was on screen")
+                test.pick("travel")
+            } },
             { what: "the thread is back in Travel", until: () => shell.readerWindows.length === 0 && test.row(test.moved) !== null,
               then: () => test.click(test.folder(test.receipts)) },
             { what: "it left Receipts", until: () => test.settled(test.receipts) && shell.threads.threadCount === 0,

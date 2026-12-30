@@ -132,6 +132,22 @@ pub async fn move_thread(
     })
 }
 
+/// [`move_thread`] for each: one that cannot move does not stop the next ones. Gives back how many
+/// Threads changed, and the first error.
+pub async fn move_threads(
+    engine: &Engine,
+    moves: Vec<(ThreadId, FolderId, Option<FolderId>)>,
+) -> (usize, Option<Error>) {
+    let (mut changed, mut error) = (0, None);
+    for (thread, to, from) in moves {
+        match move_thread(engine, thread, to, from).await {
+            Ok(undo) => changed += usize::from(!undo.is_empty()),
+            Err(e) => error = error.or(Some(e)),
+        }
+    }
+    (changed, error)
+}
+
 /// Adds the Folders `add` to the Thread's Messages and takes `remove` away. The undo gives each
 /// back only where the move changed it.
 pub async fn move_to(
@@ -310,6 +326,22 @@ mod tests {
         let travel = t.folder_id("Travel").await;
         let steps = move_thread(&t.engine, thread, travel, None).await.unwrap();
         assert_eq!(steps, []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thread_that_cannot_move_does_not_stop_the_next_ones() {
+        let (t, thread) = thread(imap_account(), &[&["INBOX"]]).await;
+        let travel = t.folder_id("Travel").await;
+        let moves = vec![
+            (ThreadId(99), travel, None),
+            (thread, FolderId(99), None),
+            (thread, travel, None),
+            // It is in Travel now.
+            (thread, travel, None),
+        ];
+        let (changed, error) = move_threads(&t.engine, moves).await;
+        assert_eq!(changed, 1);
+        assert!(matches!(error, Some(Error::NotFound(_))), "{error:?}");
     }
 
     /// A move of an older version saved the Folders of the whole Thread.

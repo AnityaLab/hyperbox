@@ -411,12 +411,13 @@ AppFrame {
         if (selecting && entry.id === "move") actionBar.showMoveReason()
         else compose.notify(entry.reason)
     }
-    // A bulk Archive, Delete, Move to Inbox or Move (ActionBar README "Motion"): the rows fade
-    // together over duration-exit, then fold while the rows below close the gap over
-    // duration-base, then leave. The cursor goes to the thread that comes back to the reader, or
-    // to the first row after them; the toast names the count. The checked drafts leave the same
-    // way (`kind` "drafts"), each row by its entryKey. `detail`: a move's { destination, name },
-    // and for drafts how many checked ones stay (`kept`).
+    // A bulk Archive, Delete or Move (ActionBar README "Motion"): the rows fade together over
+    // duration-exit, then fold while the rows below close the gap over duration-base, then leave.
+    // The cursor goes to the thread that comes back to the reader, or to the first row after them;
+    // the toast names the count. The `rows` of a "move" are the moves of ReaderActions; a thread
+    // that stays in the list (a search) keeps its row. The checked drafts leave the same way
+    // (`kind` "drafts"), each row by its entryKey. `detail`: the `name` of a move's folder, and for
+    // drafts how many checked ones stay (`kept`).
     property var removal: null
     function removeTogether(rows, kind, detail = {}) {
         // A second action while rows still leave: the first ends at once, so neither is lost.
@@ -425,7 +426,12 @@ AppFrame {
             rows = rows.filter(r => checks.rowOf(r.id) >= 0)
             if (rows.length === 0) return
         }
-        const ids = rows.map(r => r.id)
+        const ids = rows.filter(r => kind !== "move" || r.leaves).map(r => r.id)
+        if (ids.length === 0) {
+            inbox.moveThreads(JSON.stringify(rows), detail.name)
+            inbox.clearChecked()
+            return
+        }
         const at = ids.map(id => checks.rowOf(id)).filter(i => i >= 0)
         const idAt = i => kind === "drafts" ? draftRows.get(i).entryKey : inbox.threadId(i)
         let next = kind !== "drafts" && !paged && paneOpen && inbox.rowOf(heldThread) >= 0 && !ids.includes(heldThread) ? heldThread : null
@@ -457,11 +463,10 @@ AppFrame {
             if (draftsView && r.next !== null) list.currentIndex = draftRows.rowOf(r.next)
             return
         }
+        if (r.kind === "move") inbox.moveThreads(JSON.stringify(r.rows), r.name)
         for (const row of r.rows) {
             if (r.kind === "archive") inbox.archive(row.id)
             else if (r.kind === "delete") inbox.trash(row.id)
-            else if (r.kind === "inbox") inbox.moveTo(row.id, row.inboxId, row.inSpam ? row.spamId : row.inTrash ? row.trashId : actions.sourceFolder(row))
-            else inbox.moveTo(row.id, r.destination, actions.sourceFolder(row))
         }
         list.leavingRows = []
         inbox.clearChecked()
@@ -470,12 +475,7 @@ AppFrame {
             const ids = r.rows.map(row => row.id)
             if (r.kind === "archive") offerUnarchive(ids)
             else offerUndoTrash(ids)
-            return
         }
-        // Undo of the other moves comes with the engine's undo call.
-        const threads = threadCount(r.rows.length)
-        compose.showToast({ message: r.kind === "inbox" ? qsTr("Moved %1 to Inbox").arg(threads) : qsTr("Moved %1 to %2").arg(threads).arg(r.name),
-                            icon: "check" })
     }
     function threadCount(n) { return n === 1 ? qsTr("1 thread") : qsTr("%1 threads").arg(n.toLocaleString(Format.locale, "f", 0)) }
     // After an archive (E, the row's button, a row swipe, a selection): the toast offers Undo (Z).
@@ -519,7 +519,7 @@ AppFrame {
     function openThreadWindow(thread) {
         let win = readerWindows.find(w => w.threadId === thread)
         if (!win) {
-            win = readerWindowComponent.createObject(root, { shell: root, threadId: thread, folderId: root.folderId, mailbox: root.mailbox, searching: inbox.searching })
+            win = readerWindowComponent.createObject(root, { shell: root, threadId: thread, scope: root.scope, folderId: root.folderId, mailbox: root.mailbox, searching: inbox.searching })
             win.closeRequested.connect(() => closeThreadWindow(win))
             readerWindows = readerWindows.concat([win])
         }
@@ -636,6 +636,11 @@ AppFrame {
     Connections {
         target: inbox
         function onNotice(text) { compose.notify(text) }
+        function onThreadsMoved(changed, asked, name) {
+            compose.showToast({ message: changed === 0 ? qsTr("Already in %1").arg(name)
+                                       : asked === 1 ? qsTr("Moved to %1").arg(name)
+                                       : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name), icon: "check" })
+        }
     }
     // Over the reader, 24 px above its bottom (.hb-toast; artboards Offline and ImapFirstSync).
     // The update offer is about the whole app, not the open thread: it centres in the window.
@@ -1065,6 +1070,7 @@ AppFrame {
         return scope === account && mailbox === key && folderId === (row?.id ?? -1)
     }
     function setMailbox(account, key, row, revealAccount = true) {
+        endRemoval()
         pendingThread = -1
         draftReaderThread = -1
         if (singleAccount && account < 0) account = nav.accounts[0].id
