@@ -447,10 +447,11 @@ async fn a_gmail_message_is_gone_only_when_every_mailbox_was_searched() {
     assert!(matches!(applied, Err(Error::Server { .. })), "{applied:?}");
 
     // The person can hide All Mail from IMAP: an archived message is only there.
-    let mut server = world.imap.lock();
-    server.open_again("Trash");
-    server.mailboxes.retain(|m| m.path != "All Mail");
-    drop(server);
+    {
+        let mut server = world.imap.lock();
+        server.open_again("Trash");
+        server.mailboxes.retain(|m| m.path != "All Mail");
+    }
     let applied = source.apply(&forever("gm:9")).await;
     assert_eq!(applied.unwrap(), Applied::Unchanged);
     assert_eq!(left(&world), all);
