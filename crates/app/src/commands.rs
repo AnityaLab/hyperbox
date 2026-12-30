@@ -132,20 +132,32 @@ pub async fn move_thread(
     })
 }
 
-/// [`move_thread`] for each: one that cannot move does not stop the next ones. Gives back how many
-/// Threads changed, and the first error.
+/// What [`move_threads`] did: the Threads that changed, in the order of the moves, the steps that
+/// undo them all, and the first error.
+#[derive(Debug, Default)]
+pub struct MovedThreads {
+    pub threads: Vec<ThreadId>,
+    pub undo: Vec<Undo>,
+    pub error: Option<Error>,
+}
+
+/// [`move_thread`] for each: one that cannot move does not stop the next ones.
 pub async fn move_threads(
     engine: &Engine,
     moves: Vec<(ThreadId, FolderId, Option<FolderId>)>,
-) -> (usize, Option<Error>) {
-    let (mut changed, mut error) = (0, None);
+) -> MovedThreads {
+    let mut done = MovedThreads::default();
     for (thread, to, from) in moves {
         match move_thread(engine, thread, to, from).await {
-            Ok(undo) => changed += usize::from(!undo.is_empty()),
-            Err(e) => error = error.or(Some(e)),
+            Ok(undo) if undo.is_empty() => {}
+            Ok(undo) => {
+                done.threads.push(thread);
+                done.undo.extend(undo);
+            }
+            Err(e) => done.error = done.error.or(Some(e)),
         }
     }
-    (changed, error)
+    done
 }
 
 /// Adds the Folders `add` to the Thread's Messages and takes `remove` away. The undo gives each
@@ -260,6 +272,16 @@ pub async fn undo(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
     Ok(())
 }
 
+/// [`undo`] for the steps of one action on many Threads: a step that fails does not stop the
+/// others. The first error comes back at the end.
+pub async fn undo_each(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
+    let mut result = Ok(());
+    for step in steps.into_iter().rev() {
+        result = result.and(undo(engine, vec![step]).await);
+    }
+    result
+}
+
 /// Each Message's Folders.
 async fn folders_of(engine: &Engine, thread: ThreadId) -> Result<Vec<Vec<FolderId>>> {
     engine
@@ -339,8 +361,10 @@ mod tests {
             // It is in Travel now.
             (thread, travel, None),
         ];
-        let (changed, error) = move_threads(&t.engine, moves).await;
-        assert_eq!(changed, 1);
+        let moved = move_threads(&t.engine, moves).await;
+        assert_eq!(moved.threads, [thread]);
+        assert_eq!(moved.undo.len(), 1);
+        let error = moved.error;
         assert!(matches!(error, Some(Error::NotFound(_))), "{error:?}");
     }
 

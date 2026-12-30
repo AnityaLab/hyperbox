@@ -315,10 +315,19 @@ pub mod qobject {
         #[qsignal]
         fn notice(self: Pin<&mut ThreadListModel>, text: QString);
         /// A `moveThreads` of `asked` Threads ended and `changed` of them moved: the others were
-        /// in the Folder already, or `notice` came before.
+        /// in the Folder already, or `notice` came before. `undo` is the action's number for
+        /// `MailService.undoAction` (0: nothing to undo), and `thread` the first one that moved
+        /// (-1: none, or the list shows another place by now).
         #[qsignal]
         #[cxx_name = "threadsMoved"]
-        fn threads_moved(self: Pin<&mut ThreadListModel>, changed: i32, asked: i32, name: QString);
+        fn threads_moved(
+            self: Pin<&mut ThreadListModel>,
+            changed: i32,
+            asked: i32,
+            name: QString,
+            undo: i32,
+            thread: f64,
+        );
     }
 }
 
@@ -1385,22 +1394,30 @@ impl qobject::ThreadListModel {
         });
         let moves: Vec<_> = moves.collect();
         let (asked, name) = (count(moves.len()), name.to_string());
+        let place = (self.view.mailbox.clone(), self.view.scope);
         let qt = self.qt_thread();
         let s = service();
         s.spawn_change(async move {
-            let (changed, error) = crate::commands::move_threads(&s.engine, moves).await;
+            let moved = crate::commands::move_threads(&s.engine, moves).await;
+            let undo = s.undo_log.keep(moved.undo);
             let _ = qt.queue(move |mut model| {
                 // The reload shows a Thread that did not leave.
                 let next = model.started + 1;
                 let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
                 model.as_mut().rust_mut().hidden.extend(settled);
-                if let Some(e) = &error {
+                if let Some(e) = &moved.error {
                     let text = e.to_string();
                     model.as_mut().notice(QString::from(text.as_str()));
                 }
-                if changed > 0 || error.is_none() {
+                let changed = count(moved.threads.len());
+                if changed > 0 || moved.error.is_none() {
                     let name = QString::from(name.as_str());
-                    model.as_mut().threads_moved(count(changed), asked, name);
+                    let same = (&model.view.mailbox, model.view.scope) == (&place.0, place.1);
+                    let first = moved.threads.first().filter(|_| same);
+                    let first = first.map_or(-1.0, |t| t.0 as f64);
+                    model
+                        .as_mut()
+                        .threads_moved(changed, asked, name, undo, first);
                 }
                 model.reload();
             });
