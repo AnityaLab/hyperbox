@@ -492,6 +492,24 @@ fn got(answer: Value, ids: &[String]) -> Result<Got> {
     reading.done()
 }
 
+/// One look at an Email: the Email state of the account (for `ifInState`), and the mailboxes
+/// that hold the Email, `None` when the server has no such Email.
+pub(crate) async fn look(
+    api: &Api,
+    account: &str,
+    id: &str,
+) -> Result<(String, Option<Vec<String>>)> {
+    let ids = [id.to_owned()];
+    let get = Call {
+        name: "Email/get",
+        args: json!({ "accountId": account, "ids": ids, "properties": ["id", "mailboxIds"] }),
+    };
+    let answer = api.call_in(&[get], Lane::Now).await?.remove(0);
+    let state = state_of(&answer, "state")?;
+    let email = got(answer, &ids)?.found.pop();
+    Ok((state, email.map(|email| email.folders()).transpose()?))
+}
+
 /// The answers of `Email/get` for a set of asked ids: every one is found or not found, once,
 /// and nothing else comes, else the answer is unreadable.
 struct Reading<'a> {
