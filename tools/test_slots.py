@@ -35,9 +35,11 @@ class Repo(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (self.root / "bin").mkdir()
+        # No maintenance: git starts it in the background after a commit, and the slot is in use until it ends.
+        config = self.root / "gitconfig"
+        config.write_text("[user]\nname = Test\nemail = test@example.com\n[maintenance]\nauto = false\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env |= {"PATH": f"{self.root / 'bin'}:{env['PATH']}", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
-        env |= {f"GIT_{who}_{what}": "test@example.com" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
+        env |= {"PATH": f"{self.root / 'bin'}:{env['PATH']}", "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}
         self.enterContext(mock.patch.dict(os.environ, env, clear=True))
         self.enterContext(mock.patch("shutil.disk_usage", lambda _: mock.Mock(free=self.free)))
         self.built = self.root / "built"
