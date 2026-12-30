@@ -842,12 +842,12 @@ impl State {
     }
 }
 
-/// Drops one UID from the defer list. The retry cursor exists only while that list does.
 /// The `below` of a mailbox seen for the first time: every UID under its UIDNEXT waits.
 pub(crate) fn below_for(uidnext: u32) -> u32 {
     if uidnext == 0 { u32::MAX } else { uidnext }
 }
 
+/// Drops one UID from the defer list. The retry cursor exists only while that list does.
 fn drop_deferred_uid(folder: &mut FolderState, uid: u32) {
     if folder.id_defer.remove(&uid) && folder.id_defer.is_empty() {
         folder.id_retry = 0;
