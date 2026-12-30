@@ -487,13 +487,6 @@ AppFrame {
             if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
         })
     }
-    // The same after a delete, from every path: Undo puts each message back in its own folders.
-    function offerUndoTrash(ids) {
-        compose.showToast({ message: qsTr("Moved %1 to Trash").arg(threadCount(ids.length)), icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
-            for (const id of ids) MailService.undoTrash(id)
-            if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
-        })
-    }
     // The same after a move, one Undo for all its threads (`undo`, the action's number). `thread`,
     // the first of them, opens again where it left the list, in every folder.
     function offerUndoMove(message, undo, thread) {
@@ -501,6 +494,13 @@ AppFrame {
         compose.showToast({ message, icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
             MailService.undoAction(undo)
             if (root.place === from && !inbox.searching && inbox.rowOf(thread) < 0) root.unarchived = thread
+        })
+    }
+    // The same after a delete, from every path: Undo puts each message back in its own folders.
+    function offerUndoTrash(ids) {
+        compose.showToast({ message: qsTr("Moved %1 to Trash").arg(threadCount(ids.length)), icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
+            for (const id of ids) MailService.undoTrash(id)
+            if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
         })
     }
     function searchSender(address) {
