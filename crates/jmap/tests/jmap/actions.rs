@@ -157,3 +157,42 @@ async fn trash_without_a_trash_folder_is_rejected() {
         Err(Error::Rejected(_))
     ));
 }
+
+#[tokio::test]
+async fn a_permanent_delete_destroys_only_the_mail_that_is_in_the_trash_alone() {
+    let fake = fake_with_mail().await;
+    let trashed = json!({ "mb-trash": true });
+    let both = json!({ "mb-trash": true, "mb-travel": true });
+    for (id, mailboxes) in [("e2", &trashed), ("e3", &both), ("e4", &trashed)] {
+        let mut state = fake.state();
+        let mut email = state.emails[0].clone();
+        email["id"] = json!(id);
+        email["mailboxIds"] = mailboxes.clone();
+        state.emails.push(email);
+    }
+    let jmap = client(&fake);
+    for (id, applied) in [
+        ("e1", Applied::Unchanged),
+        ("e2", Applied::Gone),
+        ("e3", Applied::Unchanged),
+    ] {
+        let delete = Action::Delete {
+            remote_id: id.into(),
+        };
+        assert_eq!(jmap.apply(&delete).await.unwrap(), applied, "{id}");
+    }
+    let state = fake.state();
+    let left: Vec<_> = state
+        .emails
+        .iter()
+        .map(|e| (&e["id"], &e["mailboxIds"]))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (&json!("e1"), &json!({ "mb-inbox": true })),
+            (&json!("e3"), &json!({ "mb-travel": true })),
+            (&json!("e4"), &trashed),
+        ]
+    );
+}

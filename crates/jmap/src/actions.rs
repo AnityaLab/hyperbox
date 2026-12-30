@@ -7,7 +7,7 @@
 //! - A move patches only the mailboxes added and removed (`mailboxIds/<id>`). An Email can be
 //!   in several mailboxes, so labels work too. Archive is such a move.
 //! - Trash sets the Email's mailboxes to the Trash mailbox alone, found by its role. Nothing is
-//!   destroyed: the server decides when trashed mail goes.
+//!   destroyed: the server decides when trashed mail goes, or the person deletes it for good.
 //! - Every change is safe to send again after a lost answer: the same patch gives the same
 //!   Email. JMAP ids survive a move, so the id never changes (`Applied::Unchanged`).
 //! - An Email that the server has no more (`notFound`) is a success: the change has nothing
@@ -35,11 +35,7 @@ pub(crate) async fn apply(api: &Api, action: &Action) -> Result<Applied> {
             let trash = trash(api).await?;
             (remote_id, json!({ "mailboxIds": { trash: true } }))
         }
-        Action::Delete { .. } => {
-            return Err(Error::Rejected(
-                "Hyperbox cannot delete this message forever yet.".into(),
-            ));
-        }
+        Action::Delete { remote_id } => return delete_forever(api, remote_id).await,
     };
     if !is_id(remote_id) {
         return Err(Error::Invalid("not a JMAP message id".into()));
@@ -60,6 +56,53 @@ pub(crate) async fn apply(api: &Api, action: &Action) -> Result<Applied> {
         Some(refusal) if refusal["type"] == "notFound" => Ok(Applied::Unchanged),
         Some(refusal) => Err(set_error(refusal)),
         None => Err(error::unreadable()),
+    }
+}
+
+/// Destroys an Email that is only in the Trash; one that is also in another mailbox leaves the
+/// Trash. Its mailboxes are read just before, so one that left the Trash stays.
+async fn delete_forever(api: &Api, id: &str) -> Result<Applied> {
+    if !is_id(id) {
+        return Err(Error::Invalid("not a JMAP message id".into()));
+    }
+    let trash = trash(api).await?;
+    let session = api.session_in(Lane::Now).await?;
+    let get = Call {
+        name: "Email/get",
+        args: json!({ "accountId": session.account, "ids": [id], "properties": ["mailboxIds"] }),
+    };
+    let answer = api.call_in(&[get], Lane::Now).await?.remove(0);
+    let list = answer["list"].as_array().ok_or_else(error::unreadable)?;
+    let Some(email) = list.first() else {
+        return Ok(Applied::Gone);
+    };
+    let mailboxes = email["mailboxIds"]
+        .as_object()
+        .ok_or_else(error::unreadable)?;
+    if !mailboxes.contains_key(&trash) {
+        return Ok(Applied::Unchanged);
+    }
+    let (change, applied) = if mailboxes.len() == 1 {
+        (json!({ "destroy": [id] }), Applied::Gone)
+    } else {
+        let patch = json!({ format!("mailboxIds/{trash}"): null });
+        (json!({ "update": { id: patch } }), Applied::Unchanged)
+    };
+    let mut args = change;
+    args["accountId"] = json!(session.account);
+    let set = Call {
+        name: "Email/set",
+        args,
+    };
+    let answer = api.call_in(&[set], Lane::Now).await?.remove(0);
+    let refused = ["notDestroyed", "notUpdated"]
+        .iter()
+        .filter_map(|part| answer[*part].as_object())
+        .flat_map(Map::values)
+        .find(|refusal| refusal["type"] != "notFound");
+    match refused {
+        Some(refusal) => Err(set_error(refusal)),
+        None => Ok(applied),
     }
 }
 
