@@ -1506,7 +1506,8 @@ async fn rechecking_the_cached_folder_head_confirms_relabels_and_deletions() {
 
 #[tokio::test]
 async fn server_search_translates_the_query_and_only_fetches_matching_headers() {
-    use hyperbox_core::contract::query::{Query, Term, parse};
+    use hyperbox_core::contract::model::FolderId;
+    use hyperbox_core::contract::query::{FolderRef, Query, Term, parse};
 
     let (server, source) = fake_gmail().await;
     // Unsupported clauses and literals must not send a wider query.
@@ -1525,6 +1526,13 @@ async fn server_search_translates_the_query_and_only_fetches_matching_headers() 
     assert!(matches!(
         source
             .search(&unsafe_value, 2, None, &std::collections::HashSet::new())
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let app_id = Query::default().and(Term::In(FolderRef::Id(FolderId(1))));
+    assert!(matches!(
+        source
+            .search(&app_id, 2, None, &std::collections::HashSet::new())
             .await,
         Err(Error::Invalid(_))
     ));

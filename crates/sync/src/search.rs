@@ -1,7 +1,7 @@
 //! Server search membership is durable. Headers and bodies remain in the mail store.
 use hyperbox_core::contract::Result;
-use hyperbox_core::contract::model::{AccountId, ThreadId};
-use hyperbox_core::contract::query::{Query, Term};
+use hyperbox_core::contract::model::{AccountId, Folder, ThreadId};
+use hyperbox_core::contract::query::{FolderRef, Query, Term};
 use hyperbox_core::contract::store::CachedSearch;
 
 use crate::Engine;
@@ -38,6 +38,26 @@ fn provider_query(account: AccountId, query: &Query) -> Option<Query> {
         provider_query.clauses.push(clause);
     }
     (!provider_query.clauses.is_empty()).then_some(provider_query)
+}
+
+/// The query as a source reads it: with the name of a Folder, not its ID. `None` when there is
+/// nothing to ask the server, as for a Folder that the account does not have.
+pub(crate) fn by_folder_name(query: &Query, folders: &[Folder]) -> Option<Query> {
+    let mut asked = Query::default();
+    for clause in &query.clauses {
+        let mut clause = clause.clone();
+        if let Term::In(FolderRef::Id(id)) = clause.term {
+            // The name can also be the one of a Folder whose mail matches. The caller checks each
+            // hit in the store, so a hit too many does no harm and a missing one would.
+            if clause.negated {
+                continue;
+            }
+            let folder = folders.iter().find(|f| f.id == id)?;
+            clause.term = Term::In(FolderRef::Name(folder.name.clone()));
+        }
+        asked.clauses.push(clause);
+    }
+    (!asked.clauses.is_empty()).then_some(asked)
 }
 
 impl Engine {

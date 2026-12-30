@@ -985,6 +985,63 @@ async fn server_search_cache_shares_downloads_and_survives_an_offline_restart() 
     );
 }
 
+/// Two Folders of one account can have the same name. A source knows only the name; the hits
+/// belong to the Folder that was open.
+#[tokio::test(start_paused = true)]
+async fn a_server_search_in_a_folder_asks_for_its_name_and_is_kept_for_this_folder_only() {
+    use hyperbox_core::contract::model::FolderId;
+    use hyperbox_core::contract::query::{FolderRef, Term};
+    let mut folders = imap_folders();
+    folders.push(folder("Work/2026", "2026", None));
+    folders.push(folder("Home/2026", "2026", None));
+    let fake = Fake::new(folders);
+    let Change::Summary(mut hit) = fake.summary(7, 7) else {
+        unreachable!()
+    };
+    hit.folders = vec!["Work/2026".into()];
+    fake.script().search_page.push(hit);
+    let t = setup(imap_account(), fake.clone()).await;
+    t.start();
+    run_for(1).await;
+    let work = t.folder_id("Work/2026").await;
+    let home = t.folder_id("Home/2026").await;
+    let words = || Query::default().and(Term::Text("onlyinbody".into()));
+    let within = |folder| words().and(Term::In(folder));
+
+    let (hits, more) = t
+        .engine
+        .search_remote(t.account, &within(FolderRef::Id(work)), 25)
+        .await
+        .unwrap();
+    assert_eq!((hits.len(), more), (1, false));
+    assert_eq!(
+        fake.script().searches,
+        [within(FolderRef::Name("2026".into()))]
+    );
+    let cached = |folder| t.engine.cached_search(t.account, folder);
+    let of_work = within(FolderRef::Id(work));
+    assert_eq!(cached(&of_work).await.unwrap().unwrap().threads, hits);
+    let of_home = within(FolderRef::Id(home));
+    assert_eq!(cached(&of_home).await.unwrap(), None);
+
+    // The account has no such Folder: no mail can match, so there is nothing to ask.
+    let gone = within(FolderRef::Id(FolderId(9_999)));
+    assert_eq!(
+        t.engine.search_remote(t.account, &gone, 25).await.unwrap(),
+        (vec![], false)
+    );
+    assert_eq!(fake.calls("search").len(), 1);
+
+    // Outside one Folder: its name would also leave out the mail of the other one.
+    let mut outside = within(FolderRef::Id(work));
+    outside.clauses.last_mut().unwrap().negated = true;
+    t.engine
+        .search_remote(t.account, &outside, 25)
+        .await
+        .unwrap();
+    assert_eq!(fake.script().searches.last(), Some(&words()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn new_mail_is_a_delivery_after_the_initial_sync_once_across_folder_and_account_reads() {
     use hyperbox_core::contract::source::Changes;

@@ -44,6 +44,11 @@ pub(crate) fn criteria(query: &Query, gmail: bool) -> Result<Command> {
     let mut positive_folder = None;
     for clause in &query.clauses {
         if let Term::In(folder) = &clause.term {
+            if let FolderRef::Id(_) = folder {
+                return Err(Error::Invalid(
+                    "This IMAP server cannot search for this folder.".into(),
+                ));
+            }
             if !clause.negated
                 && positive_folder
                     .replace(folder)
@@ -102,6 +107,7 @@ fn matches(folder: &RemoteFolder, reference: &FolderRef) -> bool {
     match reference {
         FolderRef::Role(role) => folder.role == Some(*role),
         FolderRef::Name(name) => folder.name.eq_ignore_ascii_case(name),
+        FolderRef::Id(_) => false,
     }
 }
 
