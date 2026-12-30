@@ -329,6 +329,7 @@ async fn run_sync(
 
     // This page returns the structural changes, including ones search had stashed.
     state.clear_pending();
+    let changes = run.into_changes(session, &mut state).await?;
     let cursor = state.encode();
     if more && since == Some(&cursor) {
         return Err(Error::Server {
@@ -338,7 +339,7 @@ async fn run_sync(
     }
     let copies = state.closed_copies(&unopened);
     let changes = Changes {
-        changes: run.into_changes(session, &state).await?,
+        changes,
         cursor,
         more,
         unopened,
@@ -516,7 +517,7 @@ pub(crate) async fn folder_page(
         serde_json::to_string(&(path, mailbox.uidvalidity, high))
             .expect("a mailbox page is plain data"),
     );
-    changes.extend(run.into_changes(session, &state).await?);
+    changes.extend(run.into_changes(session, &mut state).await?);
     state.clear_pending();
     Ok((
         Changes {
@@ -694,7 +695,7 @@ impl Run {
         }));
     }
 
-    async fn into_changes(self, session: &mut Session, state: &State) -> Result<Vec<Change>> {
+    async fn into_changes(self, session: &mut Session, state: &mut State) -> Result<Vec<Change>> {
         let gmail_folders = if session.gmail() {
             session.gmail_folders().await?.to_vec()
         } else {
@@ -775,7 +776,15 @@ impl Run {
         }
         // A vanished UID may only mean Gmail removed one label. Confirm the account-wide
         // message before removing its row (and its cached body) from the store.
-        for id in gone {
+        // One look finds all messages that are gone for good.
+        let missing = match gone.len() {
+            0 | 1 => BTreeSet::new(),
+            _ => gmail::missing(session, &gone).await?.unwrap_or_default(),
+        };
+        changes.extend(missing.iter().map(|&id| Change::Deleted {
+            remote_id: gmail::remote_id(id),
+        }));
+        for id in gone.difference(&missing).copied() {
             changes.extend(gmail::recheck(session, id, Some(state)).await?);
         }
         Ok(changes)
@@ -1013,6 +1022,10 @@ async fn scan(
     };
     let mut new_above: BTreeSet<u32> = BTreeSet::new();
     if let Some(present) = &present {
+        let has_mail = !known.is_empty() || !given.is_empty();
+        if present.is_empty() && has_mail && session.hides_mail(mailbox).await? {
+            return Ok(None);
+        }
         let gone = known.keys().filter(|uid| !present.contains(uid));
         found.vanished.extend(gone);
         found.given_gone = given;
@@ -1448,7 +1461,7 @@ fn is_inbox(path: &str) -> bool {
     path.eq_ignore_ascii_case("INBOX")
 }
 
-fn mailbox_unavailable() -> Error {
+pub(crate) fn mailbox_unavailable() -> Error {
     Error::Server {
         message: "the mailbox could not be opened for headers".into(),
         retry_after: None,

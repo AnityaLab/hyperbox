@@ -2,6 +2,7 @@
 //! with a test certificate. No network, no real accounts.
 
 mod connect;
+mod elsewhere;
 mod hardening;
 mod imap;
 mod kept;

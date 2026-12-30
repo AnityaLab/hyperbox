@@ -17,6 +17,7 @@ use crate::codes;
 use crate::db::State;
 use crate::delta;
 use crate::jobs::Marker;
+use crate::leftovers;
 use crate::outcomes::Landed;
 use crate::queue::Older;
 
@@ -215,6 +216,9 @@ impl Worker {
                 if let Err(e) = self.recheck(&unopened).await {
                     log::warn!("account {}: the state of changed messages: {e}", account.0);
                 }
+                if let Err(e) = self.leftovers(&unopened).await {
+                    log::warn!("account {}: old mail in Trash and Spam: {e}", account.0);
+                }
                 return deferred.map_or(Ok(()), Err);
             }
             drop(guard);
@@ -256,6 +260,53 @@ impl Worker {
             self.report_copies(saved.copies);
         }
         Ok(())
+    }
+
+    /// Removes the mail that an older Hyperbox left in Trash and Spam (`crate::leftovers`). The
+    /// Account is done when the server answered for all of it.
+    async fn leftovers(&self, unopened: &[FolderId]) -> Result<()> {
+        let account = self.account;
+        let unopened = unopened.to_vec();
+        let folders = self
+            .db
+            .call(move |s| leftovers::unchecked(s, account, &unopened))
+            .await?;
+        let Some(folders) = folders else {
+            return Ok(());
+        };
+        let mut failed = None;
+        for ids in folders {
+            for ids in ids.chunks(SWEEP_CHUNK) {
+                let changes = match self.source.recheck_members(ids).await {
+                    Ok(changes) => changes,
+                    // The other Folder can still answer.
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        break;
+                    }
+                };
+                let now = self.clock.mail_now_ms();
+                let saved = self
+                    .db
+                    .call(move |s| {
+                        let gone = leftovers::gone(s, account, changes)?;
+                        let page = parse_page(account, gone, &HashMap::new(), Read::History, now);
+                        save(s, account, page, None, false, false)
+                    })
+                    .await?;
+                if saved.changed {
+                    self.emit(Event::ThreadsChanged { account });
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => {
+                self.db
+                    .call(move |s| s.queue.set_leftovers_checked(account))
+                    .await
+            }
+        }
     }
 
     /// The end of a full sync: removes the stored Messages it did not see (a changed IMAP

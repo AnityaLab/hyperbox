@@ -636,25 +636,35 @@ impl Session {
         if mailbox.exists == 0 {
             return Ok(from_status.max(1));
         }
-        let command = Command::new("UID FETCH").raw("* (UID)");
-        let answer = match self
-            .run(command, |r| matches!(r, Response::Fetch(..)))
-            .await
-        {
-            Ok(answer) => answer,
+        let highest = match self.highest_uid().await {
+            Ok(highest) => highest,
             Err(Error::Rejected(_)) if self.usable() => return Ok(from_status),
             Err(e) => return Err(e),
         };
-        let highest = answer
+        Ok(highest
+            .map_or(0, |uid| uid.saturating_add(1))
+            .max(from_status))
+    }
+
+    /// The UID of the last message of the open mailbox. `None` when the server names none.
+    async fn highest_uid(&mut self) -> Result<Option<u32>> {
+        let command = Command::new("UID FETCH").raw("* (UID)");
+        let answer = self
+            .run(command, |r| matches!(r, Response::Fetch(..)))
+            .await?;
+        Ok(answer
             .into_iter()
             .filter_map(|r| match r {
                 Response::Fetch(_, attributes) => fetched(attributes).map(|f| f.uid),
                 _ => None,
             })
-            .max();
-        Ok(highest
-            .map_or(0, |uid| uid.saturating_add(1))
-            .max(from_status))
+            .max())
+    }
+
+    /// Whether the server counts messages in the open mailbox and names not even the last one.
+    /// Then an answer without messages does not say that they are gone.
+    pub(crate) async fn hides_mail(&mut self, mailbox: Mailbox) -> Result<bool> {
+        Ok(mailbox.exists > 0 && self.highest_uid().await?.is_none())
     }
 
     /// Opens a mailbox to change it.

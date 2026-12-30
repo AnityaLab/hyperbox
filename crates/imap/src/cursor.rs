@@ -255,6 +255,25 @@ impl State {
             .is_some_and(|f| f.gmail_ids.values().any(|&known| known == id))
     }
 
+    /// Records the copy of a Gmail message in a mailbox that is tracked already.
+    pub(crate) fn record_gmail(
+        &mut self,
+        path: &str,
+        uidvalidity: u32,
+        uid: u32,
+        id: u64,
+        flags: Flags,
+    ) {
+        if let Some(f) = self
+            .folders
+            .iter_mut()
+            .find(|f| f.path == path && f.uidvalidity == uidvalidity)
+        {
+            f.known.insert(uid, flags);
+            f.gmail_ids.insert(uid, id);
+        }
+    }
+
     /// Starts tracking a mailbox. Nothing in it is known yet: every UID under its UIDNEXT
     /// waits. The Message-ID index starts complete, because there is nothing to index;
     /// only a mailbox decoded from an older cursor needs a backfill.

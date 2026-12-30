@@ -1,10 +1,16 @@
 //! Gmail's X-GM-EXT-1 identities and labels. A mailbox UID is only a locator.
+use std::collections::{BTreeSet, HashMap};
+
 use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::{Change, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 
 use crate::cursor::State;
 use crate::session::{Budget, Command, Fetched, Session};
+use crate::uidset::UidSet;
+
+/// Most message ids in one search. More would make a line that a server can refuse.
+const SEARCHED_IDS: usize = 50;
 
 pub(crate) fn remote_id(id: u64) -> String {
     format!("gm:{id}")
@@ -80,15 +86,64 @@ pub(crate) async fn locate(
             retry_after: None,
         });
     }
-    Ok(found)
+    Ok(found.map(|(path, _, uid)| (path, uid)))
 }
 
-/// The first mailbox that has the message, and the mailboxes that did not open before it.
+/// Those of `ids` that the account does not have any more: All Mail, Trash and Spam are complete
+/// together, so all three must open, and none of them has the message. Empty when one of them
+/// is hidden from IMAP, `None` when one does not open or names its messages only in part.
+pub(crate) async fn missing(
+    session: &mut Session,
+    ids: &BTreeSet<u64>,
+) -> Result<Option<BTreeSet<u64>>> {
+    let mut left = ids.clone();
+    for role in [FolderRole::All, FolderRole::Trash, FolderRole::Spam] {
+        let folders = session.gmail_folders().await?;
+        let Some(path) = folders
+            .iter()
+            .find(|f| f.role == Some(role))
+            .map(|f| f.remote_id.clone())
+        else {
+            return Ok(Some(BTreeSet::new()));
+        };
+        if session.try_examine(&path).await?.is_none() {
+            return Ok(None);
+        }
+        let asked: Vec<u64> = left.iter().copied().collect();
+        for ids in asked.chunks(SEARCHED_IDS) {
+            let last = ids.len() - 1;
+            let keys = ids.iter().enumerate().map(|(i, id)| match i == last {
+                true => format!("X-GM-MSGID {id}"),
+                false => format!("OR X-GM-MSGID {id} "),
+            });
+            let search = Command::search().raw(keys.collect::<String>());
+            let hits: UidSet = session.uid_search(search).await?.into_iter().collect();
+            if hits.is_empty() {
+                continue;
+            }
+            let answer = session
+                .uid_fetch(&hits.to_string(), "(UID X-GM-MSGID)", None, Budget::Listing)
+                .await?;
+            let named = answer.messages.iter().filter(|m| hits.contains(m.uid));
+            let named: HashMap<u32, u64> = named
+                .filter_map(|m| m.gmail_id.map(|id| (m.uid, id)))
+                .collect();
+            if named.len() != hits.iter().count() {
+                return Ok(None);
+            }
+            left.retain(|id| !named.values().any(|named| named == id));
+        }
+    }
+    Ok(Some(left))
+}
+
+/// The first mailbox that has the message, with its UIDVALIDITY and the UID there, and the
+/// mailboxes that did not open before it.
 async fn find(
     session: &mut Session,
     id: u64,
     write: bool,
-) -> Result<(Option<(String, u32)>, Vec<String>)> {
+) -> Result<(Option<(String, u32, u32)>, Vec<String>)> {
     let mut folders = session.gmail_folders().await?.to_vec();
     let mut refreshed = false;
     loop {
@@ -108,15 +163,15 @@ async fn find(
             } else {
                 session.try_examine(&path).await?
             };
-            if opened.is_none() {
+            let Some(opened) = opened else {
                 unopened.push(path);
                 continue;
-            }
+            };
             let hits = session
                 .uid_search(Command::search().raw(format!("X-GM-MSGID {id}")))
                 .await?;
             if let Some(&uid) = hits.first() {
-                return Ok((Some((path, uid)), unopened));
+                return Ok((Some((path, opened.uidvalidity, uid)), unopened));
             }
         }
         // A kept reader session can outlive its folder list. Gmail can expose a
@@ -134,16 +189,17 @@ async fn find(
 }
 
 /// Reconcile a vanished mailbox UID or a rejected action against the current server labels.
-/// `state` is the one of the sync. A rejected action has none: a message that can be in a
-/// mailbox that did not open gives no change then, and the next sync asks again.
+/// `state` is the one of the sync, and it learns where the message is now. A rejected action has
+/// none: a message that can be in a mailbox that did not open gives no change then, and the next
+/// sync asks again.
 pub(crate) async fn recheck(
     session: &mut Session,
     id: u64,
-    state: Option<&State>,
+    state: Option<&mut State>,
 ) -> Result<Vec<Change>> {
     let remote = remote_id(id);
     let (found, unopened) = find(session, id, false).await?;
-    let Some((path, uid)) = found else {
+    let Some((path, uidvalidity, uid)) = found else {
         // A Gmail user can hide All Mail, Spam or Trash from IMAP, and one of them can
         // refuse to open. A message leaving the last visible folder can still exist there.
         let folders = session.gmail_folders().await?;
@@ -185,6 +241,11 @@ pub(crate) async fn recheck(
         .ok_or_else(incomplete)?;
     let flags = message.flags.ok_or_else(incomplete)?;
     let folders = memberships(session.gmail_folders().await?, &path, message)?;
+    // The mailbox can lose the message again before a scan names it there. Without its UID no
+    // later sync would see that.
+    if let Some(state) = state {
+        state.record_gmail(&path, uidvalidity, uid, id, flags);
+    }
     Ok(vec![
         Change::Flags {
             remote_id: remote.clone(),
