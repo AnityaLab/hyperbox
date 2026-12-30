@@ -1,6 +1,8 @@
 //! A Thread that moves to a Folder, on each account type: which of its Messages move, what each
 //! one leaves, and the undo.
 
+use std::time::Duration;
+
 use hyperbox_conformance::engine::*;
 use hyperbox_conformance::mail::*;
 use hyperbox_core::contract::Error;
@@ -738,6 +740,26 @@ async fn a_move_and_its_undo_wait_while_offline() {
         m.t.fake.script().down = None;
         run_for(120).await;
         assert_eq!(m.on_the_server()[0], "Travel", "{kind:?}");
+    }
+}
+
+/// The undo waits for a move that is on its way, and follows one that the server has.
+#[tokio::test(start_paused = true)]
+async fn an_undo_after_the_move_left_takes_it_back_on_the_server() {
+    for kind in every_kind() {
+        for seconds in [2, 20] {
+            let m = Mail::new(kind, &["INBOX", "Sent"]).await;
+            m.t.fake.script().apply_delay = Some(Duration::from_secs(5));
+            let moved = m.move_to("Travel", None).await;
+            run_for(seconds).await;
+            let arrived = m.on_the_server()[0] == "Travel";
+            assert_eq!(arrived, seconds == 20, "{kind:?}");
+            m.undo("Travel", &moved).await.unwrap();
+            assert_eq!(m.here().await, ["INBOX", "Sent"], "{kind:?}");
+            run_for(120).await;
+            assert_eq!(m.on_the_server(), ["INBOX", "Sent"], "{kind:?}");
+            assert_eq!(m.here().await, ["INBOX", "Sent"], "{kind:?}");
+        }
     }
 }
 
