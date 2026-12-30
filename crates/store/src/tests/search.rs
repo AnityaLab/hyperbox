@@ -249,7 +249,10 @@ fn in_an_id_matches_one_folder_and_not_the_others_with_its_name() {
         }],
     };
     assert_eq!(c.find(&outside_work), ids(&["school", "theirs"]));
-    assert!(c.term(id(FolderId(9_999))).is_empty(), "a folder that is gone");
+    assert!(
+        c.term(id(FolderId(9_999))).is_empty(),
+        "a folder that is gone"
+    );
     assert_eq!(c.count(&Query::default().and(id(work))).threads, 2);
     assert_eq!(c.count(&Query::default().and(id(home))).threads, 2);
 }

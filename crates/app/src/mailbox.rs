@@ -3,7 +3,7 @@
 //! bridge objects (`ThreadListModel`, `Mailboxes`) run them.
 
 use hyperbox_core::archive;
-use hyperbox_core::contract::model::{Account, AccountId, Folder, FolderRole};
+use hyperbox_core::contract::model::{Account, AccountId, Folder, FolderId, FolderRole};
 use hyperbox_core::contract::query::{Clause, FolderRef, Query, Term};
 use serde::Serialize;
 use serde_json::Value;
@@ -19,16 +19,17 @@ pub enum Mailbox {
     Archive,
     Spam,
     Trash,
-    /// A Folder by its name (a Gmail label is a Folder, labels.md).
-    Folder(String),
+    /// A Folder by its ID, because two Folders of an Account can have the same name (a Gmail
+    /// label is a Folder, labels.md).
+    Folder(FolderId),
 }
 
 impl Mailbox {
     /// The mailbox of a sidebar key (`inbox`, `starred`, `sent`, `drafts`, `archive`, `spam`,
-    /// `trash`), or of a Folder name when `folder` is not empty.
-    pub fn parse(key: &str, folder: &str) -> Option<Self> {
-        if !folder.is_empty() {
-            return Some(Mailbox::Folder(folder.to_owned()));
+    /// `trash`), or `folder` when there is one.
+    pub fn parse(key: &str, folder: Option<FolderId>) -> Option<Self> {
+        if let Some(id) = folder {
+            return Some(Mailbox::Folder(id));
         }
         Some(match key {
             "inbox" => Mailbox::Inbox,
@@ -95,10 +96,10 @@ pub fn query(mailbox: &Mailbox, account: Option<AccountId>, archive: Option<&Fol
             Some(f) if f.role == Some(FolderRole::Archive) => {
                 vec![role(false, FolderRole::Archive)]
             }
-            Some(f) => vec![clause(false, Term::In(FolderRef::Name(f.name.clone())))],
+            Some(f) => vec![clause(false, Term::In(FolderRef::Id(f.id)))],
             None => NOT_ARCHIVED.iter().map(|r| role(true, *r)).collect(),
         },
-        Mailbox::Folder(name) => vec![clause(false, Term::In(FolderRef::Name(name.clone())))],
+        Mailbox::Folder(id) => vec![clause(false, Term::In(FolderRef::Id(*id)))],
     };
     if let Some(account) = account {
         clauses.push(clause(false, Term::Account(account)));
@@ -156,11 +157,11 @@ pub enum Counted {
 
 /// One row under an open Account in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Row {
+pub struct Row<'a> {
     /// `inbox`, `starred` … for a mailbox; empty for a Folder.
     pub key: &'static str,
-    /// The Folder's full name for its query (`Work/Clients`); empty for a mailbox.
-    pub folder: String,
+    /// The Folder that the row opens; `None` for a mailbox.
+    pub folder: Option<&'a Folder>,
     /// What the row shows: the last part of a Folder path (`Clients`).
     pub label: String,
     pub icon: &'static str,
@@ -192,12 +193,12 @@ const CATEGORIES: [&str; 4] = [
 /// The sidebar rows of an Account: its mailboxes, its Gmail categories, then its own Folders
 /// A–Z, each sub-folder under its parent (`/` separates the parts, as Gmail and most IMAP
 /// servers do). Folders with a role are the mailboxes above (Important stays hidden).
-pub fn rows(folders: &[Folder]) -> Vec<Row> {
+pub fn rows(folders: &[Folder]) -> Vec<Row<'_>> {
     let mut rows: Vec<Row> = MAILBOXES
         .iter()
         .map(|&(key, label, icon, counted)| Row {
             key,
-            folder: String::new(),
+            folder: None,
             label: label.into(),
             icon,
             depth: 0,
@@ -221,10 +222,10 @@ pub fn rows(folders: &[Folder]) -> Vec<Row> {
     rows
 }
 
-fn folder_row(f: &Folder, depth: usize, counted: Counted) -> Row {
+fn folder_row(f: &Folder, depth: usize, counted: Counted) -> Row<'_> {
     Row {
         key: "",
-        folder: f.name.clone(),
+        folder: Some(f),
         label: f.name.rsplit('/').next().unwrap_or(&f.name).to_owned(),
         icon: "folder",
         depth,
@@ -234,14 +235,13 @@ fn folder_row(f: &Folder, depth: usize, counted: Counted) -> Row {
 
 /// The query that counts a row of `account`.
 pub fn row_query(row: &Row, account: &Account, folders: &[Folder]) -> Query {
-    let mailbox = Mailbox::parse(row.key, &row.folder).unwrap_or(Mailbox::Inbox);
+    let mailbox = Mailbox::parse(row.key, row.folder.map(|f| f.id)).unwrap_or(Mailbox::Inbox);
     query(&mailbox, Some(account.id), archive_folder(account, folders))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperbox_core::contract::model::FolderId;
 
     fn folder(id: i64, remote_id: &str, name: &str, role: Option<FolderRole>) -> Folder {
         Folder {
@@ -277,25 +277,44 @@ mod tests {
         let chosen = folder(2, "Work/Done", "Done", None);
         assert_eq!(
             query(&Mailbox::Archive, Some(AccountId(1)), Some(&chosen)).clauses[0],
-            clause(false, Term::In(FolderRef::Name("Done".into())))
+            clause(false, Term::In(FolderRef::Id(FolderId(2))))
         );
     }
 
     #[test]
-    fn a_folder_lists_by_name_in_its_account() {
-        let q = query(&Mailbox::Folder("Travel".into()), Some(AccountId(2)), None);
+    fn a_folder_lists_by_its_id_in_its_account() {
+        let q = query(&Mailbox::Folder(FolderId(7)), Some(AccountId(2)), None);
         assert_eq!(
             q.clauses,
             [
-                clause(false, Term::In(FolderRef::Name("Travel".into()))),
+                clause(false, Term::In(FolderRef::Id(FolderId(7)))),
                 clause(false, Term::Account(AccountId(2)))
             ]
         );
         assert_eq!(
-            Mailbox::parse("inbox", "Travel"),
-            Some(Mailbox::Folder("Travel".into()))
+            Mailbox::parse("inbox", Some(FolderId(7))),
+            Some(Mailbox::Folder(FolderId(7)))
         );
-        assert_eq!(Mailbox::parse("outbox", ""), None);
+        assert_eq!(Mailbox::parse("outbox", None), None);
+    }
+
+    #[test]
+    fn each_of_two_folders_with_one_name_has_its_own_row_and_number() {
+        let folders = [
+            folder(1, "Work/2026", "2026", None),
+            folder(2, "Home/2026", "2026", None),
+        ];
+        let account = &hyperbox_demo::demo_accounts()[0];
+        let rows = rows(&folders);
+        let own = &rows[MAILBOXES.len()..];
+        assert_eq!(own.len(), 2);
+        for (row, folder) in own.iter().zip(&folders) {
+            assert_eq!(row.folder, Some(folder));
+            assert_eq!(
+                row_query(row, account, &folders).clauses[0],
+                clause(false, Term::In(FolderRef::Id(folder.id)))
+            );
+        }
     }
 
     #[test]

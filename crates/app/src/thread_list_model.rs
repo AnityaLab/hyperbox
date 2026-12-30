@@ -204,15 +204,10 @@ pub mod qobject {
 
         /// Shows a mailbox: `account` is an Account id, or -1 for all Accounts;
         /// `mailbox` is `inbox`, `starred`, `sent`, `drafts`, `archive`, `spam` or `trash`;
-        /// a `folder` name, when not empty, shows that Folder instead.
+        /// a `folder` above 0, the ID of a Folder, shows that Folder instead.
         #[qinvokable]
         #[cxx_name = "setView"]
-        fn set_view(
-            self: Pin<&mut ThreadListModel>,
-            account: f64,
-            mailbox: &QString,
-            folder: &QString,
-        );
+        fn set_view(self: Pin<&mut ThreadListModel>, account: f64, mailbox: &QString, folder: f64);
 
         /// View options for the mailbox on screen: `group` is none, date, sender or
         /// account; `filters` the "Show only" names (unread, starred, files) joined by commas.
@@ -511,7 +506,7 @@ impl View {
             let folder = folders
                 .iter()
                 .find(|f| match &self.mailbox {
-                    Mailbox::Folder(name) => f.name == *name,
+                    Mailbox::Folder(id) => f.id == *id,
                     _ => f.role == role,
                 })
                 .map(|f| f.remote_id.clone());
@@ -1537,10 +1532,9 @@ impl qobject::ThreadListModel {
         } else {
             match search(&text) {
                 Ok(mut query) => {
-                    if let Mailbox::Folder(name) = &self.view.mailbox {
-                        query = query.and(Term::In(
-                            hyperbox_core::contract::query::FolderRef::Name(name.clone()),
-                        ));
+                    if let Mailbox::Folder(id) = self.view.mailbox {
+                        query =
+                            query.and(Term::In(hyperbox_core::contract::query::FolderRef::Id(id)));
                     }
                     (Some(query), String::new())
                 }
@@ -1633,8 +1627,9 @@ impl qobject::ThreadListModel {
         });
     }
 
-    fn set_view(mut self: Pin<&mut Self>, account: f64, mailbox: &QString, folder: &QString) {
-        let Some(mailbox) = Mailbox::parse(&mailbox.to_string(), &folder.to_string()) else {
+    fn set_view(mut self: Pin<&mut Self>, account: f64, mailbox: &QString, folder: f64) {
+        let folder = (folder > 0.0).then_some(FolderId(folder as i64));
+        let Some(mailbox) = Mailbox::parse(&mailbox.to_string(), folder) else {
             return;
         };
         let view = View {
@@ -1748,6 +1743,45 @@ mod tests {
         assert_eq!(view.folders(&store).unwrap(), [(imap, None)]);
         view.search = Some(Query::default());
         assert!(view.folders(&store).unwrap().is_empty());
+    }
+
+    /// The server lists its Folder by `remote_id`, the store by its ID: another Folder with the
+    /// same name has its own list.
+    #[test]
+    fn a_folder_view_holds_only_its_own_folder() {
+        use hyperbox_core::contract::source::RemoteFolder;
+        let mut store = hyperbox_store::SqliteStore::in_memory().unwrap();
+        let account = crate::service::google_account("omar@example.org".into(), "Work".into(), 1);
+        let account = store.add_account(&account).unwrap();
+        let remote = ["Work/2026", "Home/2026"].map(|remote_id| RemoteFolder {
+            remote_id: remote_id.into(),
+            name: "2026".into(),
+            role: None,
+        });
+        let folders = store.set_folders(account, &remote).unwrap();
+        for folder in &folders {
+            let id = &folder.remote_id;
+            let raw = format!("From: Lina <lina@example.com>\r\nSubject: {id}\r\n\r\nText.\r\n");
+            let (mut meta, body) = hyperbox_mime::parse(raw.as_bytes(), account, id, None).unwrap();
+            meta.folders = vec![folder.id];
+            store.upsert_message(&meta, &body).unwrap();
+        }
+        for folder in folders {
+            let view = View {
+                mailbox: Mailbox::Folder(folder.id),
+                scope: Some(account),
+                ..Default::default()
+            };
+            let page = Page {
+                before: None,
+                limit: 10,
+            };
+            let shown = store.threads(&view.query(&store).unwrap(), page).unwrap();
+            let subjects: Vec<_> = shown.iter().map(|t| &t.subject).collect();
+            assert_eq!(subjects, [&folder.remote_id]);
+            let remote = (account, Some(folder.remote_id));
+            assert_eq!(view.folders(&store).unwrap(), [remote]);
+        }
     }
 
     /// The Thread of a send can be far down the mailbox, outside the loaded page: the read finds
