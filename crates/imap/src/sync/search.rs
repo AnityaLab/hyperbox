@@ -335,8 +335,8 @@ pub(crate) async fn run(
             }
         } else {
             let (found, unreadable) = fetch_headers(session, &state, &missing).await?;
-            if !unreadable.is_empty() {
-                return Err(mailbox_unavailable());
+            if let Some(refused) = unreadable.into_values().next() {
+                return Err(refused);
             }
             headers.extend(found);
         }
