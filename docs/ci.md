@@ -10,6 +10,7 @@ A pull request merges only when CI's `ci-ok` passes, and the nightly build runs 
 
 | Step | What runs | When |
 | --- | --- | --- |
+| i18n | `tools/i18n.py check`: the translations keep their placeholders and tags | a translation changed |
 | fmt | `cargo fmt --all --check` | always |
 | clippy | `cargo clippy -p … --all-targets -- -D warnings` | a crate changed |
 | test | `cargo nextest run --profile ci -p …` | a crate changed |
