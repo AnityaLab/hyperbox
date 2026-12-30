@@ -47,10 +47,10 @@ def fetch(repo):
     end = time.monotonic() + FETCH_LIMIT
     for _ in range(3):
         # Its own session: the limit also ends the program that talks to origin, and no password prompt waits.
-        with subprocess.Popen(["git", "fetch", "-q", "origin"], cwd=repo, stderr=subprocess.PIPE, text=True,
-                              start_new_session=True) as p:
+        with subprocess.Popen(["git", "fetch", "-q", "origin"], cwd=repo, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, start_new_session=True) as p:
             try:
-                error = p.communicate(timeout=end - time.monotonic())[1].strip()
+                error = p.communicate(timeout=end - time.monotonic())[0].strip()
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, signal.SIGTERM)  # git removes its lock files
                 error = f"it did not end in {FETCH_LIMIT} s"
@@ -86,10 +86,10 @@ def last_build(path):
 
 def main():
     repo = repo_root()
+    fetch(repo)
     if sys.argv[1:2] == ["warm"]:
         warm(repo)
         return
-    fetch(repo)
     with lock(repo):
         busy = busy_paths()
         if sys.argv[1:2] == ["list"]:
@@ -141,7 +141,6 @@ def warm(repo):
     """After a merge: each free slot moves to origin/main and builds the app and capture tool, so
     the next agent starts warm. A slot that is building counts as in use, so claim skips it. It stops
     before it fills the disk."""
-    fetch(repo)
     for p in slot_paths(repo):
         if low_disk(repo):
             return

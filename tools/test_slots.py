@@ -140,6 +140,11 @@ class Claim(Repo):
         claims = [self.start_claim(branch, switching) for branch in ("fix/first", "fix/second")]
         self.assertEqual([Path(claim.communicate()[0].strip()) for claim in claims], self.slots)
 
+    def test_cold_slots_go_in_order_and_a_missing_one_is_made(self):
+        self.assertEqual([self.claim(f"fix/{n}") for n in range(slot.SLOTS)], slot.slot_paths(self.repo))
+        with self.assertRaisesRegex(SystemExit, "no free slot"):
+            self.claim("fix/more")
+
     def test_the_slot_that_built_the_app_last_comes_first(self):
         first, second = self.slots
         self.file("deps/libmail-1.rlib", 1, first)  # some crates do not make a slot warm
@@ -171,13 +176,13 @@ exec git upload-pack "$@"''')
 
     def test_a_fetch_that_hangs_ends_the_claim(self):
         self.hang_one_fetch()
+        start = time.monotonic()
         with mock.patch("slot.FETCH_LIMIT", 0.5), self.assertRaisesRegex(SystemExit, "did not end in 0.5 s\nRun `git"):
             self.claim("fix/first")
-        self.assertEqual([self.state(path) for path in self.slots], ["free", "free"])
-        end = time.monotonic() + 5  # the program that talks to origin ends too
-        while (running := disk_clean.is_busy(self.root / "bin", disk_clean.busy_paths())) and time.monotonic() < end:
+        while disk_clean.is_busy(self.root / "bin", disk_clean.busy_paths()):  # the program that talks to origin
             time.sleep(0.01)
-        self.assertFalse(running)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual([self.state(path) for path in self.slots], ["free", "free"])
 
     def test_a_claim_fetches_again_when_another_fetch_holds_the_ref(self):
         held = self.root / "held"
@@ -210,16 +215,17 @@ class Warm(Repo):
 
 
 class QuietSlots(Repo):
-    """Slots without a target/ after three quiet hours."""
+    """What the clean-up does with slots without a target/ after three quiet hours."""
 
     def setUp(self):
         super().setUp()
         self.enterContext(mock.patch("time.time", return_value=time.time() + 3 * HOUR))
 
-    def test_a_claimed_slot_stays_and_a_free_one_goes(self):
-        claimed = self.claim("fix/quiet")
-        self.run_tool(disk_clean, "--apply")
-        self.assertEqual([path for path in self.slots if path.exists()], [claimed])
+    def test_only_a_claimed_slot_stays(self):
+        claimed, free, other = self.claim("fix/quiet"), self.slots[1], self.repo / ".claude" / "worktrees" / "other"
+        git("worktree", "add", "-q", "-b", "fix/other", other, "origin/main", cwd=self.repo)
+        self.assertIn(f"keep   {claimed}  (claimed, no commits)", self.run_tool(disk_clean, "--apply"))
+        self.assertEqual([path.exists() for path in (claimed, free, other)], [True, False, False])
 
     def test_a_slot_that_a_claim_takes_at_the_same_time_stays(self):
         claim = self.start_claim("fix/late", self.slow_switch())
