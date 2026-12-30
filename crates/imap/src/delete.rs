@@ -116,10 +116,10 @@ async fn copies_to_remove(session: &mut Session, path: &str, ids: &[&str]) -> Re
     })
 }
 
-/// [`Session::delete`]. When it fails, the messages lose the mark `\Deleted` again: they stay,
-/// and another app removes what has the mark.
+/// [`Session::delete`], and a look that the messages are gone. When it fails, the ones that stay
+/// lose the mark `\Deleted` again: another app removes what has the mark.
 pub(crate) async fn remove(session: &mut Session, uids: &UidSet) -> Result<()> {
-    let removed = session.delete(uids).await;
+    let removed = delete_and_look(session, uids).await;
     if removed.is_err()
         && session.usable()
         && let Err(e) = session
@@ -129,6 +129,17 @@ pub(crate) async fn remove(session: &mut Session, uids: &UidSet) -> Result<()> {
         log::warn!("IMAP: a message that stays keeps the mark \\Deleted: {e}");
     }
     removed
+}
+
+async fn delete_and_look(session: &mut Session, uids: &UidSet) -> Result<()> {
+    session.delete(uids).await?;
+    // Without the right to delete here, a server can answer OK and do nothing (RFC 4314 §4).
+    if session.uid_present(&uids.to_string()).await?.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Rejected(
+        "This mail server does not let Hyperbox delete mail from this folder. Delete it on the website of the provider.".into(),
+    ))
 }
 
 pub(crate) fn retry(message: &str) -> Error {

@@ -293,15 +293,18 @@ async fn the_trash_of_a_team_keeps_its_messages() {
 
 #[tokio::test]
 async fn a_refused_expunge_takes_the_mark_off_again() {
-    let world = world(PLAIN).await;
-    put(&world, "one", &["Trash"]);
-    world.imap.lock().fail_next("UID EXPUNGE", "NO [NOPERM] no");
+    // Dovecot answers OK and does nothing when the person has no right to delete in the folder.
+    for answer in ["NO [NOPERM] no", "OK nothing expunged"] {
+        let world = world(PLAIN).await;
+        put(&world, "one", &["Trash"]);
+        world.imap.lock().fail_next("UID EXPUNGE", answer);
 
-    let applied = delete(&world, "Trash/104:1").await;
-    assert!(matches!(applied, Err(Error::Rejected(_))), "{applied:?}");
-    assert_eq!(left(&world), ["Trash:1"]);
-    // Another app expunges what has the mark.
-    assert!(world.imap.lock().flags_of("Trash", 1).is_empty());
+        let applied = delete(&world, "Trash/104:1").await;
+        assert!(matches!(applied, Err(Error::Rejected(_))), "{applied:?}");
+        assert_eq!(left(&world), ["Trash:1"]);
+        // Another app expunges what has the mark.
+        assert!(world.imap.lock().flags_of("Trash", 1).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -384,6 +387,18 @@ async fn gmail_deletes_the_message_with_the_id() {
         assert_eq!(applied.unwrap(), expected, "{path}");
         assert_eq!(left(&world), stay, "{path}");
     }
+}
+
+#[tokio::test]
+async fn a_gmail_message_that_the_server_keeps_is_not_gone() {
+    let (world, source) = gmail(["Trash", "Trash", "Spam"]).await;
+    world
+        .imap
+        .lock()
+        .fail_next("UID EXPUNGE", "OK nothing expunged");
+    let applied = source.apply(&forever("gm:1")).await;
+    assert!(matches!(applied, Err(Error::Rejected(_))), "{applied:?}");
+    assert_eq!(left(&world), ["Trash:1", "Trash:2", "Spam:1"]);
 }
 
 #[tokio::test]
