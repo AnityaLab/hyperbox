@@ -1,11 +1,12 @@
-//! One Account's loop. Each round sends the Outbox Messages that are due, then the queued
-//! jobs, in slices (`local_work`), then (when a sync is due) asks the source what the server
-//! offers (`connect`) and syncs, then loads a page of older mail when the app asked; a long
-//! sync stops between pages for one slice (`syncing.rs`). A round stops at the
-//! first error, and the error kind decides what happens next (contract `Error`). While the loop
-//! waits after a good round, it downloads the bodies of recent mail (`bodies.rs`). While the
-//! mail service is blocked (contract v14d), the loop only sends the Outbox until
+//! One Account's mail loop. Each round sends the queued jobs, in slices (`local_work`), then
+//! (when a sync is due) asks the source what the server offers (`connect`) and syncs, then loads
+//! a page of older mail when the app asked; a long sync stops between pages for one slice
+//! (`syncing.rs`). A round stops at the first error, and the error kind decides what happens next
+//! (contract `Error`). While the loop waits after a good round, it downloads the bodies of recent
+//! mail (`bodies.rs`). While the mail service is blocked (contract v14d), the loop waits for
 //! [`Engine::retry_service`](crate::Engine::retry_service).
+//!
+//! The Outbox is not part of this loop: it has its own task beside it (`outbox_lane.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -29,11 +30,11 @@ use crate::{AccountState, Event, Service, SyncPhase};
 
 /// The longest the loop sleeps without a look at the clock: monotonic time stops while the
 /// computer is suspended, wall time (the Outbox send times) does not.
-const MAX_SLEEP: Duration = Duration::from_secs(60);
+pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(60);
 
-/// A slice starts no job after this many, or after this time. A send, a Folder that opens and a
-/// search on the server wait for the slice: the count keeps the wait short on a fast server, the
-/// time on a slow one.
+/// A slice starts no job after this many, or after this time. A Folder that opens and a search on
+/// the server wait for the slice: the count keeps the wait short on a fast server, the time on a
+/// slow one.
 const SLICE_JOBS: usize = 20;
 const SLICE_TIME: Duration = Duration::from_secs(2);
 
@@ -66,8 +67,13 @@ pub struct Signals {
     pub calendar_online: Notify,
     /// A new calendar change is queued: send it without a refresh.
     pub calendar_kick: Notify,
-    /// New local work (an action or an Outbox Message): do it now, without a sync.
+    /// New local work of the mail loop (an action, a draft, the Sent copy): do it now, without
+    /// a sync.
     pub kick: Notify,
+    /// The Outbox changed, or what it waited for is there: look at it now (`outbox_lane.rs`).
+    pub outbox: Notify,
+    /// An Outbox Message waits for the end of a sync, which then sets `outbox`.
+    pub outbox_waits_for_sync: AtomicBool,
     /// Set with `kick`, so a long sync can see the kick between pages.
     pub kicked: AtomicBool,
     /// The app wants a page of older mail (contract v8 `MailSource::older`).
@@ -115,6 +121,16 @@ impl Signals {
     }
 }
 
+/// What the mail loop and the Outbox lane say of the Account, and what the app heard last.
+#[derive(Default)]
+pub(crate) struct Reported {
+    mail: Option<AccountState>,
+    /// The server refused the sign-in of a send: the person must sign in, also while the mail
+    /// still syncs.
+    send_refused: bool,
+    shown: Option<AccountState>,
+}
+
 /// The time between syncs while a push stream says every change: a day, which no stream lasts.
 const STREAMED: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -125,6 +141,7 @@ pub struct Worker {
     pub db: Db,
     pub events: broadcast::Sender<Event>,
     pub states: States,
+    pub(crate) reported: Mutex<Reported>,
     pub clock: Clock,
     pub signals: Arc<Signals>,
     pub poll: Duration,
@@ -165,12 +182,13 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// The state of the mail alone. The app sees `SignInNeeded` also for a refused send.
     pub(crate) fn state(&self) -> Option<AccountState> {
-        self.states
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&self.account)
-            .cloned()
+        self.lock_reported().mail.clone()
+    }
+
+    fn lock_reported(&self) -> std::sync::MutexGuard<'_, Reported> {
+        self.reported.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Records a blocked service and tells the app. False when `error` is not `Blocked`.
@@ -213,39 +231,38 @@ impl Worker {
 
     pub async fn run(self: Arc<Self>) {
         let mut backoff = Backoff::default();
-        let mut state = None;
         let mut sync_at = Instant::now();
         loop {
             if let Some((reason, help)) = self.blocked_as(Service::Mail) {
-                self.report(&mut state, AccountState::Blocked { reason, help });
-                let deadline = self.send_while_blocked(&mut backoff).await;
-                tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => {}
-                    () = self.signals.wake.notified() => {}
-                    () = self.signals.kick.notified() => {}
-                }
+                self.report(AccountState::Blocked { reason, help });
+                self.signals.wake.notified().await;
                 // After `retry_service` the mail syncs at once.
                 sync_at = Instant::now();
                 continue;
             }
             let sync_due = Instant::now() >= sync_at;
             // A retry after a failure keeps the failure state until it works: no flicker.
+            let before = self.state();
             let failed = matches!(
-                state,
+                before,
                 Some(AccountState::Offline(_) | AccountState::Failed(_))
             );
             if sync_due && !failed {
-                self.report(&mut state, AccountState::Syncing);
+                self.report(AccountState::Syncing);
             }
             // After a failure nothing runs before the next try, unless the app wakes or kicks
-            // the loop; after success, the next sync or Outbox send time.
+            // the loop; after success, the next sync or the next local work.
             let mut idle = false;
             let deadline = match self.round(sync_due).await {
                 Ok(()) => {
                     backoff.reset();
                     if sync_due {
+                        // The server answers again: a send need not wait for its own back-off.
+                        if failed || before == Some(AccountState::SignInNeeded) {
+                            self.signals.outbox.notify_one();
+                        }
                         sync_at = Instant::now() + self.poll();
-                        self.report(&mut state, AccountState::Idle);
+                        self.report(AccountState::Idle);
                     }
                     idle = true;
                     self.deadline(sync_at).await
@@ -256,7 +273,7 @@ impl Worker {
                 }
                 Err(Error::Auth(reason)) => {
                     log::info!("account {}: sign-in needed: {reason}", self.account.0);
-                    self.report(&mut state, AccountState::SignInNeeded);
+                    self.report(AccountState::SignInNeeded);
                     self.signals.wake.notified().await;
                     sync_at = Instant::now();
                     continue;
@@ -268,13 +285,13 @@ impl Worker {
                     };
                     sync_at = Instant::now() + backoff.next(retry_after);
                     log::warn!("account {}: offline, retrying: {e}", self.account.0);
-                    self.report(&mut state, AccountState::Offline(e));
+                    self.report(AccountState::Offline(e));
                     sync_at
                 }
                 Err(e) => {
                     log::warn!("account {}: sync failed: {e}", self.account.0);
                     sync_at = Instant::now() + self.poll();
-                    self.report(&mut state, AccountState::Failed(e));
+                    self.report(AccountState::Failed(e));
                     sync_at
                 }
             };
@@ -293,35 +310,7 @@ impl Worker {
         }
     }
 
-    /// While the mail service is blocked: the Outbox only (the submission is its own service).
-    /// Returns when to try the Outbox again; a refused sign-in waits for a wake or new work.
-    async fn send_while_blocked(&self, backoff: &mut Backoff) -> Instant {
-        let sent = {
-            self.signals.take_kick();
-            let _guard = self.signals.page_gate.lock().await;
-            self.send_due().await
-        };
-        match sent {
-            Ok(()) => {
-                backoff.reset();
-                self.deadline(Instant::now() + MAX_SLEEP).await
-            }
-            Err(Error::Auth(reason)) => {
-                log::info!("account {}: sign-in needed: {reason}", self.account.0);
-                Instant::now() + Duration::from_secs(24 * 60 * 60)
-            }
-            Err(e) => {
-                log::warn!("account {}: outbox: {e}", self.account.0);
-                let retry_after = match e {
-                    Error::Server { retry_after, .. } => retry_after,
-                    _ => None,
-                };
-                Instant::now() + backoff.next(retry_after)
-            }
-        }
-    }
-
-    /// A failed Outbox Message or job does not stop the sync, so new mail still comes; the
+    /// A failed job does not stop the sync, so new mail still comes; the
     /// first error is returned after it. A job that only its own Message fails gives no error
     /// here (`flush_queue`): the account shows working, and the job shows in
     /// [`Engine::failed_actions`](crate::Engine::failed_actions) when it fails for good. A
@@ -347,7 +336,7 @@ impl Worker {
             return local;
         }
         if let Err(e) = &local {
-            log::warn!("account {}: outbox or actions: {e}", self.account.0);
+            log::warn!("account {}: actions: {e}", self.account.0);
         }
         let started = self.clock.now_ms();
         let synced = match self.connect().await {
@@ -361,6 +350,9 @@ impl Worker {
         if synced.is_ok() {
             // Also when an action failed: the store has what the server had.
             self.synced.set(self.account, started);
+            if (self.signals.outbox_waits_for_sync).swap(false, Ordering::SeqCst) {
+                self.signals.outbox.notify_one();
+            }
             self.older_work().await;
         }
         let local = match local {
@@ -421,8 +413,7 @@ impl Worker {
             .unwrap_or(self.poll)
     }
 
-    /// A batch of local work: the Outbox Messages that are due, then the queued jobs, in slices
-    /// until no job may go. A large change is many slices, and what the person does meanwhile
+    /// A batch of local work: the queued jobs, in slices until no job may go. A large change is many slices, and what the person does meanwhile
     /// waits for one of them.
     async fn local_work(&self) -> Result<()> {
         let mut batch = Batch::default();
@@ -430,12 +421,10 @@ impl Worker {
         Ok(())
     }
 
-    /// One slice of the local work, a new Outbox Message first. `true` when it stopped at a
-    /// limit: more jobs can be ready.
+    /// One slice of the local work. `true` when it stopped at a limit: more jobs can be ready.
     pub(crate) async fn slice(&self, batch: &mut Batch) -> Result<bool> {
         self.signals.take_kick();
         let _guard = self.signals.page_gate.lock().await;
-        self.send_due().await?;
         self.retire_drafts().await?;
         let more = self.flush_queue(batch).await?;
         if more && batch.draft_failed {
@@ -467,60 +456,76 @@ impl Worker {
         Ok(())
     }
 
-    /// The next sync, or the next Outbox send time when it is sooner.
+    /// The next sync, or the next local work when it is sooner.
     async fn deadline(&self, sync_at: Instant) -> Instant {
         let next = sync_at.min(Instant::now() + MAX_SLEEP);
         match self.next_local_work().await {
             Ok(Some(ms)) => next.min(self.clock.instant(ms)),
             Ok(None) => next,
             Err(e) => {
-                log::warn!("account {}: outbox: {e}", self.account.0);
+                log::warn!("account {}: the next actions: {e}", self.account.0);
                 next
             }
         }
     }
 
-    /// The next due Outbox Message, server draft or queued job, of the services that are not
-    /// blocked.
+    /// The next due server draft or queued job, while the mail service is not blocked.
     pub(crate) async fn next_local_work(&self) -> Result<Option<i64>> {
         let account = self.account;
-        let outbox = !self.is_blocked(Service::Submit);
-        let mail = !self.is_blocked(Service::Mail);
-        let drafts = mail && self.mirrors_drafts() == Some(true);
-        let (now, synced) = (self.clock.now_ms(), self.synced.get(account));
+        if self.is_blocked(Service::Mail) {
+            return Ok(None);
+        }
+        let drafts = self.mirrors_drafts() == Some(true);
         self.db
             .call(move |s| {
-                let outbox = if outbox {
-                    s.queue.next_due_synced(account, now, synced)?
-                } else {
-                    None
-                };
-                let jobs = if mail {
-                    s.queue.next_job_due(account)?
-                } else {
-                    None
-                };
+                let jobs = s.queue.next_job_due(account)?;
                 let drafts = if drafts {
                     s.queue.next_draft_due(account)?
                 } else {
                     None
                 };
-                Ok(outbox.into_iter().chain(drafts).chain(jobs).min())
+                Ok(drafts.into_iter().chain(jobs).min())
             })
             .await
     }
 
-    fn report(&self, state: &mut Option<AccountState>, new: AccountState) {
-        if state.as_ref() != Some(&new) {
-            *state = Some(new.clone());
-            self.states
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.account, new.clone());
-            self.emit(Event::Account {
-                account: self.account,
-                state: new,
-            });
+    /// The mail loop's state.
+    fn report(&self, new: AccountState) {
+        let mut reported = self.lock_reported();
+        reported.mail = Some(new);
+        self.show(&mut reported);
+    }
+
+    /// Whether the server refuses the sign-in of the sends.
+    pub(crate) fn report_send_refused(&self, refused: bool) {
+        let mut reported = self.lock_reported();
+        reported.send_refused = refused;
+        self.show(&mut reported);
+    }
+
+    /// Tells the app the Account's state when it changed.
+    fn show(&self, reported: &mut Reported) {
+        let state = match &reported.mail {
+            Some(blocked @ AccountState::Blocked { .. }) => Some(blocked.clone()),
+            _ if reported.send_refused => Some(AccountState::SignInNeeded),
+            mail => mail.clone(),
+        };
+        if reported.shown == state {
+            return;
+        }
+        reported.shown = state.clone();
+        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        match state {
+            Some(state) => {
+                states.insert(self.account, state.clone());
+                drop(states);
+                self.emit(Event::Account {
+                    account: self.account,
+                    state,
+                });
+            }
+            // A send was refused before the first report of the mail loop.
+            None => drop(states.remove(&self.account)),
         }
     }
 

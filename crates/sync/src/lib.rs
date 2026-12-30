@@ -51,6 +51,7 @@ mod local;
 pub use local::Moved;
 mod moving;
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
+mod outbox_lane;
 mod outcomes;
 pub use outcomes::{OutboxEnd, OutboxOutcome, SyncedCopy};
 mod previews;
@@ -393,6 +394,8 @@ struct Running {
     /// What started it: a switch that must wait starts it again.
     session: Session,
     task: JoinHandle<()>,
+    /// The Outbox lane (`outbox_lane.rs`).
+    outbox: JoinHandle<()>,
     /// The calendar loop, while the Account has a calendar source (contract v12b).
     calendar: CalendarLoops,
 }
@@ -453,6 +456,7 @@ impl Drop for Inner {
         for r in loops.running.values() {
             r.worker.signals.select(None);
             r.task.abort();
+            r.outbox.abort();
             if let Some(calendar) = &r.calendar.task {
                 calendar.abort();
             }
@@ -580,8 +584,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Starts the Account's loop with its services (contract v14a): it sends queued work with
-    /// `session.submit`, then syncs `session.mail`, then syncs again every `poll`. The calendar
+    /// Starts the Account's loop with its services (contract v14a): it syncs `session.mail`, now
+    /// and every `poll`, and sends the queued actions. The Outbox lane beside it sends the due
+    /// Messages with `session.submit`. The calendar
     /// loop, when there is a calendar, reads the window every
     /// [`CalendarCapabilities::poll`](hyperbox_core::contract::calendar::CalendarCapabilities)
     /// of its source. `Error::Invalid` when the loop runs already or the engine is shut down. A
@@ -612,6 +617,7 @@ impl Engine {
             db: self.inner.db.clone(),
             events: self.inner.events.clone(),
             states: Arc::clone(&self.inner.states),
+            reported: Default::default(),
             clock: self.inner.clock.clone(),
             signals,
             poll,
@@ -638,12 +644,19 @@ impl Engine {
                 running.watch_folders(),
             );
         });
-        // A stopped loop (a panic) leaves its calendar loop: one calendar loop per Account.
-        let mut running_calendar = loops
-            .running
-            .remove(&account)
-            .map(|r| r.calendar)
-            .unwrap_or_default();
+        // A stopped loop (a panic) leaves its Outbox lane and its calendar loop: one of each per
+        // Account.
+        let (earlier, mut running_calendar) = match loops.running.remove(&account) {
+            Some(r) => (Some(r.outbox), r.calendar),
+            None => Default::default(),
+        };
+        let lane = Arc::clone(&worker);
+        let outbox = self.inner.runtime.spawn(async move {
+            if let Some(earlier) = earlier {
+                stop(earlier).await;
+            }
+            lane.run_outbox().await;
+        });
         self.calendar_loop(&worker, calendar, &mut running_calendar);
         loops.running.insert(
             account,
@@ -651,6 +664,7 @@ impl Engine {
                 worker,
                 session: started,
                 task,
+                outbox,
                 calendar: running_calendar,
             },
         );
@@ -917,7 +931,9 @@ impl Engine {
     pub fn wake(&self, account: AccountId) {
         if let Some(r) = self.loops().running.get(&account) {
             r.worker.source.refresh();
+            r.worker.report_send_refused(false);
             r.worker.signals.wake.notify_one();
+            r.worker.signals.outbox.notify_one();
             r.worker.signals.calendar_wake.notify_one();
         }
     }
@@ -934,7 +950,7 @@ impl Engine {
         r.worker.unblock(service);
         match service {
             Service::Mail => r.worker.signals.wake.notify_one(),
-            Service::Submit => r.worker.signals.kick(),
+            Service::Submit => r.worker.signals.outbox.notify_one(),
             Service::Calendar => r.worker.signals.calendar_wake.notify_one(),
         }
     }
@@ -1227,7 +1243,7 @@ impl Engine {
             account,
             state: OutboxState::Queued,
         });
-        self.kick(account);
+        self.kick_outbox(account);
         Ok(id)
     }
 
@@ -1293,7 +1309,7 @@ impl Engine {
             });
         }
         if !answered.queued.is_empty() {
-            self.kick(account);
+            self.kick_outbox(account);
         }
         if answered.calendar {
             self.send_calendar_actions(account);
@@ -1334,7 +1350,7 @@ impl Engine {
             account,
             state: OutboxState::Queued,
         });
-        self.kick(account);
+        self.kick_outbox(account);
         Ok(())
     }
 
@@ -1351,7 +1367,7 @@ impl Engine {
             account,
             state: OutboxState::Queued,
         });
-        self.kick(account);
+        self.kick_outbox(account);
         Ok(())
     }
 
@@ -1366,7 +1382,7 @@ impl Engine {
             .call(move |s| s.queue.send_all_queued_now(now))
             .await?;
         for account in accounts {
-            self.kick(account);
+            self.kick_outbox(account);
         }
         Ok(())
     }
@@ -1381,7 +1397,7 @@ impl Engine {
             .call(move |s| s.queue.set_undo_held(id, now, held))
             .await?
         {
-            self.kick(account);
+            self.kick_outbox(account);
         }
         Ok(())
     }
@@ -1395,6 +1411,7 @@ impl Engine {
             account,
             state: OutboxState::Undone,
         });
+        self.kick_outbox(account);
         Ok(draft)
     }
 
@@ -1528,6 +1545,7 @@ impl Engine {
         }
         for r in running {
             stop(r.task).await;
+            stop(r.outbox).await;
             r.calendar.stop().await;
         }
         let watcher = self
@@ -1550,6 +1568,7 @@ impl Engine {
         if let Some(r) = running {
             r.worker.signals.select(None);
             stop(r.task).await;
+            stop(r.outbox).await;
             r.calendar.stop().await;
             drop(r.worker.signals.page_gate.lock().await);
         }
@@ -1616,6 +1635,13 @@ impl Engine {
     fn kick(&self, account: AccountId) {
         if let Some(r) = self.loops().running.get(&account) {
             r.worker.signals.kick();
+        }
+    }
+
+    /// The Account's Outbox changed: its lane looks at it now.
+    fn kick_outbox(&self, account: AccountId) {
+        if let Some(r) = self.loops().running.get(&account) {
+            r.worker.signals.outbox.notify_one();
         }
     }
 

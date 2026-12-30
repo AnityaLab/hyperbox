@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::queue::Queue;
 
@@ -14,6 +14,9 @@ pub struct State {
     pub store: Box<dyn Store>,
     pub queue: Queue,
 }
+
+/// Keeps [`Db::settle`] and [`Db::close`] waiting ([`Db::hold`]).
+pub(crate) type Hold = OwnedRwLockReadGuard<bool>;
 
 #[derive(Clone)]
 pub struct Db {
@@ -39,7 +42,25 @@ impl Db {
         &self,
         f: impl FnOnce(&mut State) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        let open = Arc::clone(&self.open).read_owned().await;
+        self.call_held(None, f).await
+    }
+
+    /// A place in the line for a [`Db::call_held`] that starts later: whoever waits for the
+    /// calls in flight waits for that one too. `None` when someone waits already.
+    pub(crate) fn hold(&self) -> Option<Hold> {
+        Arc::clone(&self.open).try_read_owned().ok()
+    }
+
+    /// [`Db::call`] in the place that `hold` keeps.
+    pub(crate) async fn call_held<R: Send + 'static>(
+        &self,
+        hold: Option<Hold>,
+        f: impl FnOnce(&mut State) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        let open = match hold {
+            Some(open) => open,
+            None => Arc::clone(&self.open).read_owned().await,
+        };
         if !*open {
             return Err(Error::Invalid("The sync engine is shut down.".into()));
         }

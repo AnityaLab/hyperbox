@@ -987,6 +987,7 @@ impl Engine {
             state: OutboxState::Undone,
         });
         self.kick(account);
+        self.kick_outbox(account);
         Ok(editor)
     }
 

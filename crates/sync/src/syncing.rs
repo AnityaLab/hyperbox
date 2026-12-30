@@ -59,7 +59,7 @@ impl Worker {
     /// older cursor. It counts its progress and, when it reaches its end, removes the stored
     /// Messages it did not see.
     ///
-    /// Between two pages, one slice of the due Outbox Messages and jobs goes first
+    /// Between two pages, one slice of the due jobs goes first
     /// (`Worker::slice`); the rest waits for the next pages and the round after them. Its errors
     /// do not stop the sync: the first one is returned after it.
     ///
@@ -225,7 +225,7 @@ impl Worker {
             if (self.signals.take_kick() || due)
                 && let Err(e) = self.slice(&mut Batch::default()).await
             {
-                log::warn!("account {}: outbox or actions: {e}", account.0);
+                log::warn!("account {}: actions: {e}", account.0);
                 deferred.get_or_insert(e);
             }
         }
@@ -779,7 +779,7 @@ fn report_arrivals(
 
 impl Worker {
     /// After the store call of a page: the server's copies of sent Messages that it saved.
-    fn report_copies(&self, copies: Vec<(OutboxId, SyncedCopy)>) {
+    pub(crate) fn report_copies(&self, copies: Vec<(OutboxId, SyncedCopy)>) {
         for (outbox, copy) in copies {
             self.emit(Event::SentCopy {
                 account: self.account,
@@ -1305,7 +1305,7 @@ fn copies(
     }
     landed.sort();
     landed.dedup();
-    let State { store, queue } = s;
+    let store = &s.store;
     let found: Vec<Landed> = landed
         .into_iter()
         .filter_map(|id| match store.message(id) {
@@ -1329,8 +1329,19 @@ fn copies(
             }
         })
         .collect();
+    note_copies(s, account, &found)
+}
+
+/// [`Outcomes::note_copies`](crate::outcomes::Outcomes::note_copies) with the Account's own
+/// addresses.
+pub(crate) fn note_copies(
+    s: &mut State,
+    account: AccountId,
+    found: &[Landed],
+) -> Vec<(OutboxId, SyncedCopy)> {
+    let State { store, queue } = s;
     let mut own: Option<HashSet<String>> = None;
-    queue.outcomes.note_copies(account, &found, |address| {
+    queue.outcomes.note_copies(account, found, |address| {
         own.get_or_insert_with(|| own_addresses(store.as_ref(), account))
             .contains(&address.to_lowercase())
     })
