@@ -563,8 +563,9 @@ async fn an_action_in_a_closed_mailbox_is_checked_when_it_opens() {
     for answer in [REFUSED, "NO [INUSE] the mailbox is in use"] {
         world.imap.lock().refuse("Shared", answer);
         let changes = source.recheck_actions(&ids).await.unwrap();
-        // The message of the Inbox can have a copy in "Shared".
-        assert_eq!(lines(&changes), ["starred=false INBOX/101:1"], "{answer}");
+        // Nothing about the message of "Shared", and nothing about a copy there.
+        let inbox = ["moved INBOX/101:1 to INBOX", "starred=false INBOX/101:1"];
+        assert_eq!(lines(&changes), inbox, "{answer}");
         world.imap.lock().open_again("Shared");
     }
     let changes = source.recheck_actions(&ids).await.unwrap();

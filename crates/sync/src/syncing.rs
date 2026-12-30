@@ -64,33 +64,18 @@ impl Worker {
     ///
     /// At the end of the run, first the holds made before the run are decided (`decide`), then
     /// a full sync sweeps: the sweep never runs between a hold and its decision.
+    ///
+    /// The Messages to ask for (`recheck`) go first when no answer means a full sync, else last:
+    /// the pages answer for most of them.
     pub(crate) async fn sync(&self) -> Result<()> {
         let account = self.account;
         let setup = self.signals.page_gate.lock().await;
-        let rechecks = self.db.call(move |s| s.queue.rechecks(account)).await?;
-        if !rechecks.is_empty() {
-            for ids in rechecks.chunks(PAGE) {
-                let changes = self.source.recheck_actions(ids).await?;
-                if changes.is_empty() {
-                    continue;
-                }
-                let map = self.folders_for(&changes).await?;
-                let steps = parse_page(
-                    account,
-                    changes,
-                    &map,
-                    Read::History,
-                    self.clock.mail_now_ms(),
-                );
-                let saved = self
-                    .db
-                    .call(move |s| save(s, account, steps, None, false, false))
-                    .await?;
-                if saved.changed {
-                    self.emit(Event::ThreadsChanged { account });
-                }
-                self.report_copies(saved.copies);
-            }
+        if self
+            .db
+            .call(move |s| s.queue.needs_reconciliation(account))
+            .await?
+        {
+            self.recheck().await?;
         }
         let (stored, resumed, markers, known) = self
             .db
@@ -228,6 +213,10 @@ impl Worker {
                 if full {
                     self.sweep(&unopened).await?;
                 }
+                // The store has what the pages said, so an error only waits for the next sync.
+                if let Err(e) = self.recheck().await {
+                    log::warn!("account {}: the state of changed messages: {e}", account.0);
+                }
                 return deferred.map_or(Ok(()), Err);
             }
             drop(guard);
@@ -242,6 +231,31 @@ impl Worker {
                 deferred.get_or_insert(e);
             }
         }
+    }
+
+    /// Asks the server for the Messages whose state a finished job left open
+    /// (`Queue::settle_action`), and saves it.
+    async fn recheck(&self) -> Result<()> {
+        let account = self.account;
+        let rechecks = self.db.call(move |s| s.queue.rechecks(account)).await?;
+        for ids in rechecks.chunks(PAGE) {
+            let changes = self.source.recheck_actions(ids).await?;
+            if changes.is_empty() {
+                continue;
+            }
+            let map = self.folders_for(&changes).await?;
+            let now = self.clock.mail_now_ms();
+            let steps = parse_page(account, changes, &map, Read::History, now);
+            let saved = self
+                .db
+                .call(move |s| save(s, account, steps, None, false, false))
+                .await?;
+            if saved.changed {
+                self.emit(Event::ThreadsChanged { account });
+            }
+            self.report_copies(saved.copies);
+        }
+        Ok(())
     }
 
     /// The end of a full sync: removes the stored Messages it did not see (a changed IMAP
@@ -966,7 +980,7 @@ fn save(
     full: bool,
     collect: bool,
 ) -> Result<Saved> {
-    // After a move to Graph, before the jobs and the batch read the ids (`moving.rs`).
+    // After a move to Graph (`moving.rs`) or a hold, before the jobs and the batch read the ids.
     let rekeyed = {
         let messages: Vec<(&str, &str, &[FolderId])> = page
             .steps
@@ -980,6 +994,7 @@ fn save(
                 _ => None,
             })
             .collect();
+        rekey_held(s, account, &messages)?;
         crate::moving::rekey_left(s, account, &messages)?
     };
     keep_unopened(s, account, &mut page)?;
@@ -1157,6 +1172,42 @@ fn save(
     }
     s.store.set_cursor(account, cursor)?;
     Ok(saved)
+}
+
+/// Before a page saves `messages` (their id, Message-ID and Folders), each held Message takes its
+/// new id when the page has it: the only Message that the store does not have yet with this
+/// Message-ID in the move's destination. The row keeps its [`MessageId`], so an Undo still finds
+/// it. The held jobs wait for the end of the run (`Worker::decide`), which sees every page.
+fn rekey_held(
+    s: &mut State,
+    account: AccountId,
+    messages: &[(&str, &str, &[FolderId])],
+) -> Result<()> {
+    let markers = s.queue.markers(account)?;
+    if markers.is_empty() || messages.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = messages.iter().map(|m| m.0.to_owned()).collect();
+    let stored = s.store.existing_remote_ids(account, &ids)?;
+    let folders = s.store.folders(account)?;
+    for marker in markers {
+        let destination = folders
+            .iter()
+            .find(|f| marker.folder.as_ref() == Some(&f.remote_id));
+        let mut moved = messages.iter().filter(|(id, header, on)| {
+            marker.header.as_deref() == Some(header)
+                && destination.is_some_and(|f| on.contains(&f.id))
+                && !stored.iter().any(|known| known == id)
+        });
+        let (Some((new, ..)), None) = (moved.next(), moved.next()) else {
+            continue;
+        };
+        match s.store.rename_message(account, &marker.remote_id, new) {
+            Ok(()) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Adds to each change the closed Folders that have the Message: an IMAP page cannot tell about

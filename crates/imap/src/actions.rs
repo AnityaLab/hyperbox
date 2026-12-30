@@ -36,9 +36,7 @@ pub(crate) async fn apply(session: &mut Session, action: &Action) -> Result<Appl
             Some(id) if session.gmail() => gmail::move_labels(session, id, add, remove)
                 .await
                 .map(|()| Applied::Unchanged),
-            _ => already_moved(
-                move_message(session, remote_id, add, remove, Unsearchable::Reject).await,
-            ),
+            _ => already_moved(move_message(session, remote_id, add, remove, Takes::Named).await),
         },
         Action::Trash { remote_id } => {
             let folders = session.list().await?;
@@ -58,15 +56,22 @@ pub(crate) async fn apply(session: &mut Session, action: &Action) -> Result<Appl
                 .await
                 .map(|()| Applied::Unchanged);
             }
-            // Every real mailbox loses its copy. Removing from a virtual mailbox can delete
-            // the Message for good on some servers.
-            let remove: Vec<String> = folders
+            // Every own mailbox loses its copy. The copies of a team or of another person stay.
+            // Removing from a virtual mailbox can delete the Message for good on some servers.
+            let namespaces = session.namespaces().await?;
+            let (own, shared): (Vec<_>, Vec<_>) = folders
                 .iter()
                 .filter(|f| f.remote_id != trash.remote_id && !is_virtual(f.role))
-                .map(|f| f.remote_id.clone())
-                .collect();
+                .partition(|f| namespaces.own(f));
+            let home = parse_remote_id(remote_id).map(|(path, ..)| path);
+            let takes = if shared.iter().any(|f| Some(f.remote_id.as_str()) == home) {
+                Takes::OwnElseHome
+            } else {
+                Takes::Own
+            };
             let add = [trash.remote_id.clone()];
-            already_moved(move_message(session, remote_id, &add, &remove, Unsearchable::Skip).await)
+            let remove: Vec<String> = own.iter().map(|f| f.remote_id.clone()).collect();
+            already_moved(move_message(session, remote_id, &add, &remove, takes).await)
         }
     }
 }
@@ -123,6 +128,7 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
         }
         let mut paths = vec![home.clone()];
         let mut complete = true;
+        // The sync joins copies by their Message-ID: a message without one has no other copy.
         if let Some(header) = message
             .header
             .as_deref()
@@ -134,15 +140,14 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
                     Copies::Found(copies) if !copies.is_empty() => {
                         paths.push(folder.remote_id.clone());
                     }
-                    Copies::Found(_) => {}
-                    Copies::Unopened | Copies::Refused => {
+                    // The sync does not see a mailbox that does not open either.
+                    Copies::Found(_) | Copies::Unopened => {}
+                    Copies::Refused => {
                         complete = false;
                         break;
                     }
                 }
             }
-        } else {
-            complete = false;
         }
         if complete {
             changes.push(Change::Folders {
@@ -183,18 +188,24 @@ async fn set_flags(session: &mut Session, remote_id: &str, changes: &FlagChanges
     Ok(())
 }
 
-/// What `move_message` does when a mailbox in `remove` refuses `UID SEARCH HEADER Message-ID`.
+/// Which copies `move_message` takes, and what it does when a mailbox in `remove` refuses
+/// `UID SEARCH HEADER Message-ID`.
 #[derive(Clone, Copy)]
-enum Unsearchable {
-    /// Reject the action (`Action::Move`): the caller explicitly named the folder to leave.
-    Reject,
-    /// Skip unsearchable folders and still move the Message's own copy (`Action::Trash`).
-    Skip,
+enum Takes {
+    /// `Action::Move`: the copies in `remove`. The refusal rejects the action, because the caller
+    /// explicitly named the folder to leave.
+    Named,
+    /// `Action::Trash`: the copies in `remove`, the person's own mailboxes. It skips a mailbox
+    /// that cannot be searched, and still moves the copy that the id names.
+    Own,
+    /// `Action::Trash` when the id names a copy that is not the person's own. That copy goes only
+    /// when they have no other one, so a mailbox that cannot be searched rejects the action.
+    OwnElseHome,
 }
 
 /// Puts the Message in the `add` mailboxes and takes its copies out of the `remove` ones. A
 /// copy that leaves a mailbox moves to a new one when it can (UID MOVE), so the server keeps
-/// one copy; other new mailboxes get a UID COPY of the Message's own copy.
+/// one copy; other new mailboxes get a UID COPY of the Message's own copy, unless they have one.
 ///
 /// The source never picks a destination and never deletes a Message: a move that would leave
 /// the Message in no mailbox is `Rejected` before any change.
@@ -208,11 +219,11 @@ async fn move_message(
     remote_id: &str,
     add: &[String],
     remove: &[String],
-    unsearchable: Unsearchable,
+    takes: Takes,
 ) -> Result<Applied> {
     let (home, uid) = open(session, remote_id, true).await?;
-    let targets = unique(add.iter().filter(|p| **p != home && !remove.contains(p)));
-    let leaving = unique(remove.iter().filter(|p| !add.contains(p)));
+    let mut targets = unique(add.iter().filter(|p| **p != home && !remove.contains(p)));
+    let mut leaving = unique(remove.iter().filter(|p| !add.contains(p)));
     if targets.is_empty() && leaving.is_empty() {
         return Ok(Applied::Unchanged);
     }
@@ -230,19 +241,40 @@ async fn move_message(
                     copies.extend(found.into_iter().map(|c| ((*path).clone(), c.uid)));
                 }
                 Copies::Unopened => {}
-                Copies::Refused => match unsearchable {
-                    Unsearchable::Reject => {
+                Copies::Refused => match takes {
+                    Takes::Named | Takes::OwnElseHome => {
                         return Err(Error::Rejected(
                             "the server cannot search for copies in a mailbox being left".into(),
                         ));
                     }
-                    Unsearchable::Skip => {
+                    Takes::Own => {
                         leaving_refused = true;
                         break;
                     }
                 },
             }
         }
+    }
+    if matches!(takes, Takes::OwnElseHome) && copies.is_empty() {
+        // An own copy in the trash: the server did this delete before, and its answer was lost.
+        if let (Some(id), Some(trash)) = (&message_id, targets.first()) {
+            match copies_in(session, trash, &[id.as_str()]).await? {
+                Copies::Found(found) if found.is_empty() => {}
+                Copies::Found(_) => return Ok(Applied::Unchanged),
+                Copies::Unopened | Copies::Refused => {
+                    return Err(Error::Rejected(
+                        "the server cannot search for a copy in the trash".into(),
+                    ));
+                }
+            }
+        }
+        leaving.push(&home);
+        copies.push((home.clone(), uid));
+    }
+    if targets.len() > copies.len()
+        && let Some(id) = &message_id
+    {
+        targets = empty_first(session, targets, copies.len(), id).await?;
     }
 
     // The Message must stay somewhere: in a new mailbox, in its own mailbox, or in a copy
@@ -312,6 +344,27 @@ async fn move_message(
         return Ok(Applied::Unknown);
     }
     Ok(Applied::Renamed(remote_id_of(target, uidvalidity, new)))
+}
+
+/// The `targets` that get a copy, the ones without the Message first. The Undo of a delete names
+/// each former folder, also a shared one that kept its copy, and that one gets no second copy.
+/// Only when more copies move than there are empty targets, a filled one takes a copy too.
+async fn empty_first<'a>(
+    session: &mut Session,
+    targets: Vec<&'a String>,
+    moves: usize,
+    id: &str,
+) -> Result<Vec<&'a String>> {
+    let (mut empty, mut filled) = (Vec::new(), Vec::new());
+    for target in targets {
+        match copies_in(session, target, &[id]).await? {
+            Copies::Found(found) if !found.is_empty() => filled.push(target),
+            _ => empty.push(target),
+        }
+    }
+    let others = moves.saturating_sub(empty.len());
+    empty.extend(filled.into_iter().take(others));
+    Ok(empty)
 }
 
 /// The items in their first order, without repeats.

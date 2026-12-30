@@ -9,7 +9,8 @@
 //!   Message-ID is one Message across mailboxes. Later syncs use QRESYNC or CONDSTORE when the
 //!   server has them, else a UID and flag diff (module `sync`; the cursor is in module `cursor`).
 //! - `apply`: UID STORE of the changed flags only; UID MOVE (or COPY, `\Deleted` and expunge)
-//!   for moves and the trash (module `actions`).
+//!   for moves and the trash (module `actions`). The trash takes only the person's own copies
+//!   (module `namespace`).
 //! - `attachment`: `BODY.PEEK[<part>]`, decoded by the part's transfer encoding.
 //! - `append`: IMAP APPEND, for the Sent copy when the SMTP server keeps none.
 //! - [`SmtpSubmission`]: SMTP submission without the `Bcc` fields (module `smtp`). It says
@@ -42,6 +43,7 @@ mod drafts;
 mod folders;
 mod gmail;
 mod limits;
+mod namespace;
 mod net;
 mod pin;
 mod session;

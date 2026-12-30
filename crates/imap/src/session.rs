@@ -28,6 +28,7 @@ use imap_proto::{
 use rustls::ClientConfig;
 
 use crate::limits::{Limits, SearchForm, THROTTLE_SECS};
+use crate::namespace::Namespaces;
 use crate::net::Conn;
 use crate::settings::{Secret, Security, Server, bearer_failure, plain};
 use crate::uidset::{self, UidSet};
@@ -166,6 +167,7 @@ pub(crate) struct Session {
     capabilities: Vec<String>,
     pub(crate) use_gmail: bool,
     gmail_folders: Option<Vec<hyperbox_core::contract::source::RemoteFolder>>,
+    namespaces: Option<Namespaces>,
     qresync: bool,
     /// The mailbox of the last successful SELECT or EXAMINE. STATUS is not used on it
     /// (RFC 3501 §6.3.10).
@@ -245,6 +247,7 @@ impl Session {
             capabilities: Vec::new(),
             use_gmail: false,
             gmail_folders: None,
+            namespaces: None,
             qresync: false,
             selected: None,
             statuses: HashMap::new(),
@@ -280,6 +283,7 @@ impl Session {
                 qresync: false,
                 use_gmail: false,
                 gmail_folders: None,
+                namespaces: None,
                 selected: None,
                 statuses: HashMap::new(),
                 unreadable: false,
@@ -544,6 +548,22 @@ impl Session {
             self.list().await?;
         }
         Ok(self.gmail_folders.as_deref().unwrap_or_default())
+    }
+
+    /// The namespaces of the server, asked once for each connection. A server that has none, or
+    /// that refuses to tell them, gives the default.
+    pub(crate) async fn namespaces(&mut self) -> Result<&Namespaces> {
+        if self.namespaces.is_none() && self.has("NAMESPACE") {
+            match self.run(Command::new("NAMESPACE"), |_| false).await {
+                Ok(_) => {}
+                Err(Error::Rejected(_)) if self.usable() => {}
+                Err(e) => return Err(e),
+            }
+            if self.namespaces.is_none() {
+                log::warn!("NAMESPACE: the IMAP server gave no answer that can be read");
+            }
+        }
+        Ok(self.namespaces.get_or_insert_default())
     }
 
     /// Opens a mailbox read-only.
@@ -1303,7 +1323,9 @@ impl Session {
                 // Some servers send untagged lines that `imap-proto` does not know. The caller
                 // must hear of one that names messages: a missing line reads as missing mail.
                 Err(_) if line.starts_with(b"* ") => {
-                    if names_messages(&line) {
+                    if let Some(namespaces) = Namespaces::parse(&line) {
+                        self.namespaces = Some(namespaces);
+                    } else if names_messages(&line) {
                         log::warn!("{name}: a line of the IMAP server could not be read");
                         self.unreadable = true;
                     }
@@ -1646,13 +1668,13 @@ fn is_capabilities(response: &Response<'_>) -> bool {
     matches!(response, Response::Capabilities(_))
 }
 
-/// `imap-proto` gives a quoted mailbox name with its escapes; `\\` and `\"` are one character.
 /// INBOX is case-insensitive; other names are compared as they are.
 fn same_mailbox(a: &str, b: &str) -> bool {
     a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
 }
 
-fn unquote(name: &str) -> String {
+/// `imap-proto` gives a quoted mailbox name with its escapes; `\\` and `\"` are one character.
+pub(crate) fn unquote(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut chars = name.chars();
     while let Some(c) = chars.next() {
