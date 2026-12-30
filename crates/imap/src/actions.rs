@@ -16,6 +16,7 @@ use hyperbox_core::contract::{Error, Result};
 use imap_proto::{BodyStructure, ContentEncoding};
 
 use crate::cursor::{parse_remote_id, remote_id_of};
+use crate::delete::delete_forever;
 use crate::session::{Budget, Session, says_nonexistent};
 use crate::sync::{Copies, copies_in};
 use crate::uidset::UidSet;
@@ -73,9 +74,7 @@ pub(crate) async fn apply(session: &mut Session, action: &Action) -> Result<Appl
             let remove: Vec<String> = own.iter().map(|f| f.remote_id.clone()).collect();
             already_moved(move_message(session, remote_id, &add, &remove, takes).await)
         }
-        Action::Delete { .. } => Err(Error::Rejected(
-            "Hyperbox cannot delete this message forever yet.".into(),
-        )),
+        Action::Delete { remote_id } => delete_forever(session, remote_id).await,
     }
 }
 
@@ -614,7 +613,11 @@ fn quoted_printable(data: &[u8]) -> Vec<u8> {
 
 /// Opens the mailbox that `remote_id` names (SELECT to change it, else EXAMINE). Returns its
 /// path and the UID. A gone mailbox or a changed UIDVALIDITY is `NotFound`.
-async fn open(session: &mut Session, remote_id: &str, write: bool) -> Result<(String, u32)> {
+pub(crate) async fn open(
+    session: &mut Session,
+    remote_id: &str,
+    write: bool,
+) -> Result<(String, u32)> {
     let not_found = || Error::NotFound("no mailbox holds the message".into());
     if session.gmail()
         && let Some(id) = gmail::id(remote_id)

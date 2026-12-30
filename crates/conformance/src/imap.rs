@@ -403,6 +403,8 @@ enum Stage {
 struct Conn {
     stage: Stage,
     selected: Option<String>,
+    /// The mailbox is open with EXAMINE.
+    read_only: bool,
     authenticated: bool,
     qresync: bool,
 }
@@ -423,6 +425,7 @@ where
     let mut conn = Conn {
         stage,
         selected: None,
+        read_only: false,
         authenticated: false,
         qresync: false,
     };
@@ -764,7 +767,8 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                         out += &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", highest.unwrap());
                     }
                     conn.selected = Some(path);
-                    out += &ok(if command == "EXAMINE" {
+                    conn.read_only = command == "EXAMINE";
+                    out += &ok(if conn.read_only {
                         "[READ-ONLY] done"
                     } else {
                         "[READ-WRITE] done"
@@ -822,6 +826,9 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                 }
                 out += &ok("searched");
             }
+        }
+        "UID STORE" | "UID MOVE" | "UID EXPUNGE" | "EXPUNGE" if conn.read_only => {
+            out += &format!("{tag} NO [READ-ONLY] the mailbox is open with EXAMINE\r\n");
         }
         "UID STORE" => {
             let path = conn.selected.clone().unwrap();

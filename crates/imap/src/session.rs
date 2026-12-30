@@ -631,6 +631,15 @@ impl Session {
             .map_err(ReplyError::into_error)
     }
 
+    /// [`Self::select`], or `None` in the cases of [`Self::try_examine`].
+    pub(crate) async fn try_select(&mut self, path: &str) -> Result<Option<Mailbox>> {
+        match self.open_mailbox("SELECT", path).await {
+            Ok(mailbox) => Ok(Some(mailbox)),
+            Err(e) if e.is_refusal() && self.usable() => Ok(None),
+            Err(e) => Err(e.into_error()),
+        }
+    }
+
     /// `STATUS <path> (MESSAGES UIDNEXT UIDVALIDITY)` without opening the mailbox. `None` when
     /// the server refuses it or leaves out an item: then only EXAMINE can tell. A
     /// HIGHESTMODSEQ that the server adds unasked is kept, so a change in it is seen. `None`
