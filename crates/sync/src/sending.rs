@@ -474,6 +474,39 @@ mod tests {
         assert_eq!(items[0].state, OutboxState::Sending);
     }
 
+    /// Whoever stops a lane settles the store and then starts the next one, which must find the
+    /// Message queued: nothing would wake it for one that is still sending.
+    #[tokio::test]
+    async fn a_dropped_claim_is_back_in_the_queue_once_the_store_settled() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let queue = Queue::open(&dir.path().join("q.sqlite3")).unwrap();
+            let db = Db::new(Box::new(SqliteStore::in_memory().unwrap()), queue);
+            let id = db
+                .call(|s| {
+                    s.queue.add_outbox(NewOutbox {
+                        account: AccountId(1),
+                        draft: Draft::default(),
+                        message_id: "x@example.com".into(),
+                        provider_thread: None,
+                        reply: None,
+                        send_at: 0,
+                        undo_window: false,
+                    })
+                })
+                .await
+                .unwrap();
+            db.call(|s| s.queue.claim_due(AccountId(1), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            drop(Claim::new(db.clone(), id));
+            db.settle().await;
+            let items = db.call(|s| s.queue.outbox(0)).await.unwrap();
+            assert_eq!(items[0].state, OutboxState::Queued);
+        }
+    }
+
     /// A stop of the loop between a claim and its end puts the Message back and tells the app:
     /// a view of the send that heard Sending must not wait on it for another event. Only the
     /// loop's own drop can cut a claim there, so this test drops the claim itself.
