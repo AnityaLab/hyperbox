@@ -16,11 +16,12 @@ use hyperbox_core::contract::model::{
     ProfileId, ServiceConfig, SubmitBackend, Timestamp,
 };
 use hyperbox_core::contract::source::{
-    Action, Applied, Change, Changes, DeltaKind, MailCapabilities, MailSource, MailSubmission,
-    PushKind, RemoteFolder, RemoteMessage, SentCopy, SyncCursor,
+    Action, Applied, Change, Changes, DeltaKind, FolderRights, MailCapabilities, MailSource,
+    MailSubmission, PushKind, RemoteFolder, RemoteMessage, SentCopy, SyncCursor,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_core::demo::demo;
+use hyperbox_core::folder_path;
 
 use mail::DemoMessage;
 pub use mail::{LONG_THREAD, LONG_THREAD_LIST, QUOTED_IMAGES};
@@ -81,39 +82,48 @@ const SPAM: &str = "SPAM";
 /// labels, and the user labels of the sidebar artboards (Main). The first Account also
 /// has Gmail's inbox categories.
 fn folders(tone: u8) -> Vec<RemoteFolder> {
-    let folder = |remote_id: &str, name: &str, role| RemoteFolder {
-        remote_id: remote_id.into(),
-        name: name.into(),
-        role,
+    let system = |remote_id: &str, name: &str, role| RemoteFolder {
+        rights: FolderRights {
+            add_mail: !matches!(role, Some(FolderRole::Sent | FolderRole::Drafts)),
+            add_folder: false,
+            rename: false,
+            delete: false,
+            ..FolderRights::all()
+        },
+        ..RemoteFolder::new(remote_id, name, role)
     };
+    let user = |remote_id: &str, name: &str| RemoteFolder::new(remote_id, name, None);
     let mut list = vec![
-        folder(mail::INBOX, "Inbox", Some(FolderRole::Inbox)),
-        folder(mail::SENT, "Sent", Some(FolderRole::Sent)),
-        folder(mail::DRAFTS, "Drafts", Some(FolderRole::Drafts)),
-        folder(mail::TRASH, "Trash", Some(FolderRole::Trash)),
-        folder(SPAM, "Spam", Some(FolderRole::Spam)),
-        folder(mail::STARRED, "Starred", Some(FolderRole::Starred)),
-        folder("IMPORTANT", "Important", Some(FolderRole::Important)),
-        folder(mail::TRAVEL, "Travel", None),
+        system(mail::INBOX, "Inbox", Some(FolderRole::Inbox)),
+        system(mail::SENT, "Sent", Some(FolderRole::Sent)),
+        system(mail::DRAFTS, "Drafts", Some(FolderRole::Drafts)),
+        system(mail::TRASH, "Trash", Some(FolderRole::Trash)),
+        system(SPAM, "Spam", Some(FolderRole::Spam)),
+        system(mail::STARRED, "Starred", Some(FolderRole::Starred)),
+        system("IMPORTANT", "Important", Some(FolderRole::Important)),
+        user(mail::TRAVEL, "Travel"),
     ];
-    let labels: &[(&str, &str)] = match tone {
-        1 => &[
-            ("CATEGORY_PROMOTIONS", "Promotions"),
-            ("CATEGORY_SOCIAL", "Social"),
-            ("CATEGORY_UPDATES", "Updates"),
-            ("CATEGORY_FORUMS", "Forums"),
-            ("Label_2", "Legal"),
-            ("Label_3", "Receipts"),
-            ("Label_4", "Travel/2026"),
-        ],
-        3 => &[
-            ("Label_2", "Clients"),
-            ("Label_3", "Clients/North"),
-            ("Label_4", "Invoices"),
-        ],
-        _ => &[],
-    };
-    list.extend(labels.iter().map(|(id, name)| folder(id, name, None)));
+    match tone {
+        1 => list.extend([
+            system("CATEGORY_PROMOTIONS", "Promotions", None),
+            system("CATEGORY_SOCIAL", "Social", None),
+            system("CATEGORY_UPDATES", "Updates", None),
+            system("CATEGORY_FORUMS", "Forums", None),
+            user("Label_2", "Legal"),
+            user("Label_3", "Receipts"),
+            user("Label_4", "Travel/2026"),
+        ]),
+        3 => list.extend([
+            user("Label_2", "Clients"),
+            user("Label_3", "Clients/North"),
+            user("Label_4", "Invoices"),
+        ]),
+        _ => {}
+    }
+    folder_path::nest(
+        list.iter_mut()
+            .filter(|f| f.remote_id.starts_with("Label_")),
+    );
     list
 }
 

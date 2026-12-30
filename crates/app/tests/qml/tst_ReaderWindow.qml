@@ -190,7 +190,7 @@ Item {
               then: () => click(button(test.windows[0].pane, "Delete forever")) },
             { what: "the window asks", until: () => test.windows[0].actions.foreverDialog.opened, then: () => {
                 check(!actions.foreverDialog.visible, "and not the main window")
-                key(Qt.Key_Return, Qt.ControlModifier)
+                click(button(test.windows[0].actions.foreverDialog.contentItem, "Delete forever"))
             } },
             { what: "the window of the thread that is gone closes", until: () => test.closed === 6 && test.windows.length === 0 && shell.threads.rowOf(test.open) < 0, then: () => {
                 check(shell.toast.message === "Deleted 1 thread forever" && shell.toast.action === "", "the main window says so, with no Undo")

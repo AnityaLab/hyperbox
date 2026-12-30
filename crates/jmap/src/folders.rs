@@ -119,11 +119,8 @@ pub(crate) async fn folders(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> 
             if mailbox.parent_id.is_none() {
                 top.insert(mailbox.id.clone());
             }
-            folders.push(RemoteFolder {
-                name: mailbox.name.unwrap_or_default(),
-                remote_id: mailbox.id,
-                role,
-            });
+            let name = mailbox.name.unwrap_or_default();
+            folders.push(RemoteFolder::new(mailbox.id, name, role));
         }
     }
     // A server that gives a mailbox no role (a self-hosted one, a folder made by hand): names

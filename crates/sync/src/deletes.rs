@@ -75,7 +75,7 @@ impl Facts {
     fn of(store: &dyn Store, account: AccountId) -> Result<Self> {
         Ok(Self {
             places: Places::new(&store.folders(account)?),
-            labels: crate::local::account(store, account)?.semantics.labels,
+            labels: crate::local::account(store, account)?.semantics.no_folder,
             copies: edits::keeps_copies(store, account)?,
         })
     }

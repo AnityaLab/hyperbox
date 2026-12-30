@@ -8,13 +8,81 @@ use super::BoxFuture;
 use super::Result;
 use super::model::{FlagChanges, Flags, FolderRole, Timestamp};
 
-/// A Folder as the server lists it.
+/// A Folder as the server lists it. The sync engine keeps a list on disk while an Account moves
+/// to another backend, and a list of an older version has only the first three values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteFolder {
     /// The IMAP mailbox path, or the Gmail label id.
     pub remote_id: String,
+    /// Its own name, without the names of the Folders above it.
     pub name: String,
     pub role: Option<FolderRole>,
+    /// The `remote_id` of the Folder that it is in; `None` at the top level.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// `false`: it only has Folders inside, and no Message can be in it.
+    #[serde(default = "yes")]
+    pub holds_mail: bool,
+    /// The user hid it at the provider.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Its place among the Folders of the same parent, the lowest first; `None` when the
+    /// provider gives no order.
+    #[serde(default)]
+    pub order: Option<u32>,
+    #[serde(default = "FolderRights::all")]
+    pub rights: FolderRights,
+}
+
+impl RemoteFolder {
+    /// A plain Folder: at the top level, with mail, not hidden, in no order of the provider,
+    /// and the user may do everything in it.
+    pub fn new(
+        remote_id: impl Into<String>,
+        name: impl Into<String>,
+        role: Option<FolderRole>,
+    ) -> Self {
+        RemoteFolder {
+            remote_id: remote_id.into(),
+            name: name.into(),
+            role,
+            parent: None,
+            holds_mail: true,
+            hidden: false,
+            order: None,
+            rights: FolderRights::all(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// What the user may do in a Folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderRights {
+    /// Put a Message in it.
+    pub add_mail: bool,
+    /// Take a Message out of it.
+    pub remove_mail: bool,
+    /// Make a Folder in it.
+    pub add_folder: bool,
+    /// Give it another name or another parent.
+    pub rename: bool,
+    pub delete: bool,
+}
+
+impl FolderRights {
+    pub const fn all() -> Self {
+        FolderRights {
+            add_mail: true,
+            remove_mail: true,
+            add_folder: true,
+            rename: true,
+            delete: true,
+        }
+    }
 }
 
 /// A Message as the server gives it.

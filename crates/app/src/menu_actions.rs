@@ -9,6 +9,7 @@ use hyperbox_core::contract::model::{
 };
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::folder_path::Paths;
 use serde_json::{Value, json};
 
 use crate::{compose, mailbox, view};
@@ -22,17 +23,18 @@ const DESTINATIONS: &[(FolderRole, &str)] = &[
     (FolderRole::Trash, "trash"),
 ];
 
-/// Sort key and QML role for a folder the user can move a thread to. Gmail assigns categories.
+/// Sort key and QML role for a folder the user can move a thread to.
 fn destination(folder: &Folder, account: &Account) -> Option<(usize, &'static str)> {
+    if !folder.rights.add_mail {
+        return None;
+    }
     match folder.role {
-        // Gmail assigns Sent and Drafts when sending or creating a draft.
-        Some(FolderRole::Sent | FolderRole::Drafts) if account.semantics.labels => None,
         Some(role) => DESTINATIONS
             .iter()
             .enumerate()
             .find(|(_, (r, _))| *r == role)
             .map(|(order, (_, key))| (order, *key)),
-        // Gmail API categories; over IMAP, a `CATEGORY_` name is a mailbox someone made.
+        // Gmail assigns its categories; over IMAP, a `CATEGORY_` name is a mailbox someone made.
         None if account.mail.backend == MailBackend::GmailRest
             && folder.remote_id.starts_with("CATEGORY_") =>
         {
@@ -119,20 +121,21 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
     let can_delete = messages
         .iter()
         .any(|(m, _)| !m.folders.iter().any(|f| gone.contains(f)));
+    let paths = Paths::new(&folders);
     let mut destinations: Vec<_> = folders
         .iter()
-        .filter_map(|f| destination(f, account).map(|(order, key)| (order, key, f)))
+        .filter_map(|f| destination(f, account).map(|(order, key)| (order, key, paths.of(f), f.id)))
         .collect();
-    destinations.sort_by_cached_key(|(order, _, f)| (*order, f.name.to_lowercase()));
+    destinations.sort_by_cached_key(|(order, _, path, _)| (*order, path.to_lowercase()));
     let choices: Vec<_> = destinations
         .into_iter()
-        .map(|(_, key, f)| {
+        .map(|(_, key, path, id)| {
             json!({
-                "id": f.id, "name": f.name, "role": key, "current": current.contains(&f.id)
+                "id": id, "name": path, "role": key, "current": current.contains(&id)
             })
         })
         .collect();
-    let (bins, only_in_bins) = bins(&messages, &folders, account.semantics.labels);
+    let (bins, only_in_bins) = bins(&messages, &folders, account.semantics.no_folder);
     let own = compose::sender::own_addresses(accounts);
     let own: Vec<_> = own.iter().map(String::as_str).collect();
     let sender = messages
@@ -182,11 +185,11 @@ pub fn unread_targets(
 mod tests {
     use super::*;
     use hyperbox_core::contract::model::{AccountId, MailBackend, MailSemantics};
-    use hyperbox_core::contract::source::RemoteFolder;
+    use hyperbox_core::contract::source::{FolderRights, RemoteFolder};
     use hyperbox_store::SqliteStore;
 
     #[test]
-    fn google_imap_moves_offer_custom_mailboxes_and_skip_sent_and_drafts() {
+    fn moves_offer_custom_mailboxes_and_skip_a_folder_that_takes_no_mail() {
         let account = Account {
             id: AccountId(1),
             ..crate::service::google_account("test@example.com".into(), "Work".into(), 1)
@@ -197,17 +200,19 @@ mod tests {
             name: "Personal".into(),
             remote_id: "CATEGORY_Personal".into(),
             role: None,
+            parent: None,
+            holds_mail: true,
+            hidden: false,
+            order: None,
+            rights: FolderRights::all(),
         };
-        assert!(destination(&folder, &account).is_some());
-        for role in [FolderRole::Sent, FolderRole::Drafts] {
-            folder.role = Some(role);
-            assert!(destination(&folder, &account).is_none());
+        for role in [None, Some(FolderRole::Sent), Some(FolderRole::Drafts)] {
+            folder.role = role;
+            folder.rights.add_mail = true;
+            assert!(destination(&folder, &account).is_some(), "{role:?}");
+            folder.rights.add_mail = false;
+            assert!(destination(&folder, &account).is_none(), "{role:?}");
         }
-        let account = Account {
-            semantics: MailSemantics::folders(),
-            ..account
-        };
-        assert!(destination(&folder, &account).is_some());
     }
 
     #[test]
@@ -215,11 +220,7 @@ mod tests {
         let mut store = SqliteStore::in_memory().unwrap();
         let mut account = crate::service::gmail_api_account("me@example.com", "Work", 2);
         account.id = store.add_account(&account).unwrap();
-        let remote = |id: &str, role| RemoteFolder {
-            remote_id: id.into(),
-            name: id.into(),
-            role: Some(role),
-        };
+        let remote = |id: &str, role| RemoteFolder::new(id, id, Some(role));
         let folders = store
             .set_folders(
                 account.id,
@@ -273,11 +274,7 @@ mod tests {
         let mut store = SqliteStore::in_memory().unwrap();
         let mut account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
         account.id = store.add_account(&account).unwrap();
-        let remote = |id: &str, role| RemoteFolder {
-            remote_id: id.into(),
-            name: id.into(),
-            role,
-        };
+        let remote = |id: &str, role| RemoteFolder::new(id, id, role);
         let folders = [
             remote("INBOX", Some(FolderRole::Inbox)),
             remote("Trash", Some(FolderRole::Trash)),
@@ -319,7 +316,11 @@ mod tests {
             (vec![vec![spam], vec![]], vec![(spam, vec![0], true)], false),
         ];
         let with_folders = Account {
-            semantics: MailSemantics::folders(),
+            // As on Fastmail: a Message in several folders, which stays in the others.
+            semantics: MailSemantics {
+                many_folders: true,
+                ..MailSemantics::folders()
+            },
             ..account.clone()
         };
         account.semantics = MailSemantics::gmail();
@@ -385,11 +386,7 @@ mod tests {
 
     #[test]
     fn the_archive_id_is_the_folder_that_the_archive_mailbox_lists() {
-        let folder = |id: &str, role| RemoteFolder {
-            remote_id: id.into(),
-            name: id.into(),
-            role,
-        };
+        let folder = |id: &str, role| RemoteFolder::new(id, id, role);
         for (role, chosen, listed) in [
             (Some(FolderRole::Archive), None, Some("Archive")),
             (Some(FolderRole::Archive), Some("Done"), Some("Done")),
@@ -430,25 +427,31 @@ mod tests {
         let mut store = SqliteStore::in_memory().unwrap();
         let mut account = crate::service::gmail_api_account("me@example.com", "Work", 2);
         account.id = store.add_account(&account).unwrap();
-        let remote = |id: &str, name: &str, role| RemoteFolder {
-            remote_id: id.into(),
-            name: name.into(),
-            role,
+        let remote = |id: &str, name: &str, role| RemoteFolder::new(id, name, role);
+        let no_mail = |mut folder: RemoteFolder| {
+            folder.rights.add_mail = false;
+            folder
+        };
+        let year = RemoteFolder {
+            parent: Some("Label_1".into()),
+            ..remote("Label_2", "2026", None)
         };
         let folders = store
             .set_folders(
                 account.id,
                 &[
                     remote("INBOX", "Inbox", Some(FolderRole::Inbox)),
+                    year,
                     remote("Label_1", "Travel", None),
+                    remote("Label_3", "Bills", None),
                     remote("CATEGORY_SOCIAL", "Social", None),
-                    remote("SENT", "Sent", Some(FolderRole::Sent)),
-                    remote("DRAFT", "Drafts", Some(FolderRole::Drafts)),
+                    no_mail(remote("SENT", "Sent", Some(FolderRole::Sent))),
+                    no_mail(remote("DRAFT", "Drafts", Some(FolderRole::Drafts))),
                 ],
             )
             .unwrap();
-        let inbox = folders.iter().find(|f| f.name == "Inbox").unwrap().id;
-        let travel = folders.iter().find(|f| f.name == "Travel").unwrap().id;
+        let id = |name: &str| folders.iter().find(|f| f.name == name).unwrap().id;
+        let (inbox, travel) = (id("Inbox"), id("Travel"));
         let (mut meta, body) = hyperbox_mime::parse(b"From: Alice <a@example.com>\r\nTo: me@example.com, b@example.com\r\nSubject: Plans\r\n\r\nMail", account.id, "a", Some(1)).unwrap();
         meta.folders = vec![inbox];
         meta.provider_thread = Some("thread1".into());
@@ -477,7 +480,9 @@ mod tests {
             menu["folders"],
             json!([
                 {"id": inbox, "name":"Inbox","role":"inbox","current":true},
-                {"id": travel, "name":"Travel","role":"","current":false}
+                {"id": id("Bills"), "name":"Bills","role":"","current":false},
+                {"id": travel, "name":"Travel","role":"","current":false},
+                {"id": id("2026"), "name":"Travel/2026","role":"","current":false}
             ])
         );
         assert_eq!(unread_targets(&before, first).unwrap(), [last]);

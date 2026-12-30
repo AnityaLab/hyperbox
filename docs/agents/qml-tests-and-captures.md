@@ -14,6 +14,7 @@
 - To find a flaky test, run it 20 or more times with 10 at once under one `xvfb-run`. Several `xvfb-run -a` started together can take the same display, and the first to end kills the others.
 - A test of a double click sends the second click in a later step, after the first one changed the screen. Two clicks in one step both land on the old rows, and the test cannot fail.
 - `xvfb-run` has no window manager: when a second window (a reader window) closes, the main window does not get the focus back, and a key sent after that does nothing. Click a control in that step.
+- A key with a modifier (Ctrl+Return) that closes its window crashes the test at random: Qt Quick Test still sends the key releases to the deleted window. Click the button in that step. To see such a crash each time, run the test with `MALLOC_PERTURB_=165`.
 
 ## Captures
 - Tests can pass while the screen is broken (a stretched empty state, panes that shift). After any UI change, capture the real screen in the states you touched and look at it. Capture every page and state, not only the ones with an artboard, at several window sizes and in both themes.

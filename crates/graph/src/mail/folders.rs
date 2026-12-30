@@ -83,11 +83,9 @@ impl GraphMail {
                         "childFolders",
                     ]));
                 }
-                folders.push(RemoteFolder {
-                    role: known.roles.get(&folder.id).copied(),
-                    name: folder.display_name.unwrap_or_default(),
-                    remote_id: folder.id,
-                });
+                let role = known.roles.get(&folder.id).copied();
+                let name = folder.display_name.unwrap_or_default();
+                folders.push(RemoteFolder::new(folder.id, name, role));
             }
         }
         folders.sort_by_key(|f| f.role != Some(FolderRole::Inbox));
