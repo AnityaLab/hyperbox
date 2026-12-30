@@ -12,6 +12,7 @@ mod moves;
 mod no_uidnext;
 mod notify;
 mod pin;
+mod refused_mail;
 mod setup;
 mod shared;
 mod smtp;

@@ -10,23 +10,23 @@ use super::imap::{CONDSTORE, PLAIN, QRESYNC, World, subject, sync_all};
 use hyperbox_conformance::imap::Gmail;
 use hyperbox_conformance::servers::message;
 
-const DAY_1: &str = "01-Nov-2026 10:00:00 +0000";
-const DAY_2: &str = "02-Nov-2026 10:00:00 +0000";
-const REFUSED: &str = "NO [NOPERM] permission denied";
+pub(super) const DAY_1: &str = "01-Nov-2026 10:00:00 +0000";
+pub(super) const DAY_2: &str = "02-Nov-2026 10:00:00 +0000";
+pub(super) const REFUSED: &str = "NO [NOPERM] permission denied";
 
-fn mail(name: &str) -> String {
+pub(super) fn mail(name: &str) -> String {
     message(&format!("{name}@example.com"), name)
 }
 
 /// The server of [`World::new`] with a mailbox "Shared", after the other ones.
-async fn world(capabilities: &[&str]) -> World {
+pub(super) async fn world(capabilities: &[&str]) -> World {
     let world = World::new(capabilities).await;
     world.imap.lock().add_mailbox("Shared", &[], 105);
     world
 }
 
 /// One line for each change, sorted.
-fn lines(changes: &[Change]) -> Vec<String> {
+pub(super) fn lines(changes: &[Change]) -> Vec<String> {
     let mut lines: Vec<String> = changes
         .iter()
         .map(|change| match change {
@@ -48,7 +48,7 @@ fn lines(changes: &[Change]) -> Vec<String> {
 
 /// One sync, page by page, to its end: the changes, the last cursor, and the mailboxes that the
 /// last page says did not open.
-async fn sync(
+pub(super) async fn sync(
     source: &ImapSource,
     since: Option<&SyncCursor>,
     limit: usize,
