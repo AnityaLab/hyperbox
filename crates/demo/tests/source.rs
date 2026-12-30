@@ -481,3 +481,34 @@ fn opening_a_folder_observes_applied_moves_and_flags() {
     let bad = block_on(source.folder_page("SENT", Some(&first.cursor), 1));
     assert!(matches!(bad, Err(Error::CursorExpired(_))));
 }
+
+#[test]
+fn a_message_deleted_forever_is_in_no_page() {
+    use hyperbox_core::contract::source::{Applied, Change};
+    let source = DemoSource::new(1);
+    let first = block_on(source.folder_page("INBOX", None, 1)).unwrap();
+    let Change::New(m) = &first.changes[0] else {
+        panic!("expected a row")
+    };
+    let remote_id = m.remote_id.clone();
+    let delete = Action::Delete {
+        remote_id: remote_id.clone(),
+    };
+    let there = |folder: &'static str| {
+        let page = block_on(source.folder_page(folder, None, 100)).unwrap();
+        let is = |c: &Change| matches!(c, Change::New(row) if row.remote_id == remote_id);
+        page.changes.iter().any(is)
+    };
+    assert_eq!(block_on(source.apply(&delete)).unwrap(), Applied::Unchanged);
+    assert!(there("INBOX"));
+    let trash = Action::Trash {
+        remote_id: remote_id.clone(),
+    };
+    block_on(source.apply(&trash)).unwrap();
+    assert!(there("TRASH"));
+    assert_eq!(block_on(source.apply(&delete)).unwrap(), Applied::Gone);
+    assert!(!there("TRASH"));
+    let all = block_on(source.sync(None, 100)).unwrap();
+    let is = |c: &&Change| matches!(c, Change::Deleted { remote_id: id } if *id == remote_id);
+    assert_eq!(all.changes.iter().filter(is).count(), 1);
+}

@@ -43,9 +43,14 @@ fn destination(folder: &Folder, account: &Account) -> Option<(usize, &'static st
 }
 
 /// What "Delete forever" can take: each Folder with the role Trash or Spam that holds Messages of
-/// the thread, with these Messages, and `others` when the thread also has mail outside it. Then
-/// whether no Message is in any other Folder.
-fn bins(messages: &[(MessageMeta, MessageBody)], folders: &[Folder]) -> (Vec<Value>, bool) {
+/// the thread, with these Messages, and `others` when mail of the thread stays. Then whether no
+/// Message is in any other Folder. With `labels` a Message is one thing with many labels, and it
+/// goes whole; else its copy in another Folder stays.
+fn bins(
+    messages: &[(MessageMeta, MessageBody)],
+    folders: &[Folder],
+    labels: bool,
+) -> (Vec<Value>, bool) {
     let bins: Vec<_> = folders
         .iter()
         .filter_map(|f| match f.role {
@@ -59,7 +64,11 @@ fn bins(messages: &[(MessageMeta, MessageBody)], folders: &[Folder]) -> (Vec<Val
         .filter_map(|&(id, role)| {
             let inside = messages.iter().filter(|(m, _)| m.folders.contains(&id));
             let inside: Vec<_> = inside.map(|(m, _)| m.id).collect();
-            let others = messages.iter().any(|(m, _)| m.folders != [id]);
+            let stays = |m: &MessageMeta| match labels {
+                true => !m.folders.contains(&id),
+                false => m.folders != [id],
+            };
+            let others = messages.iter().any(|(m, _)| stays(m));
             (!inside.is_empty())
                 .then(|| json!({ "id": id, "role": role, "messages": inside, "others": others }))
         })
@@ -123,7 +132,7 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
             })
         })
         .collect();
-    let (bins, only_in_bins) = bins(&messages, &folders);
+    let (bins, only_in_bins) = bins(&messages, &folders, account.semantics.labels);
     let own = compose::sender::own_addresses(accounts);
     let own: Vec<_> = own.iter().map(String::as_str).collect();
     let sender = messages
@@ -172,7 +181,7 @@ pub fn unread_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperbox_core::contract::model::{AccountId, MailBackend};
+    use hyperbox_core::contract::model::{AccountId, MailBackend, MailSemantics};
     use hyperbox_core::contract::source::RemoteFolder;
     use hyperbox_store::SqliteStore;
 
@@ -195,7 +204,7 @@ mod tests {
             assert!(destination(&folder, &account).is_none());
         }
         let account = Account {
-            semantics: hyperbox_core::contract::model::MailSemantics::folders(),
+            semantics: MailSemantics::folders(),
             ..account
         };
         assert!(destination(&folder, &account).is_some());
@@ -309,7 +318,25 @@ mod tests {
             // Archived in Gmail: in no Folder, and still there.
             (vec![vec![spam], vec![]], vec![(spam, vec![0], true)], false),
         ];
-        for (n, (places, expected, only)) in cases.into_iter().enumerate() {
+        let with_folders = Account {
+            semantics: MailSemantics::folders(),
+            ..account.clone()
+        };
+        account.semantics = MailSemantics::gmail();
+        // Its other labels go with the Message.
+        let labelled = (
+            vec![vec![trash, shared]],
+            vec![(trash, vec![0], false)],
+            false,
+        );
+        let one_stays = (
+            vec![vec![trash, shared], vec![shared]],
+            vec![(trash, vec![0], true)],
+            false,
+        );
+        let cases = cases.into_iter().map(|case| (&with_folders, case));
+        let cases = cases.chain([(&account, labelled), (&account, one_stays)]);
+        for (n, (account, (places, expected, only))) in cases.enumerate() {
             meta.provider_thread = Some(format!("thread{n}"));
             let mut ids = Vec::new();
             for (i, folders) in places.iter().enumerate() {
@@ -320,7 +347,7 @@ mod tests {
             }
             let (thread, _, _) = store.message(ids[0]).unwrap();
             assert_eq!(store.thread(thread).unwrap().len(), places.len());
-            let menu = context(&store, thread, std::slice::from_ref(&account)).unwrap();
+            let menu = context(&store, thread, std::slice::from_ref(account)).unwrap();
             let bins: Bins = menu["bins"]
                 .as_array()
                 .unwrap()

@@ -345,6 +345,7 @@ impl MailSource for DemoSource {
             if !self.folders.iter().any(|f| f.remote_id == folder) {
                 return Err(Error::NotFound("unknown demo folder".into()));
             }
+            let gone = self.record().gone.clone();
             let mail = self.messages();
             let prefix = format!("demo:{folder}:");
             let start = match from {
@@ -362,7 +363,8 @@ impl MailSource for DemoSource {
                 .iter()
                 .enumerate()
                 .skip(start)
-                .filter(|(_, m)| m.folders.iter().any(|f| f == folder));
+                .filter(|(_, m)| m.folders.iter().any(|f| f == folder))
+                .filter(|(_, m)| !gone.contains(&m.remote_id));
             let mut next = start;
             let changes = pending
                 .by_ref()
