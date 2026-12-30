@@ -1021,7 +1021,7 @@ impl Engine {
     /// Moves the Thread to the Folder `to`. `from` is the Folder that the person looks at; without
     /// it (a search), the engine finds which Messages move and what each one leaves. Gives each
     /// Message that changed, for [`Engine::move_back`]: none when the Thread is in `to` already.
-    /// `Error::Invalid` for a Folder of another Account.
+    /// `Error::Invalid` for a Folder of another Account and for a Thread of drafts only.
     pub async fn move_thread(
         &self,
         thread: ThreadId,

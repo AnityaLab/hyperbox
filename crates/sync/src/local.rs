@@ -178,6 +178,11 @@ pub fn move_thread(
             place(m, &own).map(|place| (m, own, place))
         })
         .collect();
+    if mail.is_empty() {
+        return Err(Error::Invalid(
+            "Hyperbox cannot move a draft. It stays in Drafts until you send it.".into(),
+        ));
+    }
     let is_in = |own: &[&Folder], folder: &Folder| own.iter().any(|f| f.id == folder.id);
     let from =
         from.filter(|f| !server_fills(f, labels) && mail.iter().any(|(_, own, _)| is_in(own, f)));
@@ -458,10 +463,9 @@ impl ThreadFacts {
     }
 
     fn folder(&self, id: FolderId) -> Result<&Folder> {
-        self.folders
-            .iter()
-            .find(|f| f.id == id)
-            .ok_or_else(|| Error::Invalid("The folder is not in this account.".into()))
+        self.folders.iter().find(|f| f.id == id).ok_or_else(|| {
+            Error::Invalid("The folder is not in this account. Choose another folder.".into())
+        })
     }
 
     /// The Folders that the Message leaves only when it moves. All Mail, Starred and Important

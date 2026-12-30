@@ -428,10 +428,17 @@ async fn deleted_mail_with_a_reply_moves_out_of_trash() {
 
 #[tokio::test(start_paused = true)]
 async fn a_draft_never_moves() {
+    // Its Thread has no other mail: "nothing changed" would say that it is in Travel already.
     for kind in every_kind() {
-        for from in [None, Some("Drafts")] {
-            check(kind, &["Drafts"], ("Travel", from), &["Drafts"], &[]).await;
+        let m = Mail::new(kind, &["Drafts"]).await;
+        let (travel, drafts) = (m.t.folder_id("Travel").await, m.t.folder_id("Drafts").await);
+        for from in [None, Some(drafts)] {
+            let answer = m.t.engine.move_thread(m.thread, travel, from).await;
+            assert!(matches!(answer, Err(Error::Invalid(_))), "{kind:?}");
         }
+        run_for(1).await;
+        assert_eq!(m.here().await, ["Drafts"], "{kind:?}");
+        assert!(m.sent().is_empty(), "{kind:?}");
     }
     // The person can hide the Drafts label from IMAP: Gmail then has it in All Mail only.
     let draft = Flags {
