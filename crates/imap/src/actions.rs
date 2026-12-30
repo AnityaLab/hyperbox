@@ -669,8 +669,7 @@ fn quoted_printable(data: &[u8]) -> Vec<u8> {
 }
 
 /// Opens the mailbox that `remote_id` names (SELECT to change it, else EXAMINE). Returns its
-/// path and the UID. A gone mailbox or a changed UIDVALIDITY is `NotFound`; a mailbox that is
-/// there and does not open is not.
+/// path and the UID. A gone mailbox or a changed UIDVALIDITY is `NotFound`.
 async fn open(session: &mut Session, remote_id: &str, write: bool) -> Result<(String, u32)> {
     let not_found = || Error::NotFound("no mailbox holds the message".into());
     if session.gmail()
@@ -687,6 +686,7 @@ async fn open(session: &mut Session, remote_id: &str, write: bool) -> Result<(St
         session.examine(path).await
     };
     // An answer too large is the server's fault.
+    // A mailbox that is there and does not open says nothing about its message.
     let mailbox = match opened {
         Err(Error::Rejected(refused)) if session.usable() => {
             return Err(if is_gone(session, path, &refused).await? {
