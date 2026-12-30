@@ -623,13 +623,12 @@ impl Worker {
 }
 
 impl Worker {
-    fn job_ended(&self, (held, changed): (bool, bool)) {
+    fn job_ended(&self, (sync, changed): (bool, bool)) {
         if changed {
             let account = self.account;
             self.emit(Event::ThreadsChanged { account });
         }
-        if held {
-            // The held jobs wait for this sync to find the moved Message.
+        if sync {
             self.signals.wake.notify_one();
         }
     }
@@ -668,8 +667,10 @@ impl Worker {
 
 /// A job is done. A move that gave the Message a new `remote_id` renames it in the store and in
 /// the later jobs; one that kept it notes it as seen for a full sync in progress. A move or
-/// trash whose new id the source cannot tell holds the later jobs with the Message-ID header;
-/// returns `true` then, and the loop syncs at once to find the Message.
+/// trash whose new id the source cannot tell holds the later jobs with the Message-ID header.
+///
+/// Returns whether the loop has to sync at once, to find that Message or the copies that a trash
+/// left, and whether the store changed.
 fn after_apply(
     s: &mut State,
     account: AccountId,
@@ -729,14 +730,14 @@ fn end_job(s: &mut State, taken: Taken) -> Result<(bool, bool)> {
     if let Some(remote_id) = &taken.in_place {
         s.queue.moved_in_place(taken.account, remote_id)?;
     }
-    s.queue.settle_action(
+    let reconcile = s.queue.settle_action(
         s.store.as_mut(),
         taken.account,
         &taken.job,
         Resolution::Accepted(taken.after),
     )?;
     s.queue.taken.remove(&id);
-    Ok((held, changed))
+    Ok((held || reconcile, changed))
 }
 
 /// Where a move or trash put the Message: the Folder it was added to, or the Trash Folder.
