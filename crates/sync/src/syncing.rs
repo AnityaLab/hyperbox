@@ -10,7 +10,7 @@ use hyperbox_core::contract::source::{Action, Change, SyncCursor};
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 
-use crate::account::Worker;
+use crate::account::{Batch, Worker};
 use crate::{Event, OutboxId, SyncedCopy};
 
 use crate::codes;
@@ -59,8 +59,9 @@ impl Worker {
     /// older cursor. It counts its progress and, when it reaches its end, removes the stored
     /// Messages it did not see.
     ///
-    /// Between pages, due Outbox Messages and new jobs go first. Their errors do not stop the
-    /// sync: the first one is returned after it.
+    /// Between two pages, one slice of the due Outbox Messages and jobs goes first
+    /// (`Worker::slice`); the rest waits for the next pages and the round after them. Its errors
+    /// do not stop the sync: the first one is returned after it.
     ///
     /// At the end of the run, first the holds made before the run are decided (`decide`), then
     /// a full sync sweeps: the sweep never runs between a hold and its decision.
@@ -222,7 +223,7 @@ impl Worker {
                 .await?
                 .is_some_and(|ms| ms <= self.clock.now_ms());
             if (self.signals.take_kick() || due)
-                && let Err(e) = self.local_work().await
+                && let Err(e) = self.slice(&mut Batch::default()).await
             {
                 log::warn!("account {}: outbox or actions: {e}", account.0);
                 deferred.get_or_insert(e);
