@@ -151,7 +151,7 @@ impl GmailSource {
 
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
         let list: LabelList = self.api.get(&["labels"], &[]).await?;
-        Ok(list.labels.iter().filter_map(labels::folder).collect())
+        Ok(labels::listed(&list.labels))
     }
 
     async fn sync_changes(&self, since: Option<&SyncCursor>, limit: usize) -> Result<Changes> {
