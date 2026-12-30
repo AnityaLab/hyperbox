@@ -28,7 +28,8 @@
 //!   `$filter=receivedDateTime lt {time}`, in pages of `$top` (10 when it is missing) with
 //!   `$skip` in the next link.
 //! - A delta page gives `internetMessageHeaders` only when `$select` names it, as Graph does.
-//!   [`MailState::refused_fields`] makes a delta request whose `$select` names one of them a 400.
+//!   [`MailState::refused_fields`] makes a delta request whose `$select` names one of them a 400;
+//!   [`MailState::refused_folders`] fails every delta request of a folder.
 //! - Without `Prefer: IdType="ImmutableId"` message ids come back in another (mutable) form.
 //! - `PATCH /me/messages/{id}`, `POST /me/messages/{id}/move` and `POST /me/sendMail`, and
 //!   the large send (hidden folders, drafts from MIME, attachments, upload sessions,
@@ -144,6 +145,8 @@ pub struct MailState {
     pub mime: BTreeMap<String, Vec<u8>>,
     /// A delta request whose `$select` names one of these fields is a 400 `BadRequest`.
     pub refused_fields: Vec<&'static str>,
+    /// Every delta request of these folders fails with this status and Graph code.
+    pub refused_folders: BTreeMap<String, (u16, &'static str)>,
     /// The next this many writes are made, and then answered 504 (`write.rs`).
     pub lost_writes: usize,
     /// The writes answered normally before [`MailState::lost_writes`] starts to cut answers.
@@ -875,6 +878,9 @@ fn delta(
 ) -> Reply {
     if !state.folders.iter().any(|f| f.id == folder) {
         return error(404, "ErrorItemNotFound");
+    }
+    if let Some((status, code)) = state.refused_folders.get(folder) {
+        return error(*status, code);
     }
     let selects = |field: &str| {
         query

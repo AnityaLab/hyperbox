@@ -123,6 +123,9 @@ pub struct Server {
     pub garbled_fetches: usize,
     /// A FETCH of only the Message-ID header answers NO. The connection stays open.
     pub message_id_fetch_no: bool,
+    /// Mailboxes that LIST shows and that do not open: SELECT, EXAMINE and STATUS give the
+    /// answer (without the right to read, or broken on the server).
+    pub refused: Vec<(String, String)>,
 }
 
 impl Server {
@@ -231,6 +234,15 @@ impl Server {
         self.failures.push((command.into(), skip, answer.into()));
     }
 
+    /// The mailbox stays in the list and does not open, until [`Server::open_again`].
+    pub fn refuse(&mut self, path: &str, answer: &str) {
+        self.refused.push((path.into(), answer.into()));
+    }
+
+    pub fn open_again(&mut self, path: &str) {
+        self.refused.retain(|(refused, _)| refused != path);
+    }
+
     /// Log lines that start with `prefix`.
     pub fn logged(&self, prefix: &str) -> Vec<String> {
         self.log
@@ -238,6 +250,13 @@ impl Server {
             .filter(|l| l.starts_with(prefix))
             .cloned()
             .collect()
+    }
+
+    /// The answer of a mailbox that does not open, for a command that names it first.
+    fn refusal(&self, args: &[Tok]) -> Option<&str> {
+        let path = args.first()?.text();
+        let (_, answer) = self.refused.iter().find(|(refused, _)| *refused == path)?;
+        Some(answer)
     }
 
     fn highest_modseq(&self, path: &str) -> u64 {
@@ -285,6 +304,7 @@ impl FakeImap {
             reject_changed_since: None,
             garbled_fetches: 0,
             message_id_fetch_no: false,
+            refused: Vec::new(),
             stale_status: Vec::new(),
             alpn: Vec::new(),
         }));
@@ -626,6 +646,14 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
     } else {
         &args[1..]
     };
+    if matches!(command.as_str(), "SELECT" | "EXAMINE" | "STATUS")
+        && let Some(answer) = server.refusal(rest)
+    {
+        if command != "STATUS" {
+            conn.selected = None;
+        }
+        return (format!("{tag} {answer}\r\n"), Next::Continue);
+    }
     match command.as_str() {
         "CAPABILITY" => {
             let mut caps = vec!["IMAP4rev1".to_owned()];

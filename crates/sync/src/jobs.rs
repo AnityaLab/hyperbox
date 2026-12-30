@@ -12,7 +12,7 @@
 //! ([`Queue::hold`]) and the engine syncs at once. At the end of that sync run, they go on only
 //! with the one new Message that has the same Message-ID and is in the move's destination
 //! Folder ([`Queue::release`]); with none or several, they are dropped and reported
-//! ([`Queue::drop_held`]).
+//! ([`Queue::drop_held`]). While that Folder does not open, they wait.
 //!
 //! A job that the server took and whose end this file cannot save (a full disk) stays `sending`.
 //! In this run it never goes out again: each batch tries to save its end ([`Taken`]). A job whose

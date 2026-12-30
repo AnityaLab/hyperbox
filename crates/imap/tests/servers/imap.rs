@@ -64,7 +64,9 @@ pub(crate) async fn sync_all(
             changes,
             cursor: next,
             more,
+            unopened,
         } = source.sync(cursor.as_ref(), limit).await.unwrap();
+        assert!(unopened.is_empty(), "{unopened:?} did not open");
         calls.push(changes);
         cursor = Some(next);
         if !more {

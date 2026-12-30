@@ -818,10 +818,7 @@ async fn a_moved_message_graph_refuses_after_a_restart_stays_in_its_new_folder()
     fake.move_to("p1", INBOX);
     run.engine.wake(run.id);
     run.until("the old folder's page failed", async |r| {
-        matches!(
-            r.engine.account_state(r.id),
-            Some(hyperbox_sync::AccountState::Offline(_))
-        )
+        fake.state().failed_message_reads < usize::MAX && r.idle()
     })
     .await;
     assert_eq!(run.folders_of("p1").await, [INBOX]);

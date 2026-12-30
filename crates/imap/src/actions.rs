@@ -96,13 +96,17 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
         if session.gmail()
             && let Some(id) = gmail::id(remote)
         {
-            changes.extend(gmail::recheck(session, id).await?);
+            changes.extend(gmail::recheck(session, id, None).await?);
             continue;
         }
         let (home, uid) = match open(session, remote, false).await {
             Ok(location) => location,
             // A lost canonical UID may still have copies. Let account sync resolve it.
             Err(Error::NotFound(_)) => continue,
+            // The mailbox is broken or busy. The next sync asks again.
+            Err(Error::Server {
+                retry_after: None, ..
+            }) if session.usable() => continue,
             Err(error) => return Err(error),
         };
         let answer = session
@@ -136,7 +140,8 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
                     Copies::Found(copies) if !copies.is_empty() => {
                         paths.push(folder.remote_id.clone());
                     }
-                    // The sync does not see a mailbox that does not open either.
+                    // A closed mailbox does not hold up the answer: the engine keeps the
+                    // copies that the store has there.
                     Copies::Found(_) | Copies::Unopened => {}
                     Copies::Refused => {
                         complete = false;

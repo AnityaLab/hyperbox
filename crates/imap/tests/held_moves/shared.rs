@@ -1,6 +1,9 @@
 //! A delete on a server with shared folders. Only the person's own copies go to Trash, so the
 //! email shows in the shared folder again after the next sync, without a full sync. An Undo puts
 //! back the own copy only.
+//!
+//! A shared folder that the person cannot read any more keeps its stored mail, and the other
+//! folders sync.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +30,8 @@ const DELETE: &str = "UID MOVE";
 const SYNC: &str = "STATUS Trash";
 /// What the engine asks for the one email when no page of a sync tells where it is.
 const QUESTION: &str = "UID FETCH 1 (UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+/// The folder is in the list, and the person has no right to read it.
+const NO_RIGHT: &str = "NO [NOPERM] permission denied";
 
 /// The copy that Hyperbox saw first names the Message.
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +183,35 @@ impl App {
         known.iter().find(|f| f.remote_id == path).map(|f| f.id)
     }
 
+    /// The person opens a folder: its newest page comes from the server.
+    async fn open_folder(&self, path: &str) {
+        self.engine.select_folder(self.id, Some(path.into()));
+        let page = self.engine.folder_page(self.id, path.into(), None);
+        page.await.unwrap();
+    }
+
+    /// The subjects of the emails that the store has in the folder.
+    async fn subjects(&self, path: &str) -> Vec<String> {
+        let folder = self.folder(path).await;
+        let emails = stored(&self.engine, self.id).await.into_iter();
+        let mut subjects: Vec<String> = emails
+            .filter(|m| m.folders.iter().any(|f| Some(*f) == folder))
+            .map(|m| m.subject)
+            .collect();
+        subjects.sort();
+        subjects
+    }
+
+    /// Waits until the Inbox and the folder of the team have these emails, and looks again at
+    /// the end of the sync.
+    async fn lists(&self, inbox: &[&str], team: &[&str]) {
+        let now = || async { [self.subjects("INBOX").await, self.subjects(TEAM).await] };
+        let what = format!("{inbox:?} in the Inbox and {team:?} in {TEAM}");
+        wait(&what, || async { now().await == [inbox, team] }).await;
+        self.synced().await;
+        assert_eq!(now().await, [inbox, team]);
+    }
+
     async fn delete(&self) {
         let (id, remote_id) = (self.id, self.email().await.remote_id);
         let threads = self
@@ -210,8 +244,17 @@ impl App {
 }
 
 fn put(s: &mut Server, path: &str) {
-    let raw = message("m1@example.com", "Plans");
-    s.append(path, &raw, "01-Nov-2026 10:00:00 +0000", &[]);
+    put_new(s, path, "Plans");
+}
+
+fn put_new(s: &mut Server, path: &str, subject: &str) {
+    let id = format!("{}@example.com", subject.to_lowercase());
+    s.append(
+        path,
+        &message(&id, subject),
+        "01-Nov-2026 10:00:00 +0000",
+        &[],
+    );
 }
 
 async fn wait<F: Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
@@ -407,9 +450,7 @@ async fn an_old_email_shows_in_the_shared_folder_again() {
         app.synced().await;
         assert!(stored(&app.engine, app.id).await.is_empty());
         for path in folders {
-            app.engine.select_folder(app.id, Some(path.into()));
-            let page = app.engine.folder_page(app.id, path.into(), None);
-            page.await.unwrap();
+            app.open_folder(path).await;
         }
         app.shows(&folders).await;
         let email = app.email().await;
@@ -451,4 +492,145 @@ async fn a_star_after_the_delete_reaches_the_shared_copy() {
             app.engine.shutdown().await;
         }
     }
+}
+
+/// The Inbox gets its new mail while the folder of the team does not open, and the email stays in
+/// both folders: after a sync, on the page of the Inbox and after a restart. When the folder opens
+/// again, it gets what it missed.
+#[tokio::test]
+async fn a_shared_folder_that_does_not_open_keeps_its_email() {
+    for first in [First::Own, First::Shared] {
+        let (world, mut app) = World::with_shared_email(first).await;
+        drain(&mut app.events);
+        {
+            let mut s = world.imap.lock();
+            s.refuse(TEAM, NO_RIGHT);
+            put_new(&mut s, "INBOX", "Second");
+        }
+        app.engine.wake(app.id);
+        app.lists(&["Plans", "Second"], &["Plans"]).await;
+        app.open_folder("INBOX").await;
+        app.lists(&["Plans", "Second"], &["Plans"]).await;
+        app.nothing_special();
+        app.engine.shutdown().await;
+
+        {
+            let mut s = world.imap.lock();
+            put_new(&mut s, "INBOX", "Third");
+            put_new(&mut s, TEAM, "Missed");
+        }
+        let mut app = world.start(Some(app.id)).await;
+        app.open_folder("INBOX").await;
+        let inbox = ["Plans", "Second", "Third"];
+        app.lists(&inbox, &["Plans"]).await;
+
+        world.imap.lock().open_again(TEAM);
+        app.engine.wake(app.id);
+        app.lists(&inbox, &["Missed", "Plans"]).await;
+        app.nothing_special();
+        app.engine.shutdown().await;
+    }
+}
+
+/// After a full sync the source knows nothing about a folder that did not open. The email stays
+/// there too, also on the page of the Inbox after a restart.
+#[tokio::test]
+async fn a_full_sync_keeps_the_email_of_a_shared_folder_that_does_not_open() {
+    let (world, mut app) = World::with_shared_email(First::Own).await;
+    drain(&mut app.events);
+    {
+        let mut s = world.imap.lock();
+        s.refuse(TEAM, NO_RIGHT);
+        put_new(&mut s, "INBOX", "Second");
+        // The cursor of the app is too old now.
+        s.mailbox("Trash").uidvalidity = 107;
+    }
+    app.engine.wake(app.id);
+    app.lists(&["Plans", "Second"], &["Plans"]).await;
+    let full_sync = |e: &Event| matches!(e, Event::SyncProgress { .. });
+    assert!(drain(&mut app.events).iter().any(full_sync));
+    app.engine.shutdown().await;
+
+    let mut app = world.start(Some(app.id)).await;
+    app.open_folder("INBOX").await;
+    app.lists(&["Plans", "Second"], &["Plans"]).await;
+
+    {
+        let mut s = world.imap.lock();
+        s.open_again(TEAM);
+        put_new(&mut s, TEAM, "Missed");
+    }
+    app.engine.wake(app.id);
+    app.lists(&["Plans", "Second"], &["Missed", "Plans"]).await;
+    app.nothing_special();
+    app.engine.shutdown().await;
+}
+
+/// Another app moves or copies the email while the folder of the team does not open. It stays one
+/// Message in all the folders that have it, also after a restart and when the folder opens.
+#[tokio::test]
+async fn an_email_that_another_app_moves_is_once_in_a_shared_folder_that_does_not_open() {
+    for first in [First::Own, First::Shared] {
+        for moved in [true, false] {
+            let (world, mut app) = World::with_shared_email(first).await;
+            drain(&mut app.events);
+            {
+                let mut s = world.imap.lock();
+                s.refuse(TEAM, NO_RIGHT);
+                s.copy("INBOX", 1, "Trash");
+                if moved {
+                    s.expunge("INBOX", 1);
+                }
+            }
+            let inbox: &[&str] = if moved { &[] } else { &["Plans"] };
+            app.engine.wake(app.id);
+            wait("the email shows in Trash", || async {
+                app.subjects("Trash").await == ["Plans"]
+            })
+            .await;
+            app.lists(inbox, &["Plans"]).await;
+            assert_eq!(stored(&app.engine, app.id).await.len(), 1, "{first:?}");
+            app.nothing_special();
+            app.engine.shutdown().await;
+
+            {
+                let mut s = world.imap.lock();
+                s.open_again(TEAM);
+                put_new(&mut s, TEAM, "Missed");
+            }
+            let mut app = world.start(Some(app.id)).await;
+            app.lists(inbox, &["Missed", "Plans"]).await;
+            assert_eq!(app.subjects("Trash").await, ["Plans"], "{first:?}");
+            assert_eq!(stored(&app.engine, app.id).await.len(), 2, "{first:?}");
+            app.nothing_special();
+            app.engine.shutdown().await;
+        }
+    }
+}
+
+/// The person deletes the email while the folder of the team does not open. The next sync shows it
+/// in that folder again. It is still one Message, also when the folder opens.
+#[tokio::test]
+async fn a_deleted_email_shows_again_in_a_shared_folder_that_does_not_open() {
+    let (world, mut app) = World::with_shared_email(First::Own).await;
+    let email = app.email().await;
+    drain(&mut app.events);
+    world.imap.lock().refuse(TEAM, NO_RIGHT);
+    app.delete().await;
+    app.engine.wake(app.id);
+    app.shows(&["Trash", TEAM]).await;
+    assert_eq!(world.copies(), [0, 1, 1]);
+    assert_eq!(app.email().await.id, email.id);
+
+    {
+        let mut s = world.imap.lock();
+        s.open_again(TEAM);
+        put_new(&mut s, TEAM, "Missed");
+    }
+    app.engine.wake(app.id);
+    app.lists(&[], &["Missed", "Plans"]).await;
+    assert_eq!(app.subjects("Trash").await, ["Plans"]);
+    assert_eq!(stored(&app.engine, app.id).await.len(), 2);
+    app.nothing_special();
+    app.engine.shutdown().await;
 }

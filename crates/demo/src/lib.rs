@@ -253,6 +253,7 @@ impl DemoSource {
             changes,
             cursor: SyncCursor(format!("demo:{end}")),
             more: end < mail.len(),
+            unopened: Vec::new(),
         }
     }
 
@@ -350,6 +351,7 @@ impl MailSource for DemoSource {
                 changes,
                 cursor: SyncCursor(format!("{prefix}{next}")),
                 more: pending.next().is_some(),
+                unopened: Vec::new(),
             })
         })
     }

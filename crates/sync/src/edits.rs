@@ -293,6 +293,21 @@ impl Queue {
         Ok(())
     }
 
+    /// The server's Folders under the waiting changes of a Message. `None`: no change waits,
+    /// or the base has no Folders.
+    pub fn base_folders(&self, account: AccountId, remote: &str) -> Result<Option<Vec<FolderId>>> {
+        let folders: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT folders FROM action_bases WHERE account = ? AND remote_id = ?",
+                params![account.0, remote],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()?;
+        folders.flatten().map(|f| parse(&f)).transpose()
+    }
+
     /// On success advance the base by this job. On failure remove this job and journal
     /// the recalculated local value before writing it to the store. Returns whether a sync has
     /// to ask the server for the Message ([`Self::rechecks`]).

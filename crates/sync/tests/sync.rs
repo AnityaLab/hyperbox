@@ -229,6 +229,7 @@ async fn the_cursor_restarts_at_most_once_per_sync() {
                 changes: vec![inbox(2)],
                 cursor: SyncCursor("f1".into()),
                 more: true,
+                unopened: Vec::new(),
             }));
         s.pages.push_back(expired());
     }
@@ -478,6 +479,7 @@ async fn a_cut_full_sync_starts_again_from_the_beginning_and_keeps_the_mail() {
             changes: vec![inbox(4)],
             cursor: SyncCursor("c2".into()),
             more: false,
+            unopened: Vec::new(),
         },
     ));
     run_for(60).await;
@@ -554,6 +556,7 @@ async fn opening_and_reopening_sent_preempts_background_and_keeps_saved_mail_thr
             )],
             more: false,
             cursor: SyncCursor("end-of-sent".into()),
+            unopened: Vec::new(),
         })
     };
     for seen in [false, true] {
@@ -600,6 +603,7 @@ async fn server_notification_refreshes_only_while_its_folder_is_open() {
             changes,
             more: false,
             cursor: SyncCursor("done".into()),
+            unopened: Vec::new(),
         })
     };
     fake.script().folder_pages.push_back(page(vec![]));
@@ -652,6 +656,7 @@ async fn the_inbox_is_watched_with_the_open_folder() {
         changes: vec![],
         more: false,
         cursor: SyncCursor("done".into()),
+        unopened: Vec::new(),
     }));
     t.engine.select_folder(t.account, Some("SENT".into()));
     t.engine
@@ -695,6 +700,7 @@ async fn without_many_the_inbox_alone_is_watched() {
         changes: vec![],
         more: false,
         cursor: SyncCursor("done".into()),
+        unopened: Vec::new(),
     }));
     t.engine.select_folder(t.account, Some("SENT".into()));
     t.engine
@@ -722,6 +728,7 @@ async fn an_account_stream_watches_the_inbox_and_syncs_on_a_change() {
         changes: vec![],
         more: false,
         cursor: SyncCursor("done".into()),
+        unopened: Vec::new(),
     }));
     t.engine.select_folder(t.account, Some("SENT".into()));
     t.engine
@@ -790,6 +797,7 @@ async fn warm_open_rechecks_cached_members_before_updating_the_folder() {
         changes: vec![inbox(6)],
         cursor: SyncCursor("end".into()),
         more: false,
+        unopened: Vec::new(),
     }));
     fake.script().rechecked_changes.push(Change::Folders {
         remote_id: "m5".into(),
@@ -1021,6 +1029,7 @@ async fn new_mail_is_a_delivery_after_the_initial_sync_once_across_folder_and_ac
         changes,
         cursor: SyncCursor("folder".into()),
         more: false,
+        unopened: Vec::new(),
     }));
     t.engine.select_folder(t.account, Some("INBOX".into()));
     t.engine

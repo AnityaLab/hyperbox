@@ -128,6 +128,13 @@ pub struct Changes {
     pub cursor: SyncCursor,
     /// More changes are waiting: call [`MailSource::sync`] again with `cursor`.
     pub more: bool,
+    /// Folders that the server lists and that did not open: keep their stored mail (contract
+    /// v21). The page that ends a sync (`more` is false) names every folder that the sync did
+    /// not read, and the next sync tries each of them again. A folder page names the folders
+    /// that were never read, when its changes cannot say what they hold. A change can still
+    /// name an unopened folder: the source can know from elsewhere that a Message is there.
+    #[serde(default)]
+    pub unopened: Vec<String>,
 }
 
 /// What the app asks the server to do. The store has already done it locally (local-first).
@@ -428,6 +435,7 @@ pub trait MailSource: Send + Sync {
                 changes: Vec::new(),
                 cursor: from.cloned().unwrap_or(SyncCursor(String::new())),
                 more: false,
+                unopened: Vec::new(),
             })
         })
     }

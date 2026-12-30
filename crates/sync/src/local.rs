@@ -350,3 +350,19 @@ pub fn account(store: &dyn Store, id: AccountId) -> Result<Account> {
 pub fn message(store: &dyn Store, id: MessageId) -> Result<MessageMeta> {
     store.message(id).map(|(_, meta, _)| meta)
 }
+
+/// The stored Message with this id of the server.
+pub fn by_remote_id(
+    store: &dyn Store,
+    account: AccountId,
+    remote_id: &str,
+) -> Result<Option<MessageMeta>> {
+    for thread in store.threads_for_remote(account, &[remote_id.to_owned()])? {
+        let mut messages = store.thread(thread)?.into_iter().map(|(meta, _)| meta);
+        let found = messages.find(|m| m.account == account && m.remote_id == remote_id);
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
