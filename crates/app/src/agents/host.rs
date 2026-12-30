@@ -6,12 +6,13 @@ use std::sync::{Mutex, PoisonError};
 
 use hyperbox_core::contract::calendar::{GuestStatus, Role, When};
 use hyperbox_core::contract::model::{
-    AccountId, Address, AttachmentInfo, FolderId, MessageId, ThreadId, ThreadRow, Timestamp,
+    AccountId, Address, AttachmentInfo, Folder, FolderId, MessageId, ThreadId, ThreadRow, Timestamp,
 };
 use hyperbox_core::contract::query::{self, Clause, Query, Term};
 use hyperbox_core::contract::source::Priority;
 use hyperbox_core::contract::store::{Page, Store};
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::folder_path::Paths;
 use hyperbox_mcp::Id;
 use hyperbox_mcp::host::{
     AccountInfo, DraftInput, EventEdit, EventInput, Host, Organize, SignatureInput, SnippetChange,
@@ -684,8 +685,9 @@ impl Host for AppHost {
             .map(|(m, _)| m.account)
             .ok_or_else(|| Error::NotFound("The thread is gone.".into()))?;
         let folders = s.read(move |store| store.folders(account)).await?;
-        let names: HashMap<FolderId, &str> =
-            folders.iter().map(|f| (f.id, f.name.as_str())).collect();
+        let paths = Paths::new(&folders);
+        let names: HashMap<FolderId, String> =
+            folders.iter().map(|f| (f.id, paths.of(f))).collect();
         let max = if full { FULL_CHARS } else { BODY_CHARS };
         let list: Vec<Value> = messages
             .iter()
@@ -726,11 +728,7 @@ impl Host for AppHost {
 
     async fn list_folders(&self, account: AccountId) -> Result<Value> {
         let folders = self.s().read(move |store| store.folders(account)).await?;
-        Ok(json!({"folders": folders.iter().map(|f| json!({
-            "id": Id::Folder(f.id.0).to_string(),
-            "name": f.name,
-            "role": f.role.map(|r| format!("{r:?}").to_lowercase()),
-        })).collect::<Vec<_>>()}))
+        Ok(folder_list(&folders))
     }
 
     async fn find_people(
@@ -1553,9 +1551,46 @@ fn apply(state: &mut Value, input: &DraftInput) {
     }
 }
 
+/// The folders of an account for an agent. The name is the path, which `in:` finds again.
+fn folder_list(folders: &[Folder]) -> Value {
+    let paths = Paths::new(folders);
+    json!({"folders": folders.iter().map(|f| json!({
+        "id": Id::Folder(f.id.0).to_string(),
+        "name": paths.of(f),
+        "role": f.role.map(|r| format!("{r:?}").to_lowercase()),
+    })).collect::<Vec<_>>()})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyperbox_core::contract::source::FolderRights;
+
+    #[test]
+    fn a_folder_goes_to_an_agent_with_its_path() {
+        let folder = |id, name: &str, parent| Folder {
+            id: FolderId(id),
+            account: AccountId(1),
+            remote_id: format!("Label_{id}"),
+            name: name.into(),
+            role: None,
+            parent,
+            holds_mail: true,
+            hidden: false,
+            order: None,
+            rights: FolderRights::all(),
+        };
+        assert_eq!(
+            folder_list(&[
+                folder(1, "Work", None),
+                folder(2, "Clients", Some(FolderId(1))),
+            ]),
+            json!({"folders": [
+                {"id": "fld_1", "name": "Work", "role": null},
+                {"id": "fld_2", "name": "Work/Clients", "role": null},
+            ]})
+        );
+    }
 
     /// A new MCP tool must be in the usage data's closed list, or its calls go with no name.
     #[test]

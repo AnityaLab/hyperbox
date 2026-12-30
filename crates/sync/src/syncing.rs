@@ -654,7 +654,7 @@ impl Worker {
                 ))
             })
             .await?;
-        let Some(asked) = crate::search::by_folder_name(query, &folders) else {
+        let Some(asked) = crate::search::by_folder_path(query, &folders) else {
             return Ok((Vec::new(), false));
         };
         if let Some(page) = &cached
@@ -1237,7 +1237,7 @@ fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result
         return Ok(());
     }
     let profile = crate::local::account(s.store.as_ref(), account)?;
-    if profile.semantics.labels || !matches!(profile.mail.backend, MailBackend::Imap(_)) {
+    if profile.semantics.no_folder || !matches!(profile.mail.backend, MailBackend::Imap(_)) {
         return Ok(());
     }
     let header = |remote_id: &str| -> Result<Option<String>> {
@@ -1363,7 +1363,7 @@ fn sweep_chunk(
     // Labels over IMAP: each label is a mailbox, and the server can hide some of them or
     // refuse to open them. The Gmail API lists every Message, so its scan is complete.
     let labels_over_imap =
-        profile.semantics.labels && matches!(profile.mail.backend, MailBackend::Imap(_));
+        profile.semantics.no_folder && matches!(profile.mail.backend, MailBackend::Imap(_));
     let partial_gmail = if labels_over_imap {
         let folders = s.store.folders(account)?;
         [FolderRole::All, FolderRole::Spam, FolderRole::Trash]

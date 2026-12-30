@@ -48,6 +48,7 @@ use hyperbox_core::contract::model::{Account, AccountId, Timestamp};
 use hyperbox_core::contract::query::{Clause, Query, State, Term};
 use hyperbox_core::contract::source::DraftMirror;
 use hyperbox_core::contract::store::Store;
+use hyperbox_core::folder_path::Paths;
 use hyperbox_sync::{Event, OutboxItem, OutboxState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -121,6 +122,7 @@ fn read(
     let mut list = Vec::with_capacity(accounts.len());
     for account in accounts {
         let folders = store.folders(account.id)?;
+        let paths = Paths::new(&folders);
         let mut rows = Vec::new();
         let mut inbox = 0;
         for row in mailbox::rows(&folders) {
@@ -139,7 +141,7 @@ fn read(
             rows.push(json!({
                 "key": row.key,
                 "id": row.folder.map_or(-1, |f| f.id.0),
-                "folder": row.folder.map_or("", |f| &f.name),
+                "folder": row.folder.map_or_else(String::new, |f| paths.of(f)),
                 "remoteId": row.folder.map_or("", |f| &f.remote_id),
                 "label": row.label,
                 "icon": row.icon,
@@ -351,11 +353,7 @@ mod tests {
         let inbox = store
             .set_folders(
                 account.id,
-                &[RemoteFolder {
-                    remote_id: "INBOX".into(),
-                    name: "Inbox".into(),
-                    role: Some(FolderRole::Inbox),
-                }],
+                &[RemoteFolder::new("INBOX", "Inbox", Some(FolderRole::Inbox))],
             )
             .unwrap()[0]
             .id;
@@ -384,6 +382,33 @@ mod tests {
     }
 
     #[test]
+    fn a_row_shows_the_own_name_of_a_label_and_gives_its_complete_name() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let account = crate::service::gmail_api_account("me@example.com", "Work", 1);
+        let account = store.add_account(&account).unwrap();
+        let clients = RemoteFolder {
+            parent: Some("Label_1".into()),
+            ..RemoteFolder::new("Label_2", "Clients", None)
+        };
+        let work = RemoteFolder::new("Label_1", "Work", None);
+        store.set_folders(account, &[clients, work]).unwrap();
+        let accounts = store.accounts().unwrap();
+        let read = read(&store, &accounts, &Marks::new(), HashMap::new(), &[]).unwrap();
+        let rows = read["accounts"][0]["rows"].as_array().unwrap();
+        let own: Vec<_> = rows[mailbox::MAILBOXES.len()..]
+            .iter()
+            .map(|r| json!([r["label"], r["folder"], r["depth"]]))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                json!(["Work", "Work", 0]),
+                json!(["Clients", "Work/Clients", 1])
+            ]
+        );
+    }
+
+    #[test]
     fn two_folders_with_one_name_have_their_own_rows_and_numbers() {
         let mut store = SqliteStore::in_memory().unwrap();
         for (address, folders) in [
@@ -394,11 +419,7 @@ mod tests {
             let account = store.add_account(&account).unwrap();
             let remote: Vec<_> = folders
                 .iter()
-                .map(|(path, _)| RemoteFolder {
-                    remote_id: (*path).into(),
-                    name: "2026".into(),
-                    role: None,
-                })
+                .map(|(path, _)| RemoteFolder::new(*path, "2026", None))
                 .collect();
             let saved = store.set_folders(account, &remote).unwrap();
             for (path, unread) in folders {
