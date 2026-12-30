@@ -13,8 +13,8 @@ use hyperbox_core::contract::model::{
     MailBackend, ProfileId, ServiceConfig, SubmitBackend, Timestamp,
 };
 use hyperbox_core::contract::session::Session;
-use hyperbox_core::contract::source::{Change, Changes, RemoteFolder, SyncCursor};
-use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Event};
+use hyperbox_core::contract::source::{Change, Changes, RemoteFolder, RemoteMessage, SyncCursor};
+use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine};
 
 const ALL_MAIL: &str = "[Gmail]/All Mail";
 
@@ -256,6 +256,54 @@ async fn a_change_in_the_open_folders_keeps_the_copy_in_the_closed_one() {
     );
 }
 
+/// The email of message `n` under another id, as new in these folders.
+fn again(n: u32, id: &str, folders: &[&str]) -> Change {
+    Change::New(RemoteMessage {
+        remote_id: id.into(),
+        provider_thread: None,
+        folders: folders.iter().map(|f| f.to_string()).collect(),
+        flags: Flags::default(),
+        received: None,
+        raw: raw(n),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_email_that_the_source_joined_is_once_in_the_closed_folder() {
+    let mail = vec![
+        on(1, &["INBOX", "Travel"]),
+        on(2, &["INBOX", "Travel"]),
+        on(3, &["INBOX", "Travel"]),
+        again(2, "u2", &["Archive"]),
+    ];
+    let t = synced(imap_account(), imap_folders(), mail).await;
+
+    // The copies of 1 and 2 in the closed folder belong to other ids now: a new one, and one that
+    // the store has. The source does not know the copy of 3 there.
+    let changes = vec![
+        gone(1),
+        gone(2),
+        gone(3),
+        again(1, "u1", &["Archive", "Travel"]),
+        again(3, "u3", &["Archive"]),
+        Change::Folders {
+            remote_id: "u2".into(),
+            folders: vec!["Archive".into(), "Travel".into()],
+        },
+    ];
+    page_without(&t.fake, "Travel", changes, "c2", false);
+    sync_now(&t).await;
+    assert_eq!(
+        stored(&t.engine, t.account).await,
+        [
+            "m3: Travel",
+            "u1: Archive, Travel",
+            "u2: Archive, Travel",
+            "u3: Archive"
+        ]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn waiting_changes_that_the_server_refuses_give_the_closed_folder_back() {
     let mail = vec![
@@ -374,8 +422,8 @@ async fn a_change_after_a_move_into_a_closed_folder_waits_until_it_opens() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_row_of_a_moved_message_goes_when_its_folder_opens() {
-    let mut t = moving_to_travel(vec![inbox(1), on(2, &["INBOX", "Archive"])]).await;
+async fn a_moved_message_is_once_in_its_folder_when_that_opens() {
+    let t = moving_to_travel(vec![inbox(1), on(2, &["INBOX", "Archive"])]).await;
     let changes = vec![gone(1), now_on(2, &["Archive"])];
     page_without(&t.fake, "Travel", changes, "c2", false);
     run_for(20).await;
@@ -384,17 +432,12 @@ async fn the_row_of_a_moved_message_goes_when_its_folder_opens() {
         ["m1: Travel", "m2: Archive, Travel"]
     );
 
-    t.events();
     open_travel(&t.fake);
     sync_now(&t).await;
     assert_eq!(
         stored(&t.engine, t.account).await,
-        ["m2: Archive, Travel", "u1: Travel", "u2: Archive, Travel"],
-        "the row with a copy in another folder stays"
+        ["u1: Travel", "u2: Archive, Travel"]
     );
-    let changed = Event::ThreadsChanged { account: t.account };
-    let count = t.events().iter().filter(|e| **e == changed).count();
-    assert_eq!(count, 2, "for the new rows, then for the row that went");
 }
 
 #[tokio::test(start_paused = true)]
@@ -535,7 +578,11 @@ async fn the_answer_about_a_refused_action_keeps_a_folder_that_did_not_open() {
         let mut source = t.fake.script();
         let refused = Err(Error::Rejected("denied".into()));
         source.apply_answers.push_back(refused);
-        source.rechecked_changes = vec![now_on(1, &["INBOX"])];
+        let flags = Change::Flags {
+            remote_id: "m1".into(),
+            flags: Flags::default(),
+        };
+        source.rechecked_changes = vec![flags, now_on(1, &["INBOX"])];
     }
     run_for(150).await;
     assert_eq!(t.fake.script().rechecks, [["m1"]]);

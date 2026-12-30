@@ -314,7 +314,7 @@ impl Worker {
         }
         let account = self.account;
         let unopened = unopened.to_vec();
-        let (released, replaced, dropped) = self
+        let (released, dropped) = self
             .db
             .call(move |s| {
                 let folders = s.store.folders(account)?;
@@ -324,7 +324,7 @@ impl Worker {
                     .map(|f| f.id);
                 let ids: HashMap<String, FolderId> =
                     folders.into_iter().map(|f| (f.remote_id, f.id)).collect();
-                let (mut released, mut replaced, mut dropped) = (false, false, 0);
+                let (mut released, mut dropped) = (false, 0);
                 for marker in markers {
                     let destination = marker.folder.as_ref().and_then(|f| ids.get(f));
                     if destination.is_some_and(|d| unopened.contains(d)) {
@@ -341,12 +341,6 @@ impl Worker {
                         dropped += s.queue.drop_held(account, &marker)?.len();
                         continue;
                     };
-                    // The old row stayed in a destination that did not open (`keep_unopened`).
-                    let old = server_folders(s, account, &marker.remote_id)?;
-                    if marker.remote_id != one.remote_id && destination.is_some_and(|d| old == [*d])
-                    {
-                        replaced |= in_store(s.store.delete_message(account, &marker.remote_id))?;
-                    }
                     let jobs = s.queue.release(account, &marker, &one.remote_id)?;
                     released |= !jobs.is_empty();
                     s.queue.observe_flags(account, &one.remote_id, one.flags)?;
@@ -354,16 +348,21 @@ impl Worker {
                         .observe_folders(account, &one.remote_id, &one.folders)?;
                     let flags = delta::flags_after(one.flags, &jobs);
                     let on = delta::folders_after(one.folders.clone(), &jobs, &ids, trash);
-                    in_store(s.store.set_flags(account, &one.remote_id, flags))?;
-                    in_store(s.store.set_message_folders(account, &one.remote_id, &on))?;
+                    for done in [
+                        s.store.set_flags(account, &one.remote_id, flags),
+                        s.store.set_message_folders(account, &one.remote_id, &on),
+                    ] {
+                        match done {
+                            Ok(()) | Err(Error::NotFound(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
-                Ok((released, replaced, dropped))
+                Ok((released, dropped))
             })
             .await?;
-        if released || replaced {
-            self.emit(Event::ThreadsChanged { account });
-        }
         if released {
+            self.emit(Event::ThreadsChanged { account });
             self.signals.kick();
         }
         if dropped > 0 {
@@ -1146,7 +1145,12 @@ fn save(
                 }
             }
         };
-        saved.changed |= in_store(done)?;
+        match done {
+            Ok(()) => saved.changed = true,
+            // A change for a Message the store does not have.
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
     count += upsert(store, &mut batch)?;
     saved.changed |= count > 0;
@@ -1216,6 +1220,9 @@ fn rekey_held(
 
 /// Adds to each change the closed Folders that have the Message: an IMAP page cannot tell about
 /// them. The other servers name every Folder of a Message, and so does Gmail over IMAP.
+///
+/// A deleted Message leaves a closed Folder that the page gives to the same email under another
+/// id: another copy names the Message now, and the email would be in that Folder two times.
 fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result<()> {
     if page.unopened.is_empty() {
         return Ok(());
@@ -1224,7 +1231,24 @@ fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result
     if profile.semantics.labels || !matches!(profile.mail.backend, MailBackend::Imap(_)) {
         return Ok(());
     }
+    let header = |remote_id: &str| -> Result<Option<String>> {
+        let stored = crate::local::by_remote_id(s.store.as_ref(), account, remote_id)?;
+        Ok(stored.and_then(|meta| meta.message_id))
+    };
+    // What the page itself says, before the loop below adds to it.
+    let mut named = HashSet::new();
+    for step in &page.steps {
+        let (email, folders) = match step {
+            Step::Save(m) => (m.0.message_id.clone(), &m.0.folders),
+            Step::Folders(id, on) if on.iter().any(|f| page.unopened.contains(f)) => {
+                (header(id)?, on)
+            }
+            _ => continue,
+        };
+        named.extend(folders.iter().map(|f| (*f, email.clone())));
+    }
     for step in &mut page.steps {
+        let deleted = matches!(step, Step::Delete(..));
         let (remote_id, folders) = match step {
             Step::Save(m) => {
                 let meta = &mut m.0;
@@ -1235,11 +1259,15 @@ fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result
             }
             Step::Skipped(_) | Step::Flags(..) => continue,
         };
-        for folder in server_folders(s, account, remote_id)? {
-            if page.unopened.contains(&folder) && !folders.contains(&folder) {
-                folders.push(folder);
-            }
+        let mut closed = server_folders(s, account, remote_id)?;
+        closed.retain(|f| page.unopened.contains(f) && !folders.contains(f));
+        if deleted
+            && !closed.is_empty()
+            && let Some(email) = header(remote_id)?
+        {
+            closed.retain(|f| !named.contains(&(*f, Some(email.clone()))));
         }
+        folders.extend(closed);
     }
     Ok(())
 }
@@ -1251,15 +1279,6 @@ fn server_folders(s: &State, account: AccountId, remote_id: &str) -> Result<Vec<
     }
     let state = s.store.message_state(account, remote_id)?;
     Ok(state.map(|(_, folders)| folders).unwrap_or_default())
-}
-
-/// Whether the store has the Message that a change is for.
-fn in_store(change: Result<()>) -> Result<bool> {
-    match change {
-        Ok(()) => Ok(true),
-        Err(Error::NotFound(_)) => Ok(false),
-        Err(e) => Err(e),
-    }
 }
 
 /// Names the server's copy of each Message the Account sent among `landed`, the Messages a page
@@ -1372,7 +1391,11 @@ fn sweep_chunk(
         } else {
             s.store.delete_message(account, remote_id)
         };
-        removed |= in_store(result)?;
+        match result {
+            Ok(()) => removed = true,
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(removed)
 }

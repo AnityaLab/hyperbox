@@ -566,17 +566,71 @@ async fn a_full_sync_keeps_the_email_of_a_shared_folder_that_does_not_open() {
     app.engine.shutdown().await;
 }
 
-/// The person deletes the email while the folder of the team does not open: it stays there.
+/// Another app moves or copies the email while the folder of the team does not open. It stays one
+/// Message in all the folders that have it, also after a restart and when the folder opens.
 #[tokio::test]
-async fn a_deleted_email_stays_in_a_shared_folder_that_does_not_open() {
+async fn an_email_that_another_app_moves_is_once_in_a_shared_folder_that_does_not_open() {
+    for first in [First::Own, First::Shared] {
+        for moved in [true, false] {
+            let (world, mut app) = World::with_shared_email(first).await;
+            drain(&mut app.events);
+            {
+                let mut s = world.imap.lock();
+                s.refuse(TEAM, NO_RIGHT);
+                s.copy("INBOX", 1, "Trash");
+                if moved {
+                    s.expunge("INBOX", 1);
+                }
+            }
+            let inbox: &[&str] = if moved { &[] } else { &["Plans"] };
+            app.engine.wake(app.id);
+            wait("the email shows in Trash", || async {
+                app.subjects("Trash").await == ["Plans"]
+            })
+            .await;
+            app.lists(inbox, &["Plans"]).await;
+            assert_eq!(stored(&app.engine, app.id).await.len(), 1, "{first:?}");
+            app.nothing_special();
+            app.engine.shutdown().await;
+
+            {
+                let mut s = world.imap.lock();
+                s.open_again(TEAM);
+                put_new(&mut s, TEAM, "Missed");
+            }
+            let mut app = world.start(Some(app.id)).await;
+            app.lists(inbox, &["Missed", "Plans"]).await;
+            assert_eq!(app.subjects("Trash").await, ["Plans"], "{first:?}");
+            assert_eq!(stored(&app.engine, app.id).await.len(), 2, "{first:?}");
+            app.nothing_special();
+            app.engine.shutdown().await;
+        }
+    }
+}
+
+/// The person deletes the email while the folder of the team does not open. The next sync shows it
+/// in that folder again. It is still one Message, also when the folder opens.
+#[tokio::test]
+async fn a_deleted_email_shows_again_in_a_shared_folder_that_does_not_open() {
     let (world, mut app) = World::with_shared_email(First::Own).await;
+    let email = app.email().await;
     drain(&mut app.events);
     world.imap.lock().refuse(TEAM, NO_RIGHT);
     app.delete().await;
-    app.shows(&["Trash", TEAM]).await;
-    app.synced().await;
+    app.engine.wake(app.id);
     app.shows(&["Trash", TEAM]).await;
     assert_eq!(world.copies(), [0, 1, 1]);
+    assert_eq!(app.email().await.id, email.id);
+
+    {
+        let mut s = world.imap.lock();
+        s.open_again(TEAM);
+        put_new(&mut s, TEAM, "Missed");
+    }
+    app.engine.wake(app.id);
+    app.lists(&[], &["Missed", "Plans"]).await;
+    assert_eq!(app.subjects("Trash").await, ["Plans"]);
+    assert_eq!(stored(&app.engine, app.id).await.len(), 2);
     app.nothing_special();
     app.engine.shutdown().await;
 }
