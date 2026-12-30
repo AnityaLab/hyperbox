@@ -91,13 +91,17 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
         if session.gmail()
             && let Some(id) = gmail::id(remote)
         {
-            changes.extend(gmail::recheck(session, id).await?);
+            changes.extend(gmail::recheck(session, id, None).await?);
             continue;
         }
         let (home, uid) = match open(session, remote, false).await {
             Ok(location) => location,
             // A lost canonical UID may still have copies. Let account sync resolve it.
             Err(Error::NotFound(_)) => continue,
+            // The mailbox is broken or busy. The next sync asks again.
+            Err(Error::Server {
+                retry_after: None, ..
+            }) if session.usable() => continue,
             Err(error) => return Err(error),
         };
         let answer = session

@@ -548,7 +548,23 @@ impl Session {
 
     /// Opens a mailbox read-only.
     pub(crate) async fn examine(&mut self, path: &str) -> Result<Mailbox> {
-        let mut mailbox = self.open_mailbox("EXAMINE", path).await?;
+        let mailbox = self.open_mailbox("EXAMINE", path).await;
+        self.examined(path, mailbox.map_err(ReplyError::into_error)?)
+            .await
+    }
+
+    /// [`Self::examine`], or `None` when the server refuses to open this one mailbox: there is
+    /// no read right, or the mailbox is broken or busy. A server that limits the account and a
+    /// connection that ends stay errors.
+    pub(crate) async fn try_examine(&mut self, path: &str) -> Result<Option<Mailbox>> {
+        match self.open_mailbox("EXAMINE", path).await {
+            Ok(mailbox) => self.examined(path, mailbox).await.map(Some),
+            Err(e) if e.is_refusal() && self.usable() => Ok(None),
+            Err(e) => Err(e.into_error()),
+        }
+    }
+
+    async fn examined(&mut self, path: &str, mut mailbox: Mailbox) -> Result<Mailbox> {
         if mailbox.uidnext == 0 {
             mailbox.uidnext = self.missing_uidnext(path, &mailbox).await?;
         }
@@ -590,7 +606,9 @@ impl Session {
 
     /// Opens a mailbox to change it.
     pub(crate) async fn select(&mut self, path: &str) -> Result<Mailbox> {
-        self.open_mailbox("SELECT", path).await
+        self.open_mailbox("SELECT", path)
+            .await
+            .map_err(ReplyError::into_error)
     }
 
     /// `STATUS <path> (MESSAGES UIDNEXT UIDVALIDITY)` without opening the mailbox. `None` when
@@ -610,14 +628,14 @@ impl Session {
             .string(path)
             .raw("(MESSAGES UIDNEXT UIDVALIDITY)");
         let answer = match self
-            .run(command, |r| {
+            .run_checked(command, |r| {
                 matches!(r, Response::MailboxData(MailboxDatum::Status { .. }))
             })
             .await
         {
             Ok(answer) => answer,
-            Err(Error::Rejected(_)) if self.usable() => return Ok(None),
-            Err(e) => return Err(e),
+            Err(e) if e.is_refusal() && self.usable() => return Ok(None),
+            Err(e) => return Err(e.into_error()),
         };
         let same = |name: &str| same_mailbox(&unquote(name), path);
         let Some(items) = answer.iter().find_map(|r| match r {
@@ -654,7 +672,11 @@ impl Session {
         Ok(status)
     }
 
-    async fn open_mailbox(&mut self, verb: &'static str, path: &str) -> Result<Mailbox> {
+    async fn open_mailbox(
+        &mut self,
+        verb: &'static str,
+        path: &str,
+    ) -> std::result::Result<Mailbox, ReplyError> {
         // A failed SELECT or EXAMINE leaves no mailbox selected (RFC 3501 §6.3.1).
         self.selected = None;
         let mut command = Command::new(verb).string(path);
@@ -662,7 +684,7 @@ impl Session {
             command = command.raw("(CONDSTORE)");
         }
         let answer = self
-            .run(command, |r| {
+            .run_checked(command, |r| {
                 matches!(
                     r,
                     Response::MailboxData(MailboxDatum::Exists(_)) | Response::Data { .. }
@@ -693,16 +715,14 @@ impl Session {
             }
         }
         if !has_count {
-            return Err(Error::Server {
-                message: "the server did not return the mailbox message count".into(),
-                retry_after: None,
-            });
+            return Err(ReplyError::Busy(
+                "the server did not return the mailbox message count".into(),
+            ));
         }
         if mailbox.uidvalidity == 0 {
-            return Err(Error::Server {
-                message: format!("{verb} {path}: the server gave no UIDVALIDITY"),
-                retry_after: None,
-            });
+            return Err(ReplyError::Busy(format!(
+                "{verb} {path}: the server gave no UIDVALIDITY"
+            )));
         }
         Ok(mailbox)
     }
@@ -1543,6 +1563,15 @@ impl From<Error> for ReplyError {
 }
 
 impl ReplyError {
+    /// The server refused this one command, for good or for now. A limit of the account
+    /// ([`THROTTLE_SECS`]) is not a refusal.
+    fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Bad(_) | Self::Busy(_) | Self::Other(Error::Rejected(_))
+        )
+    }
+
     fn into_error(self) -> Error {
         match self {
             Self::Bad(message) => Error::Rejected(message),

@@ -219,6 +219,7 @@ impl GmailSource {
                 changes: Vec::new(),
                 cursor: SyncCursor(String::new()),
                 more: false,
+                unopened: Vec::new(),
             });
         };
         let from = match from.map(Cursor::parse).transpose()? {

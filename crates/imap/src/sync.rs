@@ -3,14 +3,18 @@
 //!
 //! 1. LIST. A mailbox that is gone loses its copies.
 //! 2. Each mailbox is examined. A changed UIDVALIDITY is [`Error::CursorExpired`]. A mailbox
-//!    whose HIGHESTMODSEQ, UIDNEXT and message count did not change is skipped. For the UIDs
-//!    at or above `below` the source finds changed flags, gone UIDs and new UIDs:
+//!    whose HIGHESTMODSEQ, UIDNEXT and message count did not change is skipped. A mailbox
+//!    that does not open (no read right, broken or busy) keeps its state and is named in
+//!    [`Changes::unopened`]; the next sync tries it again. Only for the Inbox it is an error.
+//!    For the UIDs at or above `below` the source finds changed flags, gone UIDs and new UIDs:
 //!    QRESYNC: `UID FETCH below:* (UID FLAGS) (CHANGEDSINCE m VANISHED)`;
 //!    CONDSTORE: the same without VANISHED, and `UID SEARCH UID below:*` for gone and new UIDs;
 //!    else: `UID FETCH below:* (UID FLAGS)` and a diff with the known UIDs and flags.
 //!    Under `below`, a window of the newest waiting UIDs is read with INTERNALDATE and size.
 //! 3. Gone copies: a gone alias changes its Message's Folders; a gone Message with an alias
-//!    left becomes `Deleted` plus `New` for the alias, which then names the Message.
+//!    left becomes `Deleted` plus `New` for the alias, which then names the Message. An alias
+//!    in a mailbox that does not open has no headers to report: the Message keeps its
+//!    `remote_id` until the mailbox opens.
 //!    When that promoted copy is merged into an older Message on the same page, it is not
 //!    announced again: announcing it would put the deleted row back.
 //! 4. The newest waiting messages across all mailboxes (by INTERNALDATE) are fetched: at most
@@ -37,8 +41,8 @@
 //!    then every indexed UID). A missing UID is not a copy, and its Message-ID is dropped
 //!    from the index so a new copy is not merged into a message that is already gone.
 //!
-//! A NO from the server during a sync is [`Error::Server`]: the next sync tries again, and one
-//! bad answer does not stop the Account.
+//! Every other NO from the server during a sync is [`Error::Server`]: the next sync tries
+//! again, and one bad answer does not stop the Account.
 
 pub(crate) mod search;
 
@@ -161,24 +165,21 @@ async fn run_sync(
     // Each discovered folder has one durable window boundary. After fetching the
     // newest heads, drain one folder's window in discovery order, like Geary's
     // FullFolderSync queue. A restart therefore resumes without opening every
-    // other pending folder. Once all windows finish, reconcile the full list.
-    let active_folder = window_days.and_then(|_| {
-        state
-            .folders
-            .iter()
-            .find(|f| f.below > 1 && listed.contains(&f.path))
-            .map(|f| f.id)
-    });
-    let mut deferred = false;
+    // other pending folder. A folder that does not open leaves its turn to the next
+    // one. Once all windows finish, reconcile the full list.
+    let unfinished: Vec<String> = state
+        .folders
+        .iter()
+        .filter(|f| window_days.is_some() && f.below > 1 && listed.contains(&f.path))
+        .map(|f| f.path.clone())
+        .collect();
+    let others = listed.iter().filter(|path| !unfinished.contains(path));
+    let mut unopened = Vec::new();
     let mut trusted = HashSet::new();
     let mut scans = Vec::with_capacity(listed.len());
-    for path in &listed {
+    for path in unfinished.iter().chain(others) {
         let prior = state.by_path(path).map(|f| f.id);
-        if active_folder.is_some() && active_folder != prior {
-            deferred = true;
-            continue;
-        }
-        if let Some(scan) = scan(
+        let Some(scan) = scan(
             session,
             &mut state,
             &mut run,
@@ -189,30 +190,55 @@ async fn run_sync(
             full,
         )
         .await?
-        {
-            if let Some(old) = prior.filter(|&id| id != scan.id) {
-                gone.push(old);
+        else {
+            if is_inbox(path) {
+                return Err(mailbox_unavailable());
             }
-            trusted.insert(scan.id);
-            scans.push(scan);
-        } else if prior.is_some() {
-            // Losing access to a known mailbox isn't evidence its messages are gone.
-            return Err(mailbox_unavailable());
+            // Losing access to a mailbox isn't evidence its messages are gone.
+            unopened.push(path.clone());
+            continue;
+        };
+        if let Some(old) = prior.filter(|&id| id != scan.id) {
+            gone.push(old);
+        }
+        trusted.insert(scan.id);
+        scans.push(scan);
+        if unfinished.contains(path) {
+            break;
+        }
+    }
+    let deferred = scans.len() + unopened.len() < listed.len();
+    // A page that stops at a window does not try again the mailboxes that never opened.
+    for path in &listed {
+        if state.by_path(path).is_none() && !unopened.contains(path) {
+            unopened.push(path.clone());
         }
     }
 
     let vanished = std::mem::take(&mut run.vanished);
-    let promoted = resolve_gone(&mut state, &mut run, &vanished, true);
+    let mut promoted = resolve_gone(&mut state, &mut run, &vanished, true);
     for id in &gone {
         trusted.remove(id);
     }
     for id in gone {
         state.remove_folder(id);
     }
+    // These copies took over while their mailbox did not open. It opened now.
+    for loc in state.not_renamed(&trusted) {
+        if !promoted.contains(&loc) {
+            run.deleted.push(state.remote_id(loc));
+            promoted.push(loc);
+        }
+    }
 
     // Index hits in a mailbox this call scanned are current. A hit elsewhere is checked
     // before it is joined. The backfill also walks mailboxes a window has not scanned yet.
-    let backfill = backfill_indexed_ids(session, &mut state, &mut run, &listed, &trusted).await?;
+    let open: Vec<String> = listed
+        .iter()
+        .filter(|path| !unopened.contains(path))
+        .cloned()
+        .collect();
+    let backfill = backfill_indexed_ids(session, &mut state, &mut run, &open, &trusted).await?;
 
     let picks = pick(&scans, limit.saturating_sub(promoted.len()));
     let picked_locs: Vec<Loc> = picks
@@ -230,17 +256,22 @@ async fn run_sync(
         .iter()
         .filter_map(|loc| headers.remove(loc).map(|f| (*loc, f)))
         .collect();
-    join_copies(session, &mut state, &mut run, &listed, picked, &trusted).await?;
+    join_copies(session, &mut state, &mut run, &open, picked, &trusted).await?;
 
     let mut checkpoint_more = false;
     for (s, scan) in scans.iter().enumerate() {
+        if !unread.contains(&scan.id) {
+            checkpoint_more |= advance(&mut state, scan, taken_prefix(s, scan, &picks));
+            continue;
+        }
         // A mailbox the server would not open for the fetch keeps its marks.
-        let taken = if unread.contains(&scan.id) {
-            0
+        let waiting = advance(&mut state, scan, 0);
+        let path = &state.folder(scan.id).expect("scanned above").path;
+        if is_inbox(path) {
+            checkpoint_more |= waiting;
         } else {
-            taken_prefix(s, scan, &picks)
-        };
-        checkpoint_more |= advance(&mut state, scan, taken);
+            unopened.push(path.clone());
+        }
     }
     // `checked` changes every refresh second. It is not progress, and a stuck id is not
     // a reason to finish while mail is still waiting or to ask for another page that
@@ -263,6 +294,7 @@ async fn run_sync(
         changes: run.into_changes(session, &state).await?,
         cursor,
         more,
+        unopened,
     })
 }
 
@@ -443,6 +475,7 @@ pub(crate) async fn folder_page(
             changes,
             cursor,
             more,
+            unopened: Vec::new(),
         },
         Some(state.encode()),
     ))
@@ -695,7 +728,7 @@ impl Run {
         // A vanished UID may only mean Gmail removed one label. Confirm the account-wide
         // message before removing its row (and its cached body) from the store.
         for id in gone {
-            changes.extend(gmail::recheck(session, id).await?);
+            changes.extend(gmail::recheck(session, id, Some(state)).await?);
         }
         Ok(changes)
     }
@@ -764,7 +797,7 @@ async fn scan(
             None => check_examine = true,
         }
     }
-    let Some(mailbox) = examine(session, path).await? else {
+    let Some(mailbox) = session.try_examine(path).await? else {
         return Ok(None);
     };
     let id = match state.by_path(path) {
@@ -1068,17 +1101,6 @@ fn candidate(f: &Fetched) -> Candidate {
     }
 }
 
-/// EXAMINE, or `None` when the server refuses this mailbox (some list mailboxes of other
-/// namespaces that cannot be opened). Such a mailbox keeps its state and is tried again. An
-/// answer too large ends the sync: its connection gives no more answers.
-async fn examine(session: &mut Session, path: &str) -> Result<Option<Mailbox>> {
-    match session.examine(path).await {
-        Ok(mailbox) => Ok(Some(mailbox)),
-        Err(Error::Rejected(_)) if session.usable() => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// The INTERNALDATE and size of new UIDs, UID descending. UIDs that are gone meanwhile are
 /// dropped.
 async fn dated(session: &mut Session, uids: &UidSet) -> Result<Vec<Candidate>> {
@@ -1165,7 +1187,7 @@ async fn fetch_headers(
         let Some(folder) = state.folder(id) else {
             continue;
         };
-        let mailbox = examine(session, &folder.path).await?;
+        let mailbox = session.try_examine(&folder.path).await?;
         if mailbox.is_some_and(|m| m.uidvalidity != folder.uidvalidity) {
             return Err(Error::CursorExpired(
                 "the mailbox changed during fetch".into(),
@@ -1249,22 +1271,24 @@ async fn item_by_item(session: &mut Session, uid: u32, gmail: bool) -> Result<Fe
     Ok(message)
 }
 
-/// An expunged canonical copy can have several aliases. Try each surviving copy
-/// in order and keep the old store state if the server cannot open one to verify it.
+/// An expunged canonical copy can have several aliases. Try each surviving copy in order.
+/// When no mailbox of these copies opens, the store keeps the Message, with the `remote_id`
+/// it has and the folders that are left, until one of them opens.
 async fn save_promoted(
     session: &mut Session,
     state: &mut State,
     run: &mut Run,
     mut promoted: Vec<Loc>,
 ) -> Result<()> {
+    let mut closed = HashSet::new();
     while !promoted.is_empty() {
         let (mut headers, unread) = fetch_headers(session, state, &promoted).await?;
-        if !unread.is_empty() {
-            return Err(mailbox_unavailable());
-        }
+        closed.extend(unread);
         let mut missing = BTreeSet::new();
+        let mut handed = Vec::new();
         for loc in promoted {
             if let Some(fetched) = headers.remove(&loc) {
+                state.rename(loc);
                 if let Some(flags) = fetched.flags {
                     state.set_flags(loc, flags);
                 }
@@ -1285,13 +1309,31 @@ async fn save_promoted(
                     run.deleted.retain(|id| id != &remote_id);
                 }
                 run.new.push((loc, fetched));
-            } else {
+            } else if !closed.contains(&loc.folder) {
                 missing.insert(loc);
+            } else if state.is_alias(loc) {
+                run.moved.insert(state.canonical(loc));
+            } else if let Some(other) = state
+                .aliases_of(loc)
+                .into_iter()
+                .find(|copy| !closed.contains(&copy.folder))
+            {
+                state.hand_over(loc, other);
+                handed.push(other);
+            } else {
+                let stored = state.remote_id(loc);
+                run.deleted.retain(|id| *id != stored);
+                run.moved.insert(loc);
             }
         }
         promoted = resolve_gone(state, run, &missing, false);
+        promoted.extend(handed);
     }
     Ok(())
+}
+
+fn is_inbox(path: &str) -> bool {
+    path.eq_ignore_ascii_case("INBOX")
 }
 
 fn mailbox_unavailable() -> Error {
@@ -1468,7 +1510,7 @@ async fn verify_hits(
     uidvalidity: u32,
     hits: Vec<(String, Loc)>,
 ) -> Result<(Vec<(String, Loc)>, Vec<Loc>)> {
-    let Some(mailbox) = examine(session, path).await? else {
+    let Some(mailbox) = session.try_examine(path).await? else {
         // Not opened, so these UIDs are not copies this call. Leave the index: a
         // refusal is not proof that the copies are gone.
         return Ok((Vec::new(), Vec::new()));
@@ -1622,7 +1664,7 @@ async fn backfill_indexed_ids(
         }
         // A server that refuses the mailbox keeps its state and is tried next time.
         // Refusing does not mark the mailbox indexed.
-        let Some(mailbox) = examine(session, path).await? else {
+        let Some(mailbox) = session.try_examine(path).await? else {
             continue;
         };
         if mailbox.uidvalidity != uidvalidity {
@@ -1783,7 +1825,7 @@ async fn probe_deferred(
     }
     // The main walk already examined this mailbox. Select it again: a later mailbox
     // in the same step may have changed the selection.
-    let Some(mailbox) = examine(session, &path).await? else {
+    let Some(mailbox) = session.try_examine(&path).await? else {
         return Ok(());
     };
     if mailbox.uidvalidity != uidvalidity {
@@ -1944,7 +1986,7 @@ pub(crate) async fn copies_in(session: &mut Session, path: &str, ids: &[&str]) -
     if session.search_refused(SearchForm::Header) {
         return Ok(Copies::Refused);
     }
-    if examine(session, path).await?.is_none() {
+    if session.try_examine(path).await?.is_none() {
         return Ok(Copies::Unopened);
     }
     match copies_selected(session, ids).await? {

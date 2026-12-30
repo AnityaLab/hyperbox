@@ -26,10 +26,12 @@
 //! retry (`id_retry`), so one mailbox of failures does not fill every later step.
 //! An expunged UID, or one that now has a stored Message-ID, leaves that list. An empty
 //! list clears `id_retry`.
+//! `stored_ids` (UID to `remote_id`) names the Messages that the store still has under the
+//! `remote_id` of a gone copy, because the mailbox of the copy that is left did not open.
 //! `pending_deletes` and `pending_folders` are structural changes a search
 //! learned and could not return; the next sync or folder open emits them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -109,6 +111,9 @@ pub(crate) struct FolderState {
     pub(crate) id_retry: u32,
     /// Copies that belong to a Message whose `remote_id` is another copy.
     pub(crate) aliases: BTreeMap<u32, Loc>,
+    /// The `remote_id` that still names the Message of a copy in the store: the copy took over
+    /// from one that is gone, and its own header is not read yet (see [`State::promote`]).
+    stored_ids: BTreeMap<u32, String>,
 }
 
 impl State {
@@ -157,6 +162,7 @@ impl State {
                 id_retry: f.id_retry,
                 known,
                 aliases,
+                stored_ids: f.stored_ids,
             });
         }
         Some(Self {
@@ -206,6 +212,7 @@ impl State {
                         .iter()
                         .map(|(&uid, c)| [uid, c.folder, c.uid])
                         .collect(),
+                    stored_ids: f.stored_ids.clone(),
                 }
             })
             .collect();
@@ -236,6 +243,12 @@ impl State {
         self.folders.iter().find(|f| f.path == path)
     }
 
+    /// Whether the last sync that opened a mailbox saw this Gmail message in it.
+    pub(crate) fn has_gmail(&self, path: &str, id: u64) -> bool {
+        self.by_path(path)
+            .is_some_and(|f| f.gmail_ids.values().any(|&known| known == id))
+    }
+
     /// Starts tracking a mailbox. Nothing in it is known yet: every UID under its UIDNEXT
     /// waits. The Message-ID index starts complete, because there is nothing to index;
     /// only a mailbox decoded from an older cursor needs a backfill.
@@ -264,6 +277,7 @@ impl State {
             id_defer: BTreeSet::new(),
             id_retry: 0,
             aliases: BTreeMap::new(),
+            stored_ids: BTreeMap::new(),
         });
         self.next_id
     }
@@ -331,6 +345,12 @@ impl State {
         {
             return crate::gmail::remote_id(*id);
         }
+        if let Some(id) = self
+            .folder(loc.folder)
+            .and_then(|f| f.stored_ids.get(&loc.uid))
+        {
+            return id.clone();
+        }
         let (path, uidvalidity) = self
             .folder(loc.folder)
             .map_or(("", 0), |f| (f.path.as_str(), f.uidvalidity));
@@ -384,13 +404,16 @@ impl State {
             f.gmail_ids.remove(&loc.uid);
             f.message_ids.remove(&loc.uid);
             f.aliases.remove(&loc.uid);
+            f.stored_ids.remove(&loc.uid);
             drop_deferred_uid(f, loc.uid);
         }
     }
 
     /// Makes `alias` the Message's own copy in place of `old` (which is gone), and points the
-    /// other aliases at it.
+    /// other aliases at it. The store knows the Message by the old `remote_id` until the
+    /// caller reports the new copy ([`Self::rename`]).
     pub(crate) fn promote(&mut self, old: Loc, alias: Loc) {
+        let stored = self.remote_id(old);
         for f in &mut self.folders {
             for target in f.aliases.values_mut() {
                 if *target == old {
@@ -406,6 +429,7 @@ impl State {
             .flatten();
         if let Some(f) = self.folder_mut(alias.folder) {
             f.aliases.remove(&alias.uid);
+            f.stored_ids.insert(alias.uid, stored);
             if let Some(id) = id
                 && f.message_ids.get(&alias.uid).copied().flatten().is_none()
             {
@@ -415,6 +439,40 @@ impl State {
         if let Some(f) = self.folder_mut(old.folder) {
             f.message_ids.remove(&old.uid);
         }
+    }
+
+    /// Lets `alias` name the Message in place of `canonical`, which stays as an alias.
+    pub(crate) fn hand_over(&mut self, canonical: Loc, alias: Loc) {
+        let id = self
+            .folder(canonical.folder)
+            .and_then(|f| f.message_ids.get(&canonical.uid).copied());
+        self.promote(canonical, alias);
+        if let Some(f) = self.folder_mut(canonical.folder) {
+            f.stored_ids.remove(&canonical.uid);
+            f.aliases.insert(canonical.uid, alias);
+            if let Some(id) = id {
+                f.message_ids.insert(canonical.uid, id);
+            }
+        }
+    }
+
+    /// The copy names its Message by its own `remote_id` from now on.
+    pub(crate) fn rename(&mut self, loc: Loc) {
+        if let Some(f) = self.folder_mut(loc.folder) {
+            f.stored_ids.remove(&loc.uid);
+        }
+    }
+
+    /// The copies in `folders` that still name their Message by the `remote_id` of a gone one.
+    pub(crate) fn not_renamed(&self, folders: &HashSet<u32>) -> Vec<Loc> {
+        self.folders
+            .iter()
+            .filter(|f| folders.contains(&f.id))
+            .flat_map(|f| {
+                let folder = f.id;
+                f.stored_ids.keys().map(move |&uid| Loc { folder, uid })
+            })
+            .collect()
     }
 
     /// The stored hash of the Message-ID, when this copy has one.
@@ -572,6 +630,7 @@ impl State {
         }
         if let Some(folder) = self.folder_mut(duplicate.folder) {
             folder.aliases.insert(duplicate.uid, survivor);
+            folder.stored_ids.remove(&duplicate.uid);
         }
         self.dirty = true;
     }
@@ -857,6 +916,8 @@ struct WireFolder {
     id_retry: u32,
     flags: BTreeMap<u8, String>,
     aliases: Vec<[u32; 3]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stored_ids: BTreeMap<u32, String>,
 }
 
 fn u32_is_zero(value: &u32) -> bool {
@@ -1095,6 +1156,55 @@ mod tests {
         assert!(state.id_hash(old).is_none());
         assert_eq!(state.known_copy_in(b, "m@example.com"), Some(x));
         assert!(state.known_copy_in(a, "m@example.com").is_none());
+    }
+
+    #[test]
+    fn a_promoted_copy_keeps_the_stored_id_until_it_is_renamed() {
+        let mut state = State::default();
+        let a = state.add_folder("A", 1, 0, 1);
+        let b = state.add_folder("B", 2, 0, 1);
+        let old = Loc { folder: a, uid: 1 };
+        let alias = Loc { folder: b, uid: 5 };
+        state.add(old, Flags::default(), None);
+        state.add(alias, Flags::default(), Some(old));
+        assert!(!state.encode().0.contains("stored_ids"));
+
+        state.promote(old, alias);
+        state.remove(old);
+        let mut state = State::decode(&state.encode()).unwrap();
+        assert_eq!(state.remote_id(alias), "A/1:1");
+        assert_eq!(state.paths(alias), ["B"]);
+        assert!(state.not_renamed(&HashSet::from([a])).is_empty());
+        assert_eq!(state.not_renamed(&HashSet::from([b])), [alias]);
+
+        state.rename(alias);
+        assert_eq!(state.remote_id(alias), "B/2:5");
+        assert!(state.not_renamed(&HashSet::from([b])).is_empty());
+    }
+
+    #[test]
+    fn hands_a_message_over_to_another_copy() {
+        let mut state = State::default();
+        let a = state.add_folder("A", 1, 0, 1);
+        let b = state.add_folder("B", 2, 0, 1);
+        let c = state.add_folder("C", 3, 0, 1);
+        let old = Loc { folder: a, uid: 1 };
+        let (closed, open) = (Loc { folder: b, uid: 5 }, Loc { folder: c, uid: 7 });
+        state.add(old, Flags::default(), None);
+        state.add(closed, Flags::default(), Some(old));
+        state.add(open, Flags::default(), Some(old));
+        state.set_message_id(old, "m@example.com");
+        state.promote(old, closed);
+        state.remove(old);
+
+        state.hand_over(closed, open);
+        assert_eq!(state.canonical(closed), open);
+        assert_eq!(state.paths(open), ["C", "B"]);
+        assert_eq!(state.remote_id(open), "A/1:1");
+        assert_eq!(state.not_renamed(&HashSet::from([b, c])), [open]);
+        for copy in [closed, open] {
+            assert_eq!(state.id_hash(copy), Some(hash_message_id("m@example.com")));
+        }
     }
 
     #[test]

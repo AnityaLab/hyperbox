@@ -165,6 +165,7 @@ impl Fake {
             changes,
             cursor: SyncCursor(cursor.into()),
             more,
+            unopened: Vec::new(),
         }));
     }
 
@@ -478,6 +479,7 @@ impl MailSource for Fake {
                     changes: s.rename_changes(),
                     cursor: since.cloned().unwrap_or(SyncCursor("empty".into())),
                     more: false,
+                    unopened: Vec::new(),
                 })
             })
         })
@@ -662,6 +664,7 @@ impl MailSource for Fake {
                     changes: Vec::new(),
                     cursor: SyncCursor("older-end".into()),
                     more: false,
+                    unopened: Vec::new(),
                 })
             })
         });

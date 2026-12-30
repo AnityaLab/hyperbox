@@ -138,6 +138,7 @@ async fn a_copyuid_already_seen_in_the_destination_keeps_pending_clicks_and_serv
         changes: vec![Change::New(copy)],
         cursor: SyncCursor("end".into()),
         more: false,
+        unopened: Vec::new(),
     }));
     t.engine.select_folder(t.account, Some("Archive".into()));
     t.engine

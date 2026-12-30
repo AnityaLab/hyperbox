@@ -207,6 +207,7 @@ impl GraphMail {
                 changes: Vec::new(),
                 cursor: state.cursor(),
                 more: false,
+                unopened: Vec::new(),
             });
         };
         let mut page_size = PAGE_SIZE
@@ -231,6 +232,7 @@ impl GraphMail {
                     changes: Vec::new(),
                     more: state.next().is_some(),
                     cursor: state.cursor(),
+                    unopened: Vec::new(),
                 });
             }
             body => body?,
@@ -284,6 +286,7 @@ impl GraphMail {
             changes,
             more: state.next().is_some(),
             cursor: state.cursor(),
+            unopened: Vec::new(),
         })
     }
 
@@ -378,6 +381,7 @@ impl GraphMail {
                 changes: Vec::new(),
                 cursor: from.cloned().unwrap_or(SyncCursor(String::new())),
                 more: false,
+                unopened: Vec::new(),
             });
         };
         let first = |before: i64| {
@@ -447,6 +451,7 @@ impl GraphMail {
             changes,
             cursor: SyncCursor(serde_json::to_string(&state).expect("the cursor is plain JSON")),
             more,
+            unopened: Vec::new(),
         })
     }
 
@@ -516,6 +521,7 @@ impl GraphMail {
             changes,
             cursor: SyncCursor(serde_json::to_string(&state).expect("the cursor is plain JSON")),
             more,
+            unopened: Vec::new(),
         })
     }
 

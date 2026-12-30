@@ -3,6 +3,7 @@ use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::{Change, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 
+use crate::cursor::State;
 use crate::session::{Budget, Command, Fetched, Session};
 
 pub(crate) fn remote_id(id: u64) -> String {
@@ -72,6 +73,22 @@ pub(crate) async fn locate(
     id: u64,
     write: bool,
 ) -> Result<Option<(String, u32)>> {
+    let (found, unopened) = find(session, id, write).await?;
+    if found.is_none() && !unopened.is_empty() {
+        return Err(Error::Server {
+            message: "A Gmail mailbox could not be searched".into(),
+            retry_after: None,
+        });
+    }
+    Ok(found)
+}
+
+/// The first mailbox that has the message, and the mailboxes that did not open before it.
+async fn find(
+    session: &mut Session,
+    id: u64,
+    write: bool,
+) -> Result<(Option<(String, u32)>, Vec<String>)> {
     let mut folders = session.gmail_folders().await?.to_vec();
     let mut refreshed = false;
     loop {
@@ -80,28 +97,26 @@ pub(crate) async fn locate(
             Some(FolderRole::Trash | FolderRole::Spam) => 1,
             _ => 2,
         });
-        let mut refused = false;
+        let mut unopened = Vec::new();
         for folder in folders {
             let path = folder.remote_id;
             let opened = if write {
-                session.select(&path).await
+                match session.select(&path).await {
+                    Err(Error::Rejected(_)) if session.usable() => None,
+                    opened => Some(opened?),
+                }
             } else {
-                session.examine(&path).await
+                session.try_examine(&path).await?
             };
-            match opened {
-                Err(Error::Rejected(_)) if session.usable() => {
-                    refused = true;
-                    continue;
-                }
-                other => {
-                    other?;
-                }
+            if opened.is_none() {
+                unopened.push(path);
+                continue;
             }
             let hits = session
                 .uid_search(Command::search().raw(format!("X-GM-MSGID {id}")))
                 .await?;
             if let Some(&uid) = hits.first() {
-                return Ok(Some((path, uid)));
+                return Ok((Some((path, uid)), unopened));
             }
         }
         // A kept reader session can outlive its folder list. Gmail can expose a
@@ -114,33 +129,45 @@ pub(crate) async fn locate(
                 continue;
             }
         }
-        if refused {
-            return Err(Error::Server {
-                message: "A Gmail mailbox could not be searched".into(),
-                retry_after: None,
-            });
-        }
-        return Ok(None);
+        return Ok((None, unopened));
     }
 }
 
 /// Reconcile a vanished mailbox UID or a rejected action against the current server labels.
-pub(crate) async fn recheck(session: &mut Session, id: u64) -> Result<Vec<Change>> {
+/// `state` is the one of the sync. A rejected action has none: a message that can be in a
+/// mailbox that did not open gives no change then, and the next sync asks again.
+pub(crate) async fn recheck(
+    session: &mut Session,
+    id: u64,
+    state: Option<&State>,
+) -> Result<Vec<Change>> {
     let remote = remote_id(id);
-    let Some((path, uid)) = locate(session, id, false).await? else {
-        // A Gmail user can hide All Mail, Spam or Trash from IMAP. A message
-        // leaving the last visible folder can still exist in one of those stores.
+    let (found, unopened) = find(session, id, false).await?;
+    let Some((path, uid)) = found else {
+        // A Gmail user can hide All Mail, Spam or Trash from IMAP, and one of them can
+        // refuse to open. A message leaving the last visible folder can still exist there.
         let folders = session.gmail_folders().await?;
         let complete = [FolderRole::All, FolderRole::Spam, FolderRole::Trash]
             .iter()
-            .all(|role| folders.iter().any(|f| f.role == Some(*role)));
-        return Ok(vec![if complete {
-            Change::Deleted { remote_id: remote }
-        } else {
-            Change::Folders {
-                remote_id: remote,
-                folders: Vec::new(),
-            }
+            .all(|role| {
+                folders
+                    .iter()
+                    .any(|f| f.role == Some(*role) && !unopened.contains(&f.remote_id))
+            });
+        if complete {
+            return Ok(vec![Change::Deleted { remote_id: remote }]);
+        }
+        let folders = match state {
+            Some(state) => unopened
+                .into_iter()
+                .filter(|path| state.has_gmail(path, id))
+                .collect(),
+            None if unopened.is_empty() => Vec::new(),
+            None => return Ok(Vec::new()),
+        };
+        return Ok(vec![Change::Folders {
+            remote_id: remote,
+            folders,
         }]);
     };
     let answer = session
