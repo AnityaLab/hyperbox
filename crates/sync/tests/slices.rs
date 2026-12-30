@@ -67,7 +67,8 @@ fn wait_in_queue(t: &Setup, changes: impl Iterator<Item = Action>) -> Connection
     for change in changes {
         let (Action::SetFlags { remote_id, .. }
         | Action::Move { remote_id, .. }
-        | Action::Trash { remote_id }) = &change;
+        | Action::Trash { remote_id }
+        | Action::Delete { remote_id }) = &change;
         tx.execute(
             "INSERT INTO actions (account, remote_id, job) VALUES (?, ?, ?)",
             rusqlite::params![

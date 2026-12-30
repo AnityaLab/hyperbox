@@ -74,6 +74,9 @@ impl Db {
             if let Some(account) = queue.recover_edit(store.as_mut())? {
                 let _ = events.send(crate::Event::ThreadsChanged { account });
             }
+            for account in queue.recover_deletes(store.as_mut())? {
+                let _ = events.send(crate::Event::ThreadsChanged { account });
+            }
             f(&mut state)
         })
         .await

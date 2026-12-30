@@ -20,6 +20,9 @@ use hyperbox_core::contract::{Error, Result};
 use hyperbox_store::SqliteStore;
 use tempfile::TempDir;
 
+/// Hears of a write to one Message (its `remote_id`): before it, and after it (`true`).
+type MessageHook = Box<dyn Fn(&str, bool) + Send>;
+
 /// A store that fails on purpose: `set_message_folders` for one `remote_id`, and `message`.
 pub struct FailingStore {
     pub inner: SqliteStore,
@@ -29,6 +32,10 @@ pub struct FailingStore {
     /// Called before and after a successful flags write to simulate abrupt process exit.
     pub flags_write_hook: Option<Box<dyn Fn(Flags, bool) + Send>>,
     pub rename_write_hook: Option<Box<dyn Fn(bool) + Send>>,
+    /// Called for `delete_message` and `upsert_message`.
+    pub message_write_hook: Option<MessageHook>,
+    /// `delete_message` and `upsert_message` fail for this `remote_id` (a full disk).
+    pub message_write_fails_for: Arc<Mutex<Option<String>>>,
     /// The next `remote_ids` fails (a crash before the sweep).
     pub remote_ids_fail_once: Arc<Mutex<bool>>,
     /// `remove_account` fails (a full disk while an Account is removed).
@@ -50,6 +57,8 @@ impl FailingStore {
             flags_fail: Arc::default(),
             flags_write_hook: None,
             rename_write_hook: None,
+            message_write_hook: None,
+            message_write_fails_for: Arc::default(),
             remote_ids_fail_once: Arc::default(),
             remove_fails: Arc::default(),
         }
@@ -61,6 +70,26 @@ impl FailingStore {
             inner: SqliteStore::open(path).unwrap(),
             ..Self::new()
         }
+    }
+
+    /// Writes one Message, with the hook and the full disk of a test.
+    fn write_message<T>(
+        &mut self,
+        remote_id: &str,
+        write: impl FnOnce(&mut SqliteStore) -> Result<T>,
+    ) -> Result<T> {
+        if self.message_write_fails_for.lock().unwrap().as_deref() == Some(remote_id) {
+            return Err(Error::Storage("disk full".into()));
+        }
+        let hook = |after| {
+            if let Some(hook) = &self.message_write_hook {
+                hook(remote_id, after);
+            }
+        };
+        hook(false);
+        let written = write(&mut self.inner)?;
+        hook(true);
+        Ok(written)
     }
 }
 
@@ -173,7 +202,7 @@ impl Store for FailingStore {
         m: &MessageMeta,
         b: &hyperbox_core::contract::model::MessageBody,
     ) -> Result<MessageId> {
-        self.inner.upsert_message(m, b)
+        self.write_message(&m.remote_id, |store| store.upsert_message(m, b))
     }
     fn upsert_messages(
         &mut self,
@@ -235,7 +264,7 @@ impl Store for FailingStore {
         self.inner.set_message_folders(a, r, f)
     }
     fn delete_message(&mut self, a: AccountId, r: &str) -> Result<()> {
-        self.inner.delete_message(a, r)
+        self.write_message(r, |store| store.delete_message(a, r))
     }
     fn rename_message(&mut self, a: AccountId, old: &str, new: &str) -> Result<()> {
         if let Some(hook) = &self.rename_write_hook {

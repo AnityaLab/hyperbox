@@ -126,7 +126,7 @@ impl Jmap {
 
     /// The mailboxes, each with its role. Reads the session first when none is known.
     pub async fn folders(&self) -> Result<Vec<RemoteFolder>> {
-        folders::folders(&self.api).await
+        folders::folders(&self.api, Lane::Sync).await
     }
 }
 

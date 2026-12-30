@@ -10,7 +10,8 @@
 //!   server has them, else a UID and flag diff (module `sync`; the cursor is in module `cursor`).
 //! - `apply`: UID STORE of the changed flags only; UID MOVE (or COPY, `\Deleted` and expunge)
 //!   for moves and the trash (module `actions`). The trash takes only the person's own copies
-//!   (module `namespace`).
+//!   (module `namespace`), and a permanent delete only the own copies in Trash and Spam (module
+//!   `delete`).
 //! - `attachment`: `BODY.PEEK[<part>]`, decoded by the part's transfer encoding.
 //! - `append`: IMAP APPEND, for the Sent copy when the SMTP server keeps none.
 //! - [`SmtpSubmission`]: SMTP submission without the `Bcc` fields (module `smtp`). It says
@@ -39,6 +40,7 @@
 mod actions;
 mod clock;
 mod cursor;
+mod delete;
 mod drafts;
 mod folders;
 mod gmail;

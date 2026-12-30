@@ -18,7 +18,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -217,6 +217,8 @@ pub struct Claimed {
 pub struct Queue {
     pub(crate) conn: Connection,
     pub(crate) edit_pending: bool,
+    /// Permanent deletes that the store does not show yet ([`Queue::recover_deletes`]).
+    pub(crate) deletes_pending: bool,
     /// How the Outbox Messages of this run left the Outbox, in memory beside the rows: each
     /// outcome is recorded in the store call that drops its row, under the same lock.
     pub(crate) outcomes: Outcomes,
@@ -294,6 +296,9 @@ impl Queue {
             if version < 16 {
                 tx.execute_batch(crate::replies::SCHEMA).db()?;
             }
+            if version < 17 {
+                tx.execute_batch(crate::deletes::SCHEMA).db()?;
+            }
             if tx
                 .prepare("PRAGMA foreign_key_check")
                 .db()?
@@ -331,6 +336,7 @@ impl Queue {
         Ok(Self {
             conn,
             edit_pending: true,
+            deletes_pending: true,
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
         })
@@ -356,11 +362,17 @@ impl Queue {
             .map(|c| c.map(|c| c.map(SyncCursor)))
     }
 
-    /// Starts (or starts again) a full sync.
+    /// Starts (or starts again) a full sync. It gives each Message again, also the ones that
+    /// were perhaps deleted ones.
     pub fn begin_full_sync(&mut self, account: AccountId) -> Result<()> {
         let tx = self.conn.transaction().db()?;
         tx.execute("DELETE FROM seen WHERE account = ?", [account.0])
             .db()?;
+        tx.execute(
+            "DELETE FROM deletes WHERE account = ? AND state = 'found'",
+            [account.0],
+        )
+        .db()?;
         tx.execute(
             "INSERT OR REPLACE INTO full_sync (account, messages, cursor) VALUES (?, 0, NULL)",
             [account.0],
@@ -958,6 +970,7 @@ impl Queue {
             "sent_bodies",
             "sent_parts",
             "reply_watch",
+            "deletes",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE account = ?"),
@@ -1288,7 +1301,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(&format!(
-            "DROP TABLE actions;
+            "DROP TABLE deletes; DROP TABLE actions;
              {}
              PRAGMA user_version=12;
              INSERT INTO actions (id, account, remote_id, header, job, raw, state) VALUES
@@ -1361,7 +1374,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
-            "PRAGMA user_version=11;
+            "DROP TABLE deletes; PRAGMA user_version=11;
              INSERT INTO draft_mirrors(account,key,revision,deleted,pending,first_pending,due,attempted,location_revision,location) VALUES
                 (1,'mirrored',3,0,0,90,93,1,3,'loc-a'),
                 (1,'edited',4,0,1,500,503,1,3,'loc-b'),
@@ -1478,7 +1491,8 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
+                "DROP TABLE deletes;
+                 DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; DROP TABLE imip_sent;
                  PRAGMA user_version=6;",
             )
@@ -1511,7 +1525,8 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
+                "DROP TABLE deletes;
+                 DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; PRAGMA user_version=7;",
             )
             .unwrap();
