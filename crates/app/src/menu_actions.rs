@@ -11,7 +11,7 @@ use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::{compose, view};
+use crate::{compose, mailbox, view};
 
 const DESTINATIONS: &[(FolderRole, &str)] = &[
     (FolderRole::Inbox, "inbox"),
@@ -97,6 +97,8 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
     let labels = account.semantics.archive == ArchiveMode::RemoveInbox;
     let archive = labels || target.folder().is_some();
     let archive_gone = !labels && target == archive::Target::ChosenGone;
+    // The one that this Account's Archive mailbox lists.
+    let archive_id = mailbox::archive_folder(account, &folders).map_or(-1, |f| f.id.0);
     Ok(json!({
         "accountId": account.id, "accountName": account.name, "accountTone": account.tone,
         "newest": latest.id, "subject": latest.subject,
@@ -106,7 +108,7 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
         "starred": messages.iter().any(|(m, _)| m.flags.starred), "unread": messages.iter().any(|(m, _)| !m.flags.seen),
         "inInbox": in_role(FolderRole::Inbox), "inTrash": in_role(FolderRole::Trash), "inSpam": in_role(FolderRole::Spam),
         "canArchive": archive, "archiveGone": archive_gone, "canDelete": can_delete, "inboxId": role_id(FolderRole::Inbox), "trashId": role_id(FolderRole::Trash),
-        "spamId": role_id(FolderRole::Spam), "folders": choices
+        "spamId": role_id(FolderRole::Spam), "archiveId": archive_id, "folders": choices
     }))
 }
 
@@ -124,24 +126,6 @@ pub fn unread_targets(
         .filter(|(m, _)| m.flags.seen)
         .map(|(m, _)| m.id)
         .collect())
-}
-
-pub fn destination_name(store: &dyn Store, thread: ThreadId, target: FolderId) -> Result<String> {
-    let messages = store.thread(thread)?;
-    let (latest, _) = messages
-        .last()
-        .ok_or_else(|| Error::NotFound("This thread is no longer available.".into()))?;
-    let account = store
-        .accounts()?
-        .into_iter()
-        .find(|a| a.id == latest.account)
-        .ok_or_else(|| Error::NotFound("This account is no longer available.".into()))?;
-    store
-        .folders(account.id)?
-        .into_iter()
-        .find(|f| f.id == target && destination(f, &account).is_some())
-        .map(|f| f.name)
-        .ok_or_else(|| Error::Rejected("Choose a folder in this account.".into()))
 }
 
 #[cfg(test)]
@@ -235,16 +219,52 @@ mod tests {
     }
 
     #[test]
+    fn the_archive_id_is_the_folder_that_the_archive_mailbox_lists() {
+        let folder = |id: &str, role| RemoteFolder {
+            remote_id: id.into(),
+            name: id.into(),
+            role,
+        };
+        for (role, chosen, listed) in [
+            (Some(FolderRole::Archive), None, Some("Archive")),
+            (Some(FolderRole::Archive), Some("Done"), Some("Done")),
+            // Without the role the mailbox lists the mail outside the others, whatever the name.
+            (None, None, None),
+        ] {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let mut account =
+                crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+            let choice = chosen.map(|id: &str| archive::Choice {
+                id: id.into(),
+                name: id.into(),
+            });
+            account.settings = archive::with_choice(&account.settings, choice.as_ref());
+            account.id = store.add_account(&account).unwrap();
+            let folders = store
+                .set_folders(account.id, &[folder("Archive", role), folder("Done", None)])
+                .unwrap();
+            let (meta, body) = hyperbox_mime::parse(
+                b"From: a@example.com\r\nTo: me@example.com\r\nSubject: Plans\r\n\r\nMail",
+                account.id,
+                "a",
+                Some(1),
+            )
+            .unwrap();
+            let message = store.upsert_message(&meta, &body).unwrap();
+            let (thread, _, _) = store.message(message).unwrap();
+            let menu = context(&store, thread, &[account]).unwrap();
+            let id = listed.map_or(-1, |name| {
+                folders.iter().find(|f| f.name == name).unwrap().id.0
+            });
+            assert_eq!(menu["archiveId"], id, "{listed:?}");
+        }
+    }
+
+    #[test]
     fn menus_use_the_target_thread_and_leave_its_read_state_alone() {
         let mut store = SqliteStore::in_memory().unwrap();
         let mut account = crate::service::gmail_api_account("me@example.com", "Work", 2);
         account.id = store.add_account(&account).unwrap();
-        let another = store
-            .add_account(&Account {
-                address: "other@example.com".into(),
-                ..account.clone()
-            })
-            .unwrap();
         let remote = |id: &str, name: &str, role| RemoteFolder {
             remote_id: id.into(),
             name: name.into(),
@@ -262,13 +282,6 @@ mod tests {
                 ],
             )
             .unwrap();
-        let other_inbox = store
-            .set_folders(
-                another,
-                &[remote("INBOX", "Inbox", Some(FolderRole::Inbox))],
-            )
-            .unwrap()[0]
-            .id;
         let inbox = folders.iter().find(|f| f.name == "Inbox").unwrap().id;
         let travel = folders.iter().find(|f| f.name == "Travel").unwrap().id;
         let (mut meta, body) = hyperbox_mime::parse(b"From: Alice <a@example.com>\r\nTo: me@example.com, b@example.com\r\nSubject: Plans\r\n\r\nMail", account.id, "a", Some(1)).unwrap();
@@ -304,8 +317,6 @@ mod tests {
         );
         assert_eq!(unread_targets(&before, first).unwrap(), [last]);
         assert!(unread_targets(&before, MessageId(-1)).is_err());
-        assert_eq!(destination_name(&store, thread, travel).unwrap(), "Travel");
-        assert!(destination_name(&store, thread, other_inbox).is_err());
         assert_eq!(
             context(&store, ThreadId(-1), &[account]).unwrap(),
             Value::Null

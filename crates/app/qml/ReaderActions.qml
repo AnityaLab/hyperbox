@@ -298,16 +298,29 @@ Item {
         }
         if (keyboard && menu.navigable().length) menu.makeCurrent(menu.navigable()[0])
     }
-    function sourceFolder(c) {
-        if (!shell.threads.searching) {
-            if (shell.folderId >= 0) return c.folders.find(f => f.id === shell.folderId)?.id ?? -1
-            const active = c.folders.find(f => f.role === shell.mailbox && f.current)
-            if (active) return active.id
-        }
-        return c.inInbox ? c.inboxId : -1
+    // The folder that the person looks at, or -1 where the list is not one folder: the engine then
+    // finds what each message leaves. A search in an open folder lists only that folder.
+    function viewFolder(c) {
+        if (shell.folderId >= 0) return c.folders.find(f => f.id === shell.folderId)?.id ?? -1
+        if (shell.threads.searching) return -1
+        if (shell.mailbox === "archive") return shell.scope < 0 ? -1 : c.archiveId
+        return c.folders.find(f => f.role === shell.mailbox && f.current)?.id ?? -1
     }
-    function move(rows, destination) {
-        for (const c of rows) MailService.moveThread(c.id, destination, sourceFolder(c))
+    // Whether the thread leaves the list on screen: only then its row goes at once.
+    function leaves(c, to, from) {
+        if (windowed || from !== viewFolder(c)) return false
+        if (from >= 0) return from !== to
+        // An Archive that is not one folder lists the mail outside these.
+        return shell.mailbox === "archive" && !shell.threads.searching && [c.inboxId, c.spamId, c.trashId].includes(to)
+    }
+    // A move, for the list's moveThreads. The person can open another folder before it runs, so it
+    // holds the one on screen now.
+    function move(c, to, from = viewFolder(c)) { return { id: c.id, to, from, leaves: leaves(c, to, from) } }
+    // `name`: the new folder's. `bulk`: the moves are the selection's, so its rows leave together.
+    function runMoves(moves, name, bulk) {
+        if (bulk) { shell.removeTogether(moves, "move", { name }); return }
+        shell.threads.moveThreads(JSON.stringify(moves), name)
+        moved(moves.map(m => m.id))
     }
     // The action is the selection's: its rows leave together.
     function onChecked(rows) { return !alone && selected.length > 0 && rows.every(row => selected.includes(row.id)) }
@@ -335,6 +348,9 @@ Item {
         case "unreadFrom": shell.stopAutoRead(messageThread); MailService.markUnreadFrom(messageThread, m.id); return
         case "fromSender": shell.searchSender(m ? m.sender.email : c.fromAddress); return
         case "move": picker.rows = rows.slice(); picker.bulk = onChecked(rows); picker.query = ""; picker.open(); picker.input.forceActiveFocus(); return
+        case "inbox": runMoves(rows.map(row => move(row, row.inboxId)), qsTr("Inbox"), onChecked(rows)); return
+        case "spam": runMoves(rows.map(row => move(row, row.spamId)), qsTr("Spam"), onChecked(rows)); return
+        case "notSpam": runMoves(rows.map(row => move(row, row.inboxId, row.spamId)), qsTr("Inbox"), onChecked(rows)); return
         case "openWindow": shell.openThreadWindow(c.id); return
         case "copyCode": {
             // The code can expire while the menu is open.
@@ -354,7 +370,7 @@ Item {
         case "discardDraft": shell.discardDraft(via); return
         }
         // On the selection, the rows that leave go together (ActionBar README "Motion").
-        if (onChecked(rows) && ["archive", "delete", "inbox"].includes(id)) {
+        if (onChecked(rows) && ["archive", "delete"].includes(id)) {
             shell.removeTogether(rows, id)
             return
         }
@@ -362,10 +378,6 @@ Item {
             switch (id) {
             case "archive": shell.threads.archive(row.id); break
             case "delete": shell.threads.trash(row.id); break
-            case "spam": case "notSpam": case "inbox":
-                if (id === "spam") move([row], row.spamId)
-                else MailService.moveThread(row.id, row.inboxId, row.inSpam ? row.spamId : row.inTrash ? row.trashId : sourceFolder(row))
-                break
             case "star": case "unstar": MailService.setStarred(row.id, id === "star"); break
             case "read": case "unread": shell.stopAutoRead(row.id); MailService.setUnread(row.id, id === "unread"); break
             }
@@ -373,7 +385,7 @@ Item {
         const ids = rows.map(row => row.id)
         if (id === "archive") shell.offerUnarchive(ids)
         else if (id === "delete") shell.offerUndoTrash(ids)
-        if (["archive", "delete", "spam", "notSpam", "inbox"].includes(id)) moved(ids)
+        if (["archive", "delete"].includes(id)) moved(ids)
     }
     Menu {
         id: menu
@@ -443,13 +455,6 @@ Item {
         }
         shortcutLink: true
         onShortcutsRequested: { close(); shell.openShortcutSheet("palette") }
-        onActivated: item => {
-            if (bulk)
-                actions.shell.removeTogether(rows, "move", { destination: item.folderId, name: item.label })
-            else {
-                actions.move(rows, item.folderId)
-                actions.moved(rows.map(r => r.id))
-            }
-        }
+        onActivated: item => actions.runMoves(rows.map(c => actions.move(c, item.folderId)), item.label, bulk)
     }
 }

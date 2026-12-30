@@ -4,7 +4,7 @@
 
 use hyperbox_core::contract::model::{FlagChanges, FolderId, FolderRole, MessageId, ThreadId};
 use hyperbox_core::contract::{Error, Result};
-use hyperbox_sync::Engine;
+use hyperbox_sync::{Engine, Moved};
 use serde::{Deserialize, Serialize};
 
 /// One step that undoes an action. A list of them runs newest first.
@@ -21,11 +21,16 @@ pub enum Undo {
     Unarchive {
         thread: i64,
     },
-    /// The Folders that a move took from or gave to the Thread's Messages.
+    /// The Folders that the Thread's Messages got or lost.
     Folders {
         thread: i64,
         add: Vec<i64>,
         remove: Vec<i64>,
+    },
+    /// Out of the Folder `to`: each Message that moved, with the Folders it left and got.
+    Moved {
+        to: i64,
+        messages: Vec<(i64, Vec<i64>, Vec<i64>)>,
     },
     /// Out of the trash: each Message with the Folders it was in.
     Restore {
@@ -103,6 +108,44 @@ pub async fn archive(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
 pub async fn unarchive(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
     engine.unarchive(thread).await?;
     Ok(vec![Undo::Archive { thread: thread.0 }])
+}
+
+/// Moves the Thread to the Folder `to`, out of `from`. Without `from` the engine finds what each
+/// Message leaves. No step when nothing changed.
+pub async fn move_thread(
+    engine: &Engine,
+    thread: ThreadId,
+    to: FolderId,
+    from: Option<FolderId>,
+) -> Result<Vec<Undo>> {
+    let ids = |folders: Vec<FolderId>| folders.into_iter().map(|f| f.0).collect();
+    let messages: Vec<_> = engine
+        .move_thread(thread, to, from)
+        .await?
+        .into_iter()
+        .map(|m| (m.message.0, ids(m.left), ids(m.got)))
+        .collect();
+    Ok(if messages.is_empty() {
+        Vec::new()
+    } else {
+        vec![Undo::Moved { to: to.0, messages }]
+    })
+}
+
+/// [`move_thread`] for each: one that cannot move does not stop the next ones. Gives back how many
+/// Threads changed, and the first error.
+pub async fn move_threads(
+    engine: &Engine,
+    moves: Vec<(ThreadId, FolderId, Option<FolderId>)>,
+) -> (usize, Option<Error>) {
+    let (mut changed, mut error) = (0, None);
+    for (thread, to, from) in moves {
+        match move_thread(engine, thread, to, from).await {
+            Ok(undo) => changed += usize::from(!undo.is_empty()),
+            Err(e) => error = error.or(Some(e)),
+        }
+    }
+    (changed, error)
 }
 
 /// Adds the Folders `add` to the Thread's Messages and takes `remove` away. The undo gives each
@@ -190,6 +233,18 @@ pub async fn undo(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
                     )
                     .await?
             }
+            Undo::Moved { to, messages } => {
+                let ids = |folders: Vec<i64>| folders.into_iter().map(FolderId).collect();
+                let messages = messages
+                    .into_iter()
+                    .map(|(id, left, got)| Moved {
+                        message: MessageId(id),
+                        left: ids(left),
+                        got: ids(got),
+                    })
+                    .collect();
+                engine.move_back(FolderId(to), messages).await?;
+            }
             Undo::Restore { messages } => {
                 let messages = messages
                     .into_iter()
@@ -216,4 +271,89 @@ async fn folders_of(engine: &Engine, thread: ThreadId) -> Result<Vec<Vec<FolderI
                 .collect())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use hyperbox_conformance::engine::*;
+    use hyperbox_conformance::mail::*;
+    use hyperbox_core::contract::model::{Account, Flags};
+
+    use super::*;
+
+    /// One Thread with a Message in each of `mail`.
+    async fn thread(account: Account, mail: &[&[&str]]) -> (Setup, ThreadId) {
+        let fake = Fake::new(imap_folders());
+        let messages = (1..).zip(mail);
+        let messages = messages.map(|(n, folders)| new(n, folders, Flags::default(), Some("t")));
+        fake.page(messages.collect(), "c1", false);
+        let t = setup(account, fake).await;
+        t.start();
+        run_for(1).await;
+        let (thread, _) = t.find_remote("m1").await;
+        (t, thread)
+    }
+
+    async fn sorted_folders(engine: &Engine, thread: ThreadId) -> Vec<Vec<FolderId>> {
+        let mut messages = folders_of(engine, thread).await.unwrap();
+        messages.iter_mut().for_each(|folders| folders.sort());
+        messages
+    }
+
+    /// The steps are saved as text between a change and its undo.
+    fn saved(steps: Vec<Undo>) -> Vec<Undo> {
+        serde_json::from_str(&serde_json::to_string(&steps).unwrap()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_saved_move_gives_each_message_its_own_folders_back() {
+        for account in [imap_account(), gmail_account()] {
+            let mail: [&[&str]; 3] = [&["INBOX"], &["Archive"], &["Sent"]];
+            let (t, thread) = thread(account, &mail).await;
+            let travel = t.folder_id("Travel").await;
+            let before = sorted_folders(&t.engine, thread).await;
+
+            let steps = move_thread(&t.engine, thread, travel, None).await.unwrap();
+            assert_ne!(sorted_folders(&t.engine, thread).await, before);
+            undo(&t.engine, saved(steps)).await.unwrap();
+            assert_eq!(sorted_folders(&t.engine, thread).await, before);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_that_changes_nothing_has_no_step() {
+        let (t, thread) = thread(imap_account(), &[&["Travel"]]).await;
+        let travel = t.folder_id("Travel").await;
+        let steps = move_thread(&t.engine, thread, travel, None).await.unwrap();
+        assert_eq!(steps, []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thread_that_cannot_move_does_not_stop_the_next_ones() {
+        let (t, thread) = thread(imap_account(), &[&["INBOX"]]).await;
+        let travel = t.folder_id("Travel").await;
+        let moves = vec![
+            (ThreadId(99), travel, None),
+            (thread, FolderId(99), None),
+            (thread, travel, None),
+            // It is in Travel now.
+            (thread, travel, None),
+        ];
+        let (changed, error) = move_threads(&t.engine, moves).await;
+        assert_eq!(changed, 1);
+        assert!(matches!(error, Some(Error::NotFound(_))), "{error:?}");
+    }
+
+    /// A move of an older version saved the Folders of the whole Thread.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_an_older_version_saved_still_runs() {
+        let (t, thread) = thread(gmail_account(), &[&["Travel"]]).await;
+        let (inbox, travel) = (t.folder_id("INBOX").await, t.folder_id("Travel").await);
+        let (id, add, remove) = (thread.0, inbox.0, travel.0);
+        let step =
+            format!(r#"[{{"op":"folders","thread":{id},"add":[{add}],"remove":[{remove}]}}]"#);
+        let steps = serde_json::from_str(&step).unwrap();
+        undo(&t.engine, steps).await.unwrap();
+        assert_eq!(sorted_folders(&t.engine, thread).await, [[inbox]]);
+    }
 }

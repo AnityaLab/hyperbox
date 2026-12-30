@@ -249,12 +249,13 @@ pub mod qobject {
         /// Moves the Thread to the trash: its row goes at once, the engine follows.
         #[qinvokable]
         fn trash(self: Pin<&mut ThreadListModel>, thread: f64);
-        /// Moves the Thread to the Folder `destination` and out of `source` (-1: none): its row
-        /// goes at once, the engine follows. A Thread the view still holds comes back with the
-        /// next reload.
+        /// Moves Threads, JSON `[{ id, to, from, leaves }]`: to the Folder `to`, out of `from`, the
+        /// one on screen (-1: none, the engine finds what each Message leaves). The rows with
+        /// `leaves` go at once, the engine follows, then `threadsMoved` says how it went. `name`
+        /// is the Folder's name for the person.
         #[qinvokable]
-        #[cxx_name = "moveTo"]
-        fn move_to(self: Pin<&mut ThreadListModel>, thread: f64, destination: f64, source: f64);
+        #[cxx_name = "moveThreads"]
+        fn move_threads(self: Pin<&mut ThreadListModel>, moves: &QString, name: &QString);
 
         /// Multi-select: checks or unchecks the Thread of `row` (X, a checkbox, Ctrl click).
         #[qinvokable]
@@ -313,6 +314,11 @@ pub mod qobject {
         /// A short message for a toast: an action the engine refused (its row came back).
         #[qsignal]
         fn notice(self: Pin<&mut ThreadListModel>, text: QString);
+        /// A `moveThreads` of `asked` Threads ended and `changed` of them moved: the others were
+        /// in the Folder already, or `notice` came before.
+        #[qsignal]
+        #[cxx_name = "threadsMoved"]
+        fn threads_moved(self: Pin<&mut ThreadListModel>, changed: i32, asked: i32, name: QString);
     }
 }
 
@@ -354,6 +360,15 @@ enum Hidden {
     Pending,
     /// The action ended before reload `n` started: older reloads may still have it.
     Until(u64),
+}
+
+/// One Thread of `moveThreads`.
+#[derive(serde::Deserialize)]
+struct Move {
+    id: i64,
+    to: i64,
+    from: i64,
+    leaves: bool,
 }
 
 #[derive(Default)]
@@ -1354,14 +1369,41 @@ impl qobject::ThreadListModel {
         });
     }
 
-    fn move_to(self: Pin<&mut Self>, thread: f64, destination: f64, source: f64) {
-        let target = FolderId(destination as i64);
-        // Choosing the source again must never remove it.
-        let remove = (source > 0.0 && source != destination).then_some(FolderId(source as i64));
-        self.act(thread, move |s, id| async move {
-            crate::commands::move_to(&s.engine, id, vec![target], remove.into_iter().collect())
-                .await
-                .map(drop)
+    fn move_threads(mut self: Pin<&mut Self>, moves: &QString, name: &QString) {
+        let moves: Vec<Move> = match serde_json::from_str(&moves.to_string()) {
+            Ok(moves) => moves,
+            Err(e) => return log::warn!("move: {e}"),
+        };
+        let leaving = moves.iter().filter(|m| m.leaves);
+        let left: Vec<ThreadId> = leaving.map(|m| ThreadId(m.id)).collect();
+        for &id in &left {
+            self.as_mut().take_out(id);
+        }
+        let moves = moves.into_iter().map(|m| {
+            let from = (m.from >= 0).then_some(FolderId(m.from));
+            (ThreadId(m.id), FolderId(m.to), from)
+        });
+        let moves: Vec<_> = moves.collect();
+        let (asked, name) = (count(moves.len()), name.to_string());
+        let qt = self.qt_thread();
+        let s = service();
+        s.spawn_change(async move {
+            let (changed, error) = crate::commands::move_threads(&s.engine, moves).await;
+            let _ = qt.queue(move |mut model| {
+                // The reload shows a Thread that did not leave.
+                let next = model.started + 1;
+                let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
+                model.as_mut().rust_mut().hidden.extend(settled);
+                if let Some(e) = &error {
+                    let text = e.to_string();
+                    model.as_mut().notice(QString::from(text.as_str()));
+                }
+                if changed > 0 || error.is_none() {
+                    let name = QString::from(name.as_str());
+                    model.as_mut().threads_moved(count(changed), asked, name);
+                }
+                model.reload();
+            });
         });
     }
 
@@ -1464,18 +1506,8 @@ impl qobject::ThreadListModel {
         }
     }
 
-    /// Takes the Thread out of the list at once, then runs `action` on the engine (local-first,
-    /// docs/adr/0008). Reloads that started before the action ended keep it out. When the
-    /// action fails, the list shows the store again and `notice` says why.
-    fn act<F, Fut>(mut self: Pin<&mut Self>, thread: f64, action: F)
-    where
-        F: FnOnce(&'static Service, ThreadId) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = hyperbox_core::contract::Result<()>> + Send + 'static,
-    {
-        if thread < 0.0 {
-            return;
-        }
-        let id = ThreadId(thread as i64);
+    /// Takes the Thread out of the list while an action runs: every reload keeps it out.
+    fn take_out(mut self: Pin<&mut Self>, id: ThreadId) {
         self.as_mut().rust_mut().hidden.insert(id, Hidden::Pending);
         if let Some(i) = self.rows.iter().position(|r| r.thread.id == id) {
             let root = QModelIndex::default();
@@ -1492,8 +1524,23 @@ impl qobject::ThreadListModel {
                 unread: clamp(self.unread_count).saturating_sub(u32::from(row.thread.unread)),
             };
             self.as_mut().set_counts(total);
-            self.as_mut().prune_checked();
+            self.prune_checked();
         }
+    }
+
+    /// Takes the Thread out of the list at once, then runs `action` on the engine (local-first,
+    /// docs/adr/0008). Reloads that started before the action ended keep it out. When the
+    /// action fails, the list shows the store again and `notice` says why.
+    fn act<F, Fut>(mut self: Pin<&mut Self>, thread: f64, action: F)
+    where
+        F: FnOnce(&'static Service, ThreadId) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = hyperbox_core::contract::Result<()>> + Send + 'static,
+    {
+        if thread < 0.0 {
+            return;
+        }
+        let id = ThreadId(thread as i64);
+        self.as_mut().take_out(id);
         let qt = self.qt_thread();
         let s = service();
         s.spawn_change(async move {

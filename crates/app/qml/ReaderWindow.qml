@@ -17,6 +17,7 @@ Window {
     required property AppShell shell
     required property real threadId
     // The mailbox the thread was opened from, for the folder a move takes it from.
+    required property real scope
     required property real folderId
     required property string mailbox
     required property bool searching
@@ -257,12 +258,14 @@ Window {
                 readonly property var selection: ({})
                 readonly property real currentThread: win.threadId
                 readonly property var thread: root.thread
+                readonly property real scope: win.scope
                 readonly property real folderId: win.folderId
                 readonly property string mailbox: win.mailbox
                 readonly property QtObject threads: QtObject {
                     readonly property bool searching: win.searching
                     function archive(id) { win.shell.threads.archive(id) }
                     function trash(id) { win.shell.threads.trash(id) }
+                    function moveThreads(moves, name) { win.shell.threads.moveThreads(moves, name) }
                 }
                 readonly property QtObject compose: QtObject {
                     readonly property bool defaultReplyAll: win.shell.defaultReplyAll
