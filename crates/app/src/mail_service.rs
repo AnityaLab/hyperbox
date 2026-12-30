@@ -71,10 +71,6 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "threadMenuReady"]
         fn thread_menu_ready(self: Pin<&mut MailService>, thread: f64, json: QString);
-        /// A source of -1 adds only. The engine validates both folder IDs against the thread.
-        #[qinvokable]
-        #[cxx_name = "moveThread"]
-        fn move_thread(self: &MailService, thread: f64, destination: f64, source: f64);
         /// Back to the Inbox after an archive (Undo of "Send and archive"). A refusal is a notice.
         #[qinvokable]
         #[cxx_name = "unarchiveThread"]
@@ -392,7 +388,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use hyperbox_core::contract::Error;
-use hyperbox_core::contract::model::{AccountId, FlagChanges, FolderId, MessageId, ThreadId};
+use hyperbox_core::contract::model::{AccountId, FlagChanges, MessageId, ThreadId};
 use hyperbox_sync::{AccountState, Event, OutboxState};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
@@ -625,23 +621,6 @@ impl qobject::MailService {
                 };
                 service.thread_menu_ready(thread, QString::from(context.to_string().as_str()));
             });
-        });
-    }
-
-    fn move_thread(&self, thread: f64, destination: f64, source: f64) {
-        let qt = self.qt_thread();
-        self.run(thread, move |s, id| async move {
-            let target = FolderId(destination as i64);
-            let name = s
-                .read(move |store| menu_actions::destination_name(store, id, target))
-                .await?;
-            // Choosing the source again must never remove it.
-            let remove = (source > 0.0 && source != destination).then_some(FolderId(source as i64));
-            commands::move_to(&s.engine, id, vec![target], remove.into_iter().collect()).await?;
-            let _ = qt.queue(move |service| {
-                service.action_completed(QString::from(format!("Moved to {name}").as_str()))
-            });
-            Ok(())
         });
     }
 
