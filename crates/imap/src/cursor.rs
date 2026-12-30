@@ -273,7 +273,7 @@ impl State {
             uidvalidity,
             modseq,
             uidnext,
-            below: if uidnext == 0 { u32::MAX } else { uidnext },
+            below: below_for(uidnext),
             exists: None,
             checked: None,
             known: BTreeMap::new(),
@@ -468,6 +468,34 @@ impl State {
         if let Some(f) = self.folder_mut(loc.folder) {
             f.stored_ids.remove(&loc.uid);
         }
+    }
+
+    /// The Messages whose own copy is in a mailbox of `closed`, by `remote_id`, with the id of a
+    /// copy in an open mailbox. `None`: the store has the Message under the id of a gone copy,
+    /// and no copy in an open mailbox is known.
+    pub(crate) fn closed_copies(&self, closed: &[String]) -> HashMap<String, Option<String>> {
+        let mut copies = HashMap::new();
+        let (closed, open): (Vec<_>, Vec<_>) =
+            self.folders.iter().partition(|f| closed.contains(&f.path));
+        if closed.is_empty() {
+            return copies;
+        }
+        let ids: HashSet<u32> = closed.iter().map(|f| f.id).collect();
+        for f in closed {
+            copies.extend(f.stored_ids.values().map(|id| (id.clone(), None)));
+        }
+        for f in open {
+            for &uid in f.aliases.keys() {
+                let own = self.canonical(Loc { folder: f.id, uid });
+                if ids.contains(&own.folder) {
+                    copies
+                        .entry(self.remote_id(own))
+                        .or_insert(None)
+                        .get_or_insert_with(|| remote_id_of(&f.path, f.uidvalidity, uid));
+                }
+            }
+        }
+        copies
     }
 
     /// The copies in `folders` that still name their Message by the `remote_id` of a gone one.
@@ -812,6 +840,11 @@ impl State {
             f.message_ids.retain(|_, id| id.is_some());
         }
     }
+}
+
+/// The `below` of a mailbox seen for the first time: every UID under its UIDNEXT waits.
+pub(crate) fn below_for(uidnext: u32) -> u32 {
+    if uidnext == 0 { u32::MAX } else { uidnext }
 }
 
 /// Drops one UID from the defer list. The retry cursor exists only while that list does.
