@@ -18,6 +18,8 @@
 //!    `remote_id` until the mailbox opens.
 //!    When that promoted copy is merged into an older Message on the same page, it is not
 //!    announced again: announcing it would put the deleted row back.
+//!    A UID that came and went between two syncs is `Deleted` too: a move can have given it
+//!    to a Message.
 //! 4. The newest waiting messages across all mailboxes (by INTERNALDATE) are fetched: at most
 //!    `limit` sets of headers, flags, sizes and dates. A mailbox that refuses them keeps its
 //!    marks, is named in [`Changes::unopened`] too, and leaves its places to the others.
@@ -87,6 +89,9 @@ const ID_FAIL_RESERVE: usize = 1;
 /// seconds: a server can answer STATUS from a stale cache, and a flag changed elsewhere
 /// shows in no STATUS item.
 const FULL_CHECK_SECS: u64 = 15 * 60;
+/// The UIDs given out since the last sync that are checked for one that is gone, per mailbox. A
+/// sync comes soon after a move, so its UID is one of the first; UIDNEXT can jump by any number.
+const MOST_GIVEN: u32 = 20_000;
 /// For each Message whose own copy is in a mailbox that this sync did not read, the id of a copy
 /// that can be read (see [`State::closed_copies`]).
 pub(crate) type ClosedCopies = HashMap<String, Option<String>>;
@@ -809,6 +814,8 @@ struct Found {
     folder: Option<u32>,
     below: u32,
     vanished: BTreeSet<u32>,
+    /// UIDs given out since the last sync that are gone already.
+    given_gone: Vec<u32>,
     flags: Vec<(u32, Flags)>,
     /// Its `id` counts after [`Self::apply`].
     scan: Scan,
@@ -835,6 +842,9 @@ impl Found {
         state.folder_mut(id).expect("known or added above").below = self.below;
         let loc = |uid| Loc { folder: id, uid };
         run.vanished.extend(self.vanished.into_iter().map(loc));
+        let given_gone = self.given_gone.into_iter();
+        run.deleted
+            .extend(given_gone.map(|uid| state.remote_id(loc(uid))));
         for (uid, flags) in self.flags {
             state.set_flags(loc(uid), flags);
             if !state.is_alias(loc(uid)) {
@@ -866,6 +876,7 @@ async fn scan(
         folder: Some(f.id),
         below: f.below,
         vanished: BTreeSet::new(),
+        given_gone: Vec::new(),
         flags: Vec::new(),
         scan,
     };
@@ -923,6 +934,7 @@ async fn scan(
         folder: folder.map(|f| f.id),
         below,
         vanished: BTreeSet::new(),
+        given_gone: Vec::new(),
         flags: Vec::new(),
         scan: Scan {
             id: 0,
@@ -932,6 +944,16 @@ async fn scan(
             window_low: None,
             checked: full_diff.then_some(now),
         },
+    };
+
+    // The UIDs that the mailbox gave out since the last sync and that no sync has named: a move
+    // can have given one to a Message. Gmail keeps the id of a Message that moves.
+    let given: Vec<u32> = if uidnext == 0 || session.gmail() {
+        Vec::new()
+    } else {
+        (uidnext..mailbox.uidnext.min(uidnext.saturating_add(MOST_GIVEN)))
+            .filter(|uid| !known.contains_key(uid))
+            .collect()
     };
 
     // Nothing changed: with QRESYNC every change (an expunge too) raises HIGHESTMODSEQ;
@@ -944,6 +966,7 @@ async fn scan(
 
     if mailbox.exists == 0 {
         found.vanished.extend(known.keys());
+        found.given_gone = given;
         found.scan.window_low = (below > 1).then_some(1);
         return Ok(Some(found));
     }
@@ -973,6 +996,8 @@ async fn scan(
     {
         if session.qresync() {
             found.vanished.extend(&answer.vanished);
+            let gone = given.iter().filter(|uid| answer.vanished.contains(uid));
+            found.given_gone.extend(gone);
         }
         // Without VANISHED, or with an unreadable line, check which UIDs remain.
         let present = if !session.qresync() || answer.incomplete {
@@ -990,6 +1015,8 @@ async fn scan(
     if let Some(present) = &present {
         let gone = known.keys().filter(|uid| !present.contains(uid));
         found.vanished.extend(gone);
+        found.given_gone = given;
+        found.given_gone.retain(|uid| !present.contains(uid));
         new_above.extend(present.iter().filter(|uid| !known.contains_key(uid)));
     }
     for fetched in &changed {
