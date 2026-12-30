@@ -140,7 +140,8 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
                     Copies::Found(copies) if !copies.is_empty() => {
                         paths.push(folder.remote_id.clone());
                     }
-                    // The sync does not see a mailbox that does not open either.
+                    // A closed mailbox does not hold up the answer: the engine keeps the
+                    // copies that the store has there.
                     Copies::Found(_) | Copies::Unopened => {}
                     Copies::Refused => {
                         complete = false;

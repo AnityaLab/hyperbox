@@ -480,3 +480,64 @@ async fn gmail_names_every_label_also_one_that_did_not_open() {
         ["m1: INBOX, [Gmail]/All Mail"]
     );
 }
+
+/// The page of the Inbox cannot say which of its messages are also in a folder that never opened.
+#[tokio::test(start_paused = true)]
+async fn a_page_of_the_inbox_keeps_the_mail_of_a_folder_that_never_opened() {
+    let mail = vec![
+        on(1, &["INBOX", "Travel"]),
+        on(2, &["INBOX", "Travel"]),
+        on(3, &["INBOX"]),
+    ];
+    let t = synced(imap_account(), imap_folders(), mail).await;
+    {
+        let mut source = t.fake.script();
+        source.folder_pages.push_back(Ok(Changes {
+            changes: vec![on(1, &["INBOX"])],
+            cursor: SyncCursor("end".into()),
+            more: false,
+            unopened: vec!["Travel".into()],
+        }));
+        source.rechecked_changes = vec![gone(2), gone(3)];
+    }
+    t.engine.select_folder(t.account, Some("INBOX".into()));
+    let page = t.engine.folder_page(t.account, "INBOX".into(), None);
+    page.await.unwrap();
+    assert_eq!(
+        stored(&t.engine, t.account).await,
+        ["m1: INBOX, Travel", "m2: Travel"]
+    );
+}
+
+/// An action from an old version has no folders to go back to, so the engine asks the server
+/// where the message is. The answer says nothing about the closed folder.
+#[tokio::test(start_paused = true)]
+async fn the_answer_about_a_refused_action_keeps_a_folder_that_did_not_open() {
+    let mail = vec![on(1, &["INBOX", "Travel"])];
+    let t = synced(imap_account(), imap_folders(), mail).await;
+    t.fake.script().sync_delay = Some(Duration::from_secs(60));
+    page_without(&t.fake, "Travel", Vec::new(), "c2", true);
+    page_without(&t.fake, "Travel", Vec::new(), "c3", false);
+    t.engine.wake(t.account);
+    run_for(1).await;
+
+    // The action goes out between the two pages.
+    let message = t.message_id(1).await;
+    let star = FlagChanges {
+        starred: Some(true),
+        ..FlagChanges::default()
+    };
+    t.engine.set_flags(message, star).await.unwrap();
+    {
+        let queue = rusqlite::Connection::open(t.dir.path().join("queue.sqlite3")).unwrap();
+        let old = "UPDATE action_bases SET flags = NULL, folders = NULL";
+        assert_eq!(queue.execute(old, []).unwrap(), 1);
+        let mut source = t.fake.script();
+        let refused = Err(Error::Rejected("denied".into()));
+        source.apply_answers.push_back(refused);
+        source.rechecked_changes = vec![now_on(1, &["INBOX"])];
+    }
+    run_for(150).await;
+    assert_eq!(t.fake.script().rechecks, [["m1"]]);
+    assert_eq!(stored(&t.engine, t.account).await, ["m1: INBOX, Travel"]);
+}

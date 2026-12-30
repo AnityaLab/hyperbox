@@ -208,9 +208,14 @@ async fn run_sync(
         }
     }
     let deferred = scans.len() + unopened.len() < listed.len();
-    // A page that stops at a window does not try again the mailboxes that never opened.
-    for path in &listed {
-        if state.by_path(path).is_none() && !unopened.contains(path) {
+    state.never_opened = listed
+        .iter()
+        .filter(|path| state.by_path(path).is_none())
+        .cloned()
+        .collect();
+    // A page that stops at a window does not try these again.
+    for path in &state.never_opened {
+        if !unopened.contains(path) {
             unopened.push(path.clone());
         }
     }
@@ -475,7 +480,7 @@ pub(crate) async fn folder_page(
             changes,
             cursor,
             more,
-            unopened: Vec::new(),
+            unopened: state.never_opened.clone(),
         },
         Some(state.encode()),
     ))

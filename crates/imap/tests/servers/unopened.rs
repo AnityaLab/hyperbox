@@ -550,6 +550,36 @@ async fn a_page_of_the_inbox_opens_while_a_copy_is_in_a_closed_mailbox() {
     );
 }
 
+/// After a restart the source knows only its cursor. A page of another mailbox still names the
+/// mailbox that never opened, because nobody knows which messages have a copy there.
+#[tokio::test]
+async fn a_page_of_the_inbox_names_the_mailbox_that_never_opened() {
+    let world = world(CONDSTORE).await;
+    {
+        let mut s = world.imap.lock();
+        s.append("INBOX", &mail("both"), DAY_1, &[]);
+        s.copy("INBOX", 1, "Shared");
+        s.refuse("Shared", REFUSED);
+    }
+    let (_, cursor) = sync_all(&world.source(), None, 10).await;
+
+    let source = world.source();
+    let (page, state) = source
+        .folder_page_with_state("INBOX", None, 10, Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(lines(&page.changes), ["new INBOX/101:1 both in INBOX"]);
+    assert_eq!(page.unopened, ["Shared"]);
+
+    world.imap.lock().open_again("Shared");
+    let (page, _) = source
+        .folder_page_with_state("Shared", None, 10, state.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(lines(&page.changes), ["moved INBOX/101:1 to INBOX+Shared"]);
+    assert!(page.unopened.is_empty(), "{:?}", page.unopened);
+}
+
 #[tokio::test]
 async fn an_action_in_a_closed_mailbox_is_checked_when_it_opens() {
     let world = world(PLAIN).await;

@@ -75,7 +75,8 @@ impl Worker {
             .call(move |s| s.queue.needs_reconciliation(account))
             .await?
         {
-            self.recheck().await?;
+            // No page has named a closed Folder yet.
+            self.recheck(&[]).await?;
         }
         let (stored, resumed, markers, known) = self
             .db
@@ -165,11 +166,7 @@ impl Worker {
             if names_unknown_folders(&page.changes, &folders) {
                 folders = self.refresh_folders().await?;
             }
-            let unopened: Vec<FolderId> = page
-                .unopened
-                .iter()
-                .filter_map(|name| folders.get(name).copied())
-                .collect();
+            let unopened = folder_ids(&page.unopened, &folders);
             let map = folders.clone();
             let read = if full { Read::History } else { Read::Changes };
             let now = self.clock.mail_now_ms();
@@ -214,7 +211,7 @@ impl Worker {
                     self.sweep(&unopened).await?;
                 }
                 // The store has what the pages said, so an error only waits for the next sync.
-                if let Err(e) = self.recheck().await {
+                if let Err(e) = self.recheck(&unopened).await {
                     log::warn!("account {}: the state of changed messages: {e}", account.0);
                 }
                 return deferred.map_or(Ok(()), Err);
@@ -234,8 +231,9 @@ impl Worker {
     }
 
     /// Asks the server for the Messages whose state a finished job left open
-    /// (`Queue::settle_action`), and saves it.
-    async fn recheck(&self) -> Result<()> {
+    /// (`Queue::settle_action`), and saves it. The server cannot tell about the `unopened`
+    /// Folders, so a Message stays in them.
+    async fn recheck(&self, unopened: &[FolderId]) -> Result<()> {
         let account = self.account;
         let rechecks = self.db.call(move |s| s.queue.rechecks(account)).await?;
         for ids in rechecks.chunks(PAGE) {
@@ -245,7 +243,8 @@ impl Worker {
             }
             let map = self.folders_for(&changes).await?;
             let now = self.clock.mail_now_ms();
-            let steps = parse_page(account, changes, &map, Read::History, now);
+            let mut steps = parse_page(account, changes, &map, Read::History, now);
+            steps.unopened = unopened.to_vec();
             let saved = self
                 .db
                 .call(move |s| save(s, account, steps, None, false, false))
@@ -513,17 +512,19 @@ impl Worker {
             }
         }
         let folders = self.folders_for(&page.changes).await?;
+        let unopened = folder_ids(&page.unopened, &folders);
         let read = if from.is_none() {
             Read::Head
         } else {
             Read::History
         };
         let now = self.clock.mail_now_ms();
-        let steps = tokio::task::spawn_blocking(move || {
+        let mut steps = tokio::task::spawn_blocking(move || {
             parse_page(account, page.changes, &folders, read, now)
         })
         .await
         .map_err(|e| Error::Storage(format!("a parse task stopped: {e}")))?;
+        steps.unopened = unopened;
         let check_history = from.is_none() && replacement.is_none() && current.is_some();
         let events = self.events.clone();
         let (changed, copies) = self
@@ -843,6 +844,14 @@ fn names_unknown_folders(changes: &[Change], known: &HashMap<String, FolderId>) 
     })
 }
 
+/// The ids of the Folders with these names that the store has.
+fn folder_ids(names: &[String], folders: &HashMap<String, FolderId>) -> Vec<FolderId> {
+    names
+        .iter()
+        .filter_map(|name| folders.get(name).copied())
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum Read {
     /// Account deltas can contain raw deliveries as well as provider-marked summaries.
@@ -858,7 +867,7 @@ struct ParsedPage {
     arrivals: HashMap<String, Option<Timestamp>>,
     /// The iMIP parts of the new Messages.
     invitations: Vec<crate::invitations::Mail>,
-    /// The Folders that did not open: the steps say nothing about them.
+    /// The Folders that did not open: `save` keeps the Messages that the store has there.
     unopened: Vec<FolderId>,
 }
 
@@ -870,12 +879,7 @@ fn parse_page(
     read: Read,
     now_ms: i64,
 ) -> ParsedPage {
-    let ids = |names: &[String]| -> Vec<FolderId> {
-        names
-            .iter()
-            .filter_map(|n| folders.get(n).copied())
-            .collect()
-    };
+    let ids = |names: &[String]| folder_ids(names, folders);
     let mut arrivals = HashMap::new();
     let mut invitations = Vec::new();
     let steps = changes

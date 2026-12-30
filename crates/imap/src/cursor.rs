@@ -28,6 +28,8 @@
 //! list clears `id_retry`.
 //! `stored_ids` (UID to `remote_id`) names the Messages that the store still has under the
 //! `remote_id` of a gone copy, because the mailbox of the copy that is left did not open.
+//! `never_opened` names the listed mailboxes that did not open yet, so nobody knows which
+//! Messages have a copy there.
 //! `pending_deletes` and `pending_folders` are structural changes a search
 //! learned and could not return; the next sync or folder open emits them.
 
@@ -55,6 +57,8 @@ pub(crate) struct State {
     pub(crate) folders: Vec<FolderState>,
     next_id: u32,
     pub(crate) window_days: Option<u32>,
+    /// Listed mailboxes that have no [`FolderState`], because they did not open yet.
+    pub(crate) never_opened: Vec<String>,
     /// Deletes a search (or a previous page) could not give the engine, with the Message
     /// that should gain the copy's folders.
     pub(crate) pending_deletes: Vec<PendingDelete>,
@@ -169,6 +173,7 @@ impl State {
             folders,
             next_id: wire.next,
             window_days: wire.window_days,
+            never_opened: wire.never_opened,
             pending_deletes: wire.pending_deletes,
             pending_folders: wire
                 .pending_folders
@@ -220,6 +225,7 @@ impl State {
             v: VERSION,
             next: self.next_id,
             window_days: self.window_days,
+            never_opened: self.never_opened.clone(),
             pending_deletes: self.pending_deletes.clone(),
             pending_folders: self
                 .pending_folders
@@ -259,6 +265,7 @@ impl State {
         modseq: u64,
         uidnext: u32,
     ) -> u32 {
+        self.never_opened.retain(|closed| closed != path);
         self.next_id += 1;
         self.folders.push(FolderState {
             id: self.next_id,
@@ -879,6 +886,8 @@ struct Wire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    never_opened: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_deletes: Vec<PendingDelete>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_folders: Vec<[u32; 2]>,
@@ -1062,7 +1071,10 @@ mod tests {
 
     #[test]
     fn round_trips_through_the_cursor_text() {
-        let mut state = State::default();
+        let mut state = State {
+            never_opened: vec!["Archive".into(), "Shared".into()],
+            ..State::default()
+        };
         let inbox = state.add_folder("INBOX", 7, 120, 1);
         let archive = state.add_folder("Archive", 9, 0, 300);
         let seen = Flags {
@@ -1127,6 +1139,7 @@ mod tests {
             message
         );
         assert_eq!(back.by_path("Archive").unwrap().below, 300);
+        assert_eq!(back.never_opened, ["Shared"]);
         assert!(
             cursor.0.contains(r#""flags":{"0":"41","1":"40"}"#),
             "{}",
