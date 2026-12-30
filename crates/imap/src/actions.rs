@@ -17,7 +17,7 @@ use imap_proto::{BodyStructure, ContentEncoding};
 
 use crate::cursor::{parse_remote_id, remote_id_of};
 use crate::session::{Budget, Session, says_nonexistent};
-use crate::sync::{Copies, copies_in};
+use crate::sync::{COPY_ITEMS, Copies, copies_in};
 use crate::uidset::UidSet;
 use hyperbox_mime::headers;
 
@@ -409,7 +409,7 @@ async fn message_id_of(session: &mut Session, uid: u32) -> Result<(Option<String
     let answer = session
         .uid_fetch(
             &uid.to_string(),
-            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+            COPY_ITEMS,
             None,
             Budget::Listing,
         )

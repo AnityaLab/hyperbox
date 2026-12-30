@@ -28,7 +28,8 @@ const TEAM: &str = "Shared/Team";
 const DELETE: &str = "UID MOVE";
 /// The delete is done, and the sync after it runs.
 const SYNC: &str = "STATUS Trash";
-/// What the engine asks for the one email when no page of a sync tells where it is.
+/// What the engine asks for the one email when no page of a sync tells where it is. A move asks
+/// for the same items in another order.
 const QUESTION: &str = "UID FETCH 1 (UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
 /// The folder is in the list, and the person has no right to read it.
 const NO_RIGHT: &str = "NO [NOPERM] permission denied";

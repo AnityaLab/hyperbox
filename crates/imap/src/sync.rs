@@ -2158,6 +2158,10 @@ pub(crate) async fn copies_in(session: &mut Session, path: &str, ids: &[&str]) -
     }
 }
 
+/// What a move and a sync ask of the copies of a message. `recheck` asks for the UID first, so
+/// that a log of the commands shows which of them asked.
+pub(crate) const COPY_ITEMS: &str = "(FLAGS UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+
 async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<Vec<Copy>>> {
     let ids: Vec<&str> = ids
         .iter()
@@ -2208,7 +2212,7 @@ async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<V
     let answer = session
         .uid_fetch(
             &set.to_string(),
-            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+            COPY_ITEMS,
             None,
             Budget::Listing,
         )
