@@ -17,6 +17,7 @@ mod search;
 mod text;
 mod threading;
 
+pub use accounts::normalize_sender_names;
 pub use contacts::{Correspondent, correspondents_in};
 /// The newest schema of the mail database that this build reads and writes.
 pub use schema::VERSION as SCHEMA_VERSION;
@@ -252,6 +253,7 @@ impl Store for SqliteStore {
     }
 
     fn add_account(&mut self, account: &Account) -> Result<AccountId> {
+        let account = accounts::normalized(account);
         let tx = self.conn.transaction().db()?;
         let id = tx
             .query_row(
@@ -266,7 +268,7 @@ impl Store for SqliteStore {
                 |r| r.get(0).map(AccountId),
             )
             .db()?;
-        accounts::save_services(&tx, id, account)?;
+        accounts::save_services(&tx, id, &account)?;
         tx.commit().db()?;
         Ok(id)
     }
@@ -293,6 +295,7 @@ impl Store for SqliteStore {
     fn update_accounts(&mut self, accounts: &[Account]) -> Result<()> {
         let tx = self.conn.transaction().db()?;
         for account in accounts {
+            let account = accounts::normalized(account);
             let changed = tx
                 .execute(
                     "UPDATE accounts SET name = ?, tone = ?, settings = ? WHERE id = ?",
@@ -307,7 +310,7 @@ impl Store for SqliteStore {
             if changed == 0 {
                 return Err(Error::NotFound(format!("account {}", account.id.0)));
             }
-            accounts::save_services(&tx, account.id, account)?;
+            accounts::save_services(&tx, account.id, &account)?;
         }
         tx.commit().db()
     }

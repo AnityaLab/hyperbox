@@ -145,7 +145,9 @@ impl GmailSource {
             .filter(|e| !e.send_as_email.trim().is_empty())
             .map(|e| SendAs {
                 address: e.send_as_email.trim().to_owned(),
-                name: e.display_name.trim().to_owned(),
+                name: hyperbox_mime::decode_encoded_words(&e.display_name)
+                    .trim()
+                    .to_owned(),
                 primary: e.is_primary,
                 signature: e.signature,
                 own_server: e.smtp_msa.is_some_and(|m| !m.host.trim().is_empty()),
