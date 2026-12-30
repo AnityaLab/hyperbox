@@ -2092,7 +2092,11 @@ pub(crate) async fn copies_in(session: &mut Session, path: &str, ids: &[&str]) -
     }
 }
 
-async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<Vec<Copy>>> {
+/// [`copies_in`] for the mailbox that is open. `None` when the server refused the search.
+pub(crate) async fn copies_selected(
+    session: &mut Session,
+    ids: &[&str],
+) -> Result<Option<Vec<Copy>>> {
     let ids: Vec<&str> = ids
         .iter()
         .copied()

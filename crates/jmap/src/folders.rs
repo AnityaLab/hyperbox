@@ -10,6 +10,7 @@ use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::RemoteFolder;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::folder_names;
+use hyperbox_net::Lane;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -43,8 +44,17 @@ struct Mailbox {
     parent_id: Option<String>,
 }
 
-pub(crate) async fn folders(api: &Api) -> Result<Vec<RemoteFolder>> {
-    let session = api.session().await?;
+/// The ids of the folders that Hyperbox shows as Trash and Spam.
+pub(crate) async fn trash_and_spam(api: &Api) -> Result<Vec<String>> {
+    let folders = folders(api, Lane::Now).await?.into_iter();
+    Ok(folders
+        .filter(|f| matches!(f.role, Some(FolderRole::Trash | FolderRole::Spam)))
+        .map(|f| f.remote_id)
+        .collect())
+}
+
+pub(crate) async fn folders(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> {
+    let session = api.session_in(lane).await?;
     let account = session.account.clone();
     let page = session.limits.objects;
 
@@ -56,7 +66,7 @@ pub(crate) async fn folders(api: &Api) -> Result<Vec<RemoteFolder>> {
             name: "Mailbox/query",
             args: json!({ "accountId": account, "position": ids.len(), "limit": page }),
         };
-        let answer = api.call(&[call]).await?.remove(0);
+        let answer = api.call_in(&[call], lane).await?.remove(0);
         let query: Query = serde_json::from_value(answer).map_err(|_| error::unreadable())?;
         if state.get_or_insert_with(|| query.query_state.clone()) != &query.query_state {
             return Err(changed());
@@ -94,7 +104,7 @@ pub(crate) async fn folders(api: &Api) -> Result<Vec<RemoteFolder>> {
     let mut roles = HashSet::new();
     let mut top = HashSet::new();
     let mut folders = Vec::with_capacity(ids.len());
-    for answer in api.call(&calls).await? {
+    for answer in api.call_in(&calls, lane).await? {
         let got: Got = serde_json::from_value(answer).map_err(|_| error::unreadable())?;
         for mailbox in got.list {
             if !seen.contains(&mailbox.id) {

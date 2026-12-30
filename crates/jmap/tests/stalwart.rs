@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hyperbox_core::contract::model::{FlagChanges, FolderRole};
+use hyperbox_core::contract::model::{FlagChanges, Flags, FolderRole};
 use hyperbox_core::contract::source::{
     Action, Applied, CALENDAR_PUSH, Change, MailSource, MailSubmission, PasswordSource,
     RemoteSummary, SentCopy, SyncCursor,
@@ -59,13 +59,17 @@ impl Server {
 
     /// One method call as the user, outside the crate: the change a test makes on the server.
     async fn call(&self, name: &str, args: Value) -> Value {
+        self.call_as(&self.user, &self.password, name, args).await
+    }
+
+    async fn call_as(&self, user: &str, password: &str, name: &str, args: Value) -> Value {
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
             "methodCalls": [[name, args, "0"]],
         });
         let answer: Value = reqwest::Client::new()
             .post(format!("{}/jmap/", self.origin))
-            .basic_auth(&self.user, Some(&self.password))
+            .basic_auth(user, Some(password))
             .json(&body)
             .send()
             .await
@@ -292,6 +296,74 @@ async fn stalwart_takes_flags_moves_and_trash() {
     // Back where the fixture had it.
     apply(moved(&inbox, &trash)).await;
     assert_eq!(stored("mailboxIds").await, json!({ &inbox: true }));
+}
+
+#[tokio::test]
+async fn stalwart_deletes_forever_only_what_is_in_the_trash_or_spam() {
+    let Some(server) = Server::from_env() else {
+        return;
+    };
+    // Bob's mail: Ada's fixture mail stays as the other tests expect it.
+    let bob = server.client_of(&server.user2, &server.password2);
+    let session = bob.connect().await.unwrap();
+    let account = &session.account;
+    let call = |name: &'static str, args: Value| {
+        server.call_as(&server.user2, &server.password2, name, args)
+    };
+    let folders = bob.folders().await.unwrap();
+    let role = |role| {
+        let folder = folders.iter().find(|f| f.role == Some(role));
+        folder.unwrap().remote_id.clone()
+    };
+    let inbox = role(FolderRole::Inbox);
+    let trash = role(FolderRole::Trash);
+    let spam = role(FolderRole::Spam);
+
+    let kept = json!({ &inbox: true });
+    for (name, mailboxes, applied, left) in [
+        ("trash", vec![&trash], Applied::Gone, None),
+        ("spam", vec![&spam], Applied::Gone, None),
+        (
+            "both",
+            vec![&trash, &inbox],
+            Applied::Unchanged,
+            Some(&kept),
+        ),
+        ("inbox", vec![&inbox], Applied::Unchanged, Some(&kept)),
+    ] {
+        // A subject of its own, so a run finds its own message among earlier runs'.
+        let subject = format!("To delete from {name} at {}", std::process::id());
+        let raw = format!("From: bob@example.com\r\nSubject: {subject}\r\n\r\nHello.\r\n");
+        bob.append(mailboxes[0], raw.as_bytes(), Flags::default())
+            .await
+            .unwrap();
+        let mail = all_summaries(&bob).await;
+        let mine = mail.iter().find(|s| subject_of(s) == subject).unwrap();
+        let id = &mine.remote_id;
+        let get = || {
+            let args = json!({ "accountId": account, "ids": [id], "properties": ["mailboxIds"] });
+            call("Email/get", args)
+        };
+        let before = get().await["state"].clone();
+        let all: Value = mailboxes.iter().map(|m| ((*m).clone(), true)).collect();
+        let patch = json!({ "mailboxIds": all, "keywords/$flagged": true });
+        let put = json!({ "accountId": account, "update": { id: patch } });
+        let answer = call("Email/set", put).await;
+        assert!(answer["updated"].get(id).is_some(), "{name}: {answer}");
+        // The server refuses a delete that names the state before this change.
+        let old = json!({ "accountId": account, "ifInState": before, "destroy": [id] });
+        assert_eq!(call("Email/set", old).await["type"], "stateMismatch");
+
+        let delete = Action::Delete {
+            remote_id: id.clone(),
+        };
+        // Once more after a lost answer: the same result.
+        for _ in 0..2 {
+            assert_eq!(bob.apply(&delete).await.unwrap(), applied, "{name}");
+        }
+        let got = get().await;
+        assert_eq!(got["list"].get(0).map(|e| &e["mailboxIds"]), left, "{name}");
+    }
 }
 
 #[tokio::test]

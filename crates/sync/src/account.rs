@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyperbox_core::contract::model::{AccountId, FolderRole};
@@ -44,6 +44,9 @@ pub(crate) struct Batch {
     server_failed: bool,
     /// A server draft did not go up: only the last slice tries the drafts again.
     draft_failed: bool,
+    /// Messages came back to the lists in this slice, because their permanent delete does not
+    /// happen.
+    deletes_refused: bool,
 }
 
 /// The last state of each running Account, for the app after a restart or a lagged receiver.
@@ -160,6 +163,9 @@ pub struct Worker {
     pub(crate) jobs_wait_for_sync: AtomicBool,
     /// A queued job waits because the keyring did not give the sign-in (`flush_queue`).
     pub(crate) jobs_wait_for_keyring: AtomicBool,
+    /// The first error of the permanent deletes that do not happen, until no job is ready: the
+    /// person confirmed them with one question, so all of them give one message (`flush_queue`).
+    pub(crate) refused: Mutex<Option<Error>>,
     /// How many Folders the last sync could not open: only a change of it goes to the log.
     pub(crate) unopened: AtomicUsize,
 }
@@ -537,6 +543,27 @@ impl Worker {
         let _ = self.events.send(event);
     }
 
+    /// Sends the queued jobs of a slice (`send_jobs`). The permanent deletes that do not happen
+    /// give one message, when no more job is ready.
+    async fn flush_queue(&self, batch: &mut Batch) -> Result<bool> {
+        let account = self.account;
+        let sent = self.send_jobs(batch).await;
+        if std::mem::take(&mut batch.deletes_refused) {
+            self.emit(Event::ThreadsChanged { account });
+        }
+        if !matches!(sent, Ok(true)) {
+            let refused = self.refused().take();
+            if let Some(error) = refused {
+                self.emit(Event::DeleteRefused { account, error });
+            }
+        }
+        sent
+    }
+
+    fn refused(&self) -> MutexGuard<'_, Option<Error>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Sends the queued jobs that may go, in order (`jobs.rs`), up to the limits of a slice:
     /// `true` when it stopped at one. A job that waits for its time, is held or failed may not
     /// go, so it never makes one more slice. What an error does:
@@ -554,9 +581,9 @@ impl Worker {
     ///   the error: the account waits. When the sync of the same round works, the round drops
     ///   this error (`round`), and the job's next error counts.
     /// - any other error: the job is dropped and reported.
-    async fn flush_queue(&self, batch: &mut Batch) -> Result<bool> {
+    async fn send_jobs(&self, batch: &mut Batch) -> Result<bool> {
         let account = self.account;
-        self.end_cut_jobs().await;
+        self.end_cut_jobs(batch).await;
         let started = Instant::now();
         for sent in 0..SLICE_JOBS {
             if sent > 0 && started.elapsed() >= SLICE_TIME {
@@ -603,10 +630,12 @@ impl Worker {
                         .call(move |s| s.queue.count_failure(id, now, &counted))
                         .await?;
                     if failed {
-                        self.emit(Event::ActionFailed {
-                            account,
-                            error: error.clone(),
-                        });
+                        let stuck = self
+                            .db
+                            .call(move |s| refuse_stuck_deletes(s, account))
+                            .await?;
+                        batch.deletes_refused |= stuck.is_some();
+                        self.report_failure(&queued.job, error.clone());
                     }
                     if std::mem::replace(&mut batch.server_failed, true) {
                         return Err(error);
@@ -652,7 +681,8 @@ impl Worker {
                 Err(error) => {
                     batch.server_failed = false;
                     log::warn!("account {}: action failed: {error}", account.0);
-                    self.emit(Event::ActionFailed { account, error });
+                    self.report_failure(&queued.job, error);
+                    let delete = is_delete(&queued.job);
                     let reconcile = self
                         .db
                         .call(move |s| {
@@ -664,7 +694,11 @@ impl Worker {
                             )
                         })
                         .await?;
-                    self.emit(Event::ThreadsChanged { account });
+                    if delete {
+                        batch.deletes_refused = true;
+                    } else {
+                        self.emit(Event::ThreadsChanged { account });
+                    }
                     if reconcile {
                         self.signals.wake.notify_one();
                     }
@@ -686,9 +720,19 @@ impl Worker {
         }
     }
 
+    /// The person hears that a job does not happen.
+    fn report_failure(&self, job: &Job, error: Error) {
+        if is_delete(job) {
+            self.refused().get_or_insert(error);
+        } else {
+            let account = self.account;
+            self.emit(Event::ActionFailed { account, error });
+        }
+    }
+
     /// The jobs that are `sending` before a slice, when nothing is on its way: saves the end of the
     /// ones that the server took, and counts the others. An error here stops no other job.
-    async fn end_cut_jobs(&self) {
+    async fn end_cut_jobs(&self, batch: &mut Batch) {
         let account = self.account;
         let now = self.clock.now_ms();
         let taken = self.db.call(move |s| Ok(s.queue.taken(account))).await;
@@ -715,12 +759,41 @@ impl Worker {
             }
             Err(e) => log::warn!("account {}: the changes that were cut: {e}", account.0),
         }
+        match (self.db)
+            .call(move |s| refuse_stuck_deletes(s, account))
+            .await
+        {
+            Ok(Some(error)) => {
+                self.refused().get_or_insert(error);
+                batch.deletes_refused = true;
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("account {}: the permanent deletes: {e}", account.0),
+        }
     }
+}
+
+fn is_delete(job: &Job) -> bool {
+    matches!(job, Job::Apply(Action::Delete { .. }))
+}
+
+/// Gives back the Messages whose permanent delete can no longer go out: it failed for good, or a
+/// job before it did. Returns the first error, when there was one.
+fn refuse_stuck_deletes(s: &mut State, account: AccountId) -> Result<Option<Error>> {
+    let mut first = None;
+    for (job, error) in s.queue.stuck_deletes(account)? {
+        s.queue
+            .settle_action(s.store.as_mut(), account, &job, Resolution::Rejected)?;
+        first.get_or_insert(error);
+    }
+    Ok(first)
 }
 
 /// A job is done. A move that gave the Message a new `remote_id` renames it in the store and in
 /// the later jobs; one that kept it notes it as seen for a full sync in progress. A move or
-/// trash whose new id the source cannot tell holds the later jobs with the Message-ID header.
+/// trash whose new id the source cannot tell holds the later jobs with the Message-ID header. A
+/// permanent delete whose id is gone is held in the same way, and goes on with the id that a sync
+/// finds.
 ///
 /// Returns whether the loop has to sync at once, to find that Message or the copies that a trash
 /// left, and whether the store changed.
@@ -737,7 +810,8 @@ fn after_apply(
                 Applied::Renamed(new) if new != *remote_id => {
                     Some(AfterMove::Rename { new, target: None })
                 }
-                Applied::Unknown => {
+                // A server that no longer has the Message says nothing of where it went.
+                Applied::Unknown | Applied::Gone => {
                     // The server took it, so an error of the store does not send it again.
                     let folder = destination(s, account, action).unwrap_or_else(|e| {
                         log::warn!("account {}: a moved message: {e}", account.0);
@@ -754,6 +828,14 @@ fn after_apply(
                 }
             }
         }
+        Job::Apply(Action::Delete { .. }) => match applied {
+            Applied::Gone => Some(AfterMove::Gone),
+            Applied::Unchanged => None,
+            Applied::Unknown | Applied::Renamed(_) => Some(AfterMove::Hold {
+                header: queued.header.clone(),
+                folder: None,
+            }),
+        },
         _ => None,
     };
     queued.raw = Vec::new();
@@ -778,7 +860,19 @@ fn end_job(s: &mut State, taken: Taken) -> Result<(bool, bool)> {
     if !s.queue.has_job(id)? {
         // An earlier try saved it and failed after that.
         s.queue.taken.remove(&id);
-        return Ok((held, changed));
+        let left = is_delete(&taken.job.job) && taken.after.is_none();
+        return Ok((held || left, changed));
+    }
+    if let Job::Apply(Action::Delete { remote_id }) = &taken.job.job {
+        let ended = s.queue.settle_delete(
+            s.store.as_mut(),
+            taken.account,
+            &taken.job,
+            remote_id,
+            Resolution::Accepted(taken.after.clone()),
+        )?;
+        s.queue.taken.remove(&id);
+        return Ok(ended);
     }
     if let Some(remote_id) = &taken.in_place {
         s.queue.moved_in_place(taken.account, remote_id)?;
@@ -803,6 +897,6 @@ fn destination(s: &State, account: AccountId, action: &Action) -> Result<Option<
             .into_iter()
             .find(|f| f.role == Some(FolderRole::Trash))
             .map(|f| f.remote_id),
-        Action::SetFlags { .. } => None,
+        Action::SetFlags { .. } | Action::Delete { .. } => None,
     })
 }
