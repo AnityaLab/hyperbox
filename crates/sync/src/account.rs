@@ -8,7 +8,7 @@
 //! [`Engine::retry_service`](crate::Engine::retry_service).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -142,6 +142,8 @@ pub struct Worker {
     pub(crate) jobs_wait_for_sync: AtomicBool,
     /// A queued job waits because the keyring did not give the sign-in (`flush_queue`).
     pub(crate) jobs_wait_for_keyring: AtomicBool,
+    /// How many Folders the last sync could not open: only a change of it goes to the log.
+    pub(crate) unopened: AtomicUsize,
 }
 
 impl Worker {

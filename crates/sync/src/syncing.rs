@@ -180,14 +180,20 @@ impl Worker {
             if names_unknown_folders(&page.changes, &folders) {
                 folders = self.refresh_folders().await?;
             }
+            let unopened: Vec<FolderId> = page
+                .unopened
+                .iter()
+                .filter_map(|name| folders.get(name).copied())
+                .collect();
             let map = folders.clone();
             let read = if full { Read::History } else { Read::Changes };
             let now = self.clock.mail_now_ms();
-            let steps = tokio::task::spawn_blocking(move || {
+            let mut steps = tokio::task::spawn_blocking(move || {
                 parse_page(account, page.changes, &map, read, now)
             })
             .await
             .map_err(|e| Error::Storage(format!("a parse task stopped: {e}")))?;
+            steps.unopened = unopened.clone();
             let next = page.cursor.clone();
             let mut saved = self
                 .db
@@ -214,9 +220,13 @@ impl Worker {
                 });
             }
             if !page.more {
-                self.decide(markers, found).await?;
+                let count = unopened.len();
+                if (self.unopened).swap(count, std::sync::atomic::Ordering::SeqCst) != count {
+                    log::info!("account {}: folders that did not open: {count}", account.0);
+                }
+                self.decide(markers, found, &unopened).await?;
                 if full {
-                    self.sweep().await?;
+                    self.sweep(&unopened).await?;
                 }
                 return deferred.map_or(Ok(()), Err);
             }
@@ -235,13 +245,13 @@ impl Worker {
     }
 
     /// The end of a full sync: removes the stored Messages it did not see (a changed IMAP
-    /// UIDVALIDITY renames every Message), except Messages with jobs not done yet. In chunks,
-    /// so app reads do not wait for one long store call.
+    /// UIDVALIDITY renames every Message), except Messages with jobs not done yet and mail in
+    /// the `unopened` Folders. In chunks, so app reads do not wait for one long store call.
     ///
     /// A full sync of a window of days (contract v8) did not list older mail, so only Messages
     /// dated a day inside the window can go: a Date header can be up to a day after the
     /// server's time (`hyperbox-mime`), and older mail from `older` pages stays.
-    async fn sweep(&self) -> Result<()> {
+    async fn sweep(&self, unopened: &[FolderId]) -> Result<()> {
         let account = self.account;
         let since = self
             .source
@@ -261,10 +271,10 @@ impl Worker {
             .await?;
         let mut removed = false;
         for chunk in unseen.chunks(SWEEP_CHUNK) {
-            let chunk = chunk.to_vec();
+            let (chunk, unopened) = (chunk.to_vec(), unopened.to_vec());
             removed |= self
                 .db
-                .call(move |s| sweep_chunk(s, account, &chunk))
+                .call(move |s| sweep_chunk(s, account, &chunk, &unopened))
                 .await?;
         }
         self.db
@@ -279,13 +289,19 @@ impl Worker {
     /// Decides the holds made before this run. A held Message's jobs go on with the one
     /// Message that is new in this run, has its Message-ID and is in the move's destination
     /// Folder; their changes are put on that Message in the store too. With none or several,
-    /// the jobs are dropped and reported.
-    async fn decide(&self, markers: Vec<Marker>, found: Vec<Found>) -> Result<()> {
+    /// the jobs are dropped and reported. A hold waits while its destination does not open.
+    async fn decide(
+        &self,
+        markers: Vec<Marker>,
+        found: Vec<Found>,
+        unopened: &[FolderId],
+    ) -> Result<()> {
         if markers.is_empty() {
             return Ok(());
         }
         let account = self.account;
-        let (released, dropped) = self
+        let unopened = unopened.to_vec();
+        let (released, replaced, dropped) = self
             .db
             .call(move |s| {
                 let folders = s.store.folders(account)?;
@@ -295,9 +311,12 @@ impl Worker {
                     .map(|f| f.id);
                 let ids: HashMap<String, FolderId> =
                     folders.into_iter().map(|f| (f.remote_id, f.id)).collect();
-                let (mut released, mut dropped) = (false, 0);
+                let (mut released, mut replaced, mut dropped) = (false, false, 0);
                 for marker in markers {
                     let destination = marker.folder.as_ref().and_then(|f| ids.get(f));
+                    if destination.is_some_and(|d| unopened.contains(d)) {
+                        continue;
+                    }
                     let matches: Vec<&Found> = found
                         .iter()
                         .filter(|f| {
@@ -309,6 +328,12 @@ impl Worker {
                         dropped += s.queue.drop_held(account, &marker)?.len();
                         continue;
                     };
+                    // The old row stayed in a destination that did not open (`keep_unopened`).
+                    let old = server_folders(s, account, &marker.remote_id)?;
+                    if marker.remote_id != one.remote_id && destination.is_some_and(|d| old == [*d])
+                    {
+                        replaced |= in_store(s.store.delete_message(account, &marker.remote_id))?;
+                    }
                     let jobs = s.queue.release(account, &marker, &one.remote_id)?;
                     released |= !jobs.is_empty();
                     s.queue.observe_flags(account, &one.remote_id, one.flags)?;
@@ -316,21 +341,16 @@ impl Worker {
                         .observe_folders(account, &one.remote_id, &one.folders)?;
                     let flags = delta::flags_after(one.flags, &jobs);
                     let on = delta::folders_after(one.folders.clone(), &jobs, &ids, trash);
-                    for done in [
-                        s.store.set_flags(account, &one.remote_id, flags),
-                        s.store.set_message_folders(account, &one.remote_id, &on),
-                    ] {
-                        match done {
-                            Ok(()) | Err(Error::NotFound(_)) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    in_store(s.store.set_flags(account, &one.remote_id, flags))?;
+                    in_store(s.store.set_message_folders(account, &one.remote_id, &on))?;
                 }
-                Ok((released, dropped))
+                Ok((released, replaced, dropped))
             })
             .await?;
-        if released {
+        if released || replaced {
             self.emit(Event::ThreadsChanged { account });
+        }
+        if released {
             self.signals.kick();
         }
         if dropped > 0 {
@@ -768,7 +788,7 @@ fn save_folder(
             page.steps.iter().filter_map(|step| match step {
                 Step::Save(m) => Some(m.0.remote_id.as_str()),
                 Step::Skipped(id) | Step::Folders(id, _) | Step::Flags(id, _) => Some(id.as_str()),
-                Step::Delete(_) => None,
+                Step::Delete(..) => None,
             }),
         )?;
     }
@@ -796,7 +816,8 @@ enum Step {
     Skipped(String),
     Flags(String, Flags),
     Folders(String, Vec<FolderId>),
-    Delete(String),
+    /// Gone from every Folder that opened. The Folders are the closed ones that still have it.
+    Delete(String, Vec<FolderId>),
 }
 
 fn names_unknown_folders(changes: &[Change], known: &HashMap<String, FolderId>) -> bool {
@@ -823,6 +844,8 @@ struct ParsedPage {
     arrivals: HashMap<String, Option<Timestamp>>,
     /// The iMIP parts of the new Messages.
     invitations: Vec<crate::invitations::Mail>,
+    /// The Folders that did not open: the steps say nothing about them.
+    unopened: Vec<FolderId>,
 }
 
 /// Parses new Messages. One that cannot be parsed is skipped and logged; the batch goes on.
@@ -896,13 +919,14 @@ fn parse_page(
             }
             Change::Flags { remote_id, flags } => Step::Flags(remote_id, flags),
             Change::Folders { remote_id, folders } => Step::Folders(remote_id, ids(&folders)),
-            Change::Deleted { remote_id } => Step::Delete(remote_id),
+            Change::Deleted { remote_id } => Step::Delete(remote_id, Vec::new()),
         })
         .collect();
     ParsedPage {
         steps,
         arrivals,
         invitations,
+        unopened: Vec::new(),
     }
 }
 
@@ -937,7 +961,7 @@ struct Saved {
 fn save(
     s: &mut State,
     account: AccountId,
-    page: ParsedPage,
+    mut page: ParsedPage,
     cursor: Option<&SyncCursor>,
     full: bool,
     collect: bool,
@@ -958,6 +982,7 @@ fn save(
             .collect();
         crate::moving::rekey_left(s, account, &messages)?
     };
+    keep_unopened(s, account, &mut page)?;
     let pending = s.queue.pending_actions(account)?;
     let rechecks: HashSet<String> = s.queue.rechecks(account)?.into_iter().collect();
     let mut observed = Vec::new();
@@ -1085,20 +1110,24 @@ fn save(
                 let folders = delta::folders_after(folders, on_top(&remote_id), &ids, trash);
                 store.set_message_folders(account, &remote_id, &folders)
             }
-            Step::Delete(remote_id) => {
+            Step::Delete(remote_id, kept) => {
                 count += upsert(store, &mut batch)?;
                 if rechecks.contains(&remote_id) {
                     observed.push((remote_id.clone(), None));
                 }
-                store.delete_message(account, &remote_id)
+                if kept.is_empty() {
+                    store.delete_message(account, &remote_id)
+                } else {
+                    let jobs = on_top(&remote_id);
+                    if !jobs.is_empty() {
+                        s.queue.observe_folders(account, &remote_id, &kept)?;
+                    }
+                    let folders = delta::folders_after(kept, jobs, &ids, trash);
+                    store.set_message_folders(account, &remote_id, &folders)
+                }
             }
         };
-        match done {
-            Ok(()) => saved.changed = true,
-            // A change for a Message the store does not have.
-            Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        saved.changed |= in_store(done)?;
     }
     count += upsert(store, &mut batch)?;
     saved.changed |= count > 0;
@@ -1128,6 +1157,54 @@ fn save(
     }
     s.store.set_cursor(account, cursor)?;
     Ok(saved)
+}
+
+/// Adds to each change the closed Folders that have the Message: an IMAP page cannot tell about
+/// them. The other servers name every Folder of a Message, and so does Gmail over IMAP.
+fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result<()> {
+    if page.unopened.is_empty() {
+        return Ok(());
+    }
+    let profile = crate::local::account(s.store.as_ref(), account)?;
+    if profile.semantics.labels || !matches!(profile.mail.backend, MailBackend::Imap(_)) {
+        return Ok(());
+    }
+    for step in &mut page.steps {
+        let (remote_id, folders) = match step {
+            Step::Save(m) => {
+                let meta = &mut m.0;
+                (&meta.remote_id, &mut meta.folders)
+            }
+            Step::Folders(remote_id, folders) | Step::Delete(remote_id, folders) => {
+                (&*remote_id, folders)
+            }
+            Step::Skipped(_) | Step::Flags(..) => continue,
+        };
+        for folder in server_folders(s, account, remote_id)? {
+            if page.unopened.contains(&folder) && !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Folders of a stored Message as the server last gave them, under the waiting changes.
+fn server_folders(s: &State, account: AccountId, remote_id: &str) -> Result<Vec<FolderId>> {
+    if let Some(folders) = s.queue.base_folders(account, remote_id)? {
+        return Ok(folders);
+    }
+    let state = s.store.message_state(account, remote_id)?;
+    Ok(state.map(|(_, folders)| folders).unwrap_or_default())
+}
+
+/// Whether the store has the Message that a change is for.
+fn in_store(change: Result<()>) -> Result<bool> {
+    match change {
+        Ok(()) => Ok(true),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Names the server's copy of each Message the Account sent among `landed`, the Messages a page
@@ -1190,37 +1267,57 @@ fn own_addresses(store: &dyn Store, account: AccountId) -> HashSet<String> {
     }
 }
 
-/// Deletes these stored Messages, except the ones that got a job since the list was made.
-/// Returns whether it removed any.
-fn sweep_chunk(s: &mut State, account: AccountId, remote_ids: &[String]) -> Result<bool> {
+/// Deletes these stored Messages, except the ones that got a job since the list was made. A
+/// Message in one of the `unopened` Folders stays there. Returns whether it removed any.
+fn sweep_chunk(
+    s: &mut State,
+    account: AccountId,
+    remote_ids: &[String],
+    unopened: &[FolderId],
+) -> Result<bool> {
     let pending: HashSet<String> = s.queue.pending(account)?;
     let profile = crate::local::account(s.store.as_ref(), account)?;
-    // Labels over IMAP: each label is a mailbox, and the server can hide some of them. The
-    // Gmail API lists every Message, so its scan is complete.
+    // Labels over IMAP: each label is a mailbox, and the server can hide some of them or
+    // refuse to open them. The Gmail API lists every Message, so its scan is complete.
     let labels_over_imap =
         profile.semantics.labels && matches!(profile.mail.backend, MailBackend::Imap(_));
     let partial_gmail = if labels_over_imap {
         let folders = s.store.folders(account)?;
         [FolderRole::All, FolderRole::Spam, FolderRole::Trash]
             .iter()
-            .any(|role| !folders.iter().any(|f| f.role == Some(*role)))
+            .any(|role| {
+                !folders
+                    .iter()
+                    .any(|f| f.role == Some(*role) && !unopened.contains(&f.id))
+            })
     } else {
         false
     };
+    // These three have every Gmail Message, so a closed label has nothing more to say.
+    let all_read = unopened.is_empty() || (labels_over_imap && !partial_gmail);
     let mut removed = false;
     for remote_id in remote_ids.iter().filter(|id| !pending.contains(*id)) {
+        let known = if all_read {
+            Vec::new()
+        } else {
+            server_folders(s, account, remote_id)?
+        };
+        let kept: Vec<FolderId> = known
+            .iter()
+            .filter(|f| unopened.contains(f))
+            .copied()
+            .collect();
+        if !kept.is_empty() && kept == known {
+            continue;
+        }
         // Gmail can hide mailboxes from IMAP. A scan of the visible mailboxes can
         // clear those memberships, but cannot prove that the message was deleted.
-        let result = if partial_gmail {
-            s.store.set_message_folders(account, remote_id, &[])
+        let result = if partial_gmail || !kept.is_empty() {
+            s.store.set_message_folders(account, remote_id, &kept)
         } else {
             s.store.delete_message(account, remote_id)
         };
-        match result {
-            Ok(()) => removed = true,
-            Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        removed |= in_store(result)?;
     }
     Ok(removed)
 }

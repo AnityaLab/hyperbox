@@ -626,6 +626,7 @@ impl Engine {
             sync_works: std::sync::atomic::AtomicBool::new(true),
             jobs_wait_for_sync: Default::default(),
             jobs_wait_for_keyring: Default::default(),
+            unopened: Default::default(),
         });
         let running = Arc::clone(&worker);
         let task = self.inner.runtime.spawn(async move {
