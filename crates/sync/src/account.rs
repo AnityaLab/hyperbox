@@ -1,7 +1,7 @@
 //! One Account's loop. Each round sends the Outbox Messages that are due, then the queued
-//! jobs, then (when a sync is due) asks the source what the server offers (`connect`) and
-//! syncs, then loads a page of older mail when the app asked; a long sync stops between pages
-//! for new local work (`syncing.rs`). A round stops at the
+//! jobs, in slices (`local_work`), then (when a sync is due) asks the source what the server
+//! offers (`connect`) and syncs, then loads a page of older mail when the app asked; a long
+//! sync stops between pages for one slice (`syncing.rs`). A round stops at the
 //! first error, and the error kind decides what happens next (contract `Error`). While the loop
 //! waits after a good round, it downloads the bodies of recent mail (`bodies.rs`). While the
 //! mail service is blocked (contract v14d), the loop only sends the Outbox until
@@ -31,6 +31,21 @@ use crate::{AccountState, Event, Service, SyncPhase};
 /// computer is suspended, wall time (the Outbox send times) does not.
 const MAX_SLEEP: Duration = Duration::from_secs(60);
 
+/// A slice starts no job after this many, or after this time. A send, a Folder that opens and a
+/// search on the server wait for the slice: the count keeps the wait short on a fast server, the
+/// time on a slow one.
+const SLICE_JOBS: usize = 20;
+const SLICE_TIME: Duration = Duration::from_secs(2);
+
+/// What a batch of local work knows from slice to slice.
+#[derive(Default)]
+pub(crate) struct Batch {
+    /// The last job ended with a server error of its own (`flush_queue`).
+    server_failed: bool,
+    /// A server draft did not go up: only the last slice tries the drafts again.
+    draft_failed: bool,
+}
+
 /// The last state of each running Account, for the app after a restart or a lagged receiver.
 pub type States = Arc<Mutex<HashMap<AccountId, AccountState>>>;
 
@@ -38,6 +53,9 @@ pub type States = Arc<Mutex<HashMap<AccountId, AccountState>>>;
 #[derive(Default)]
 pub struct Signals {
     pub phase: tokio::sync::watch::Sender<Option<SyncPhase>>,
+    /// One piece of mail work at a time: a slice of the local work, a page of a sync, a Folder
+    /// that opens or a search on the server. The first in the line is the next one, so whoever
+    /// has more to do asks again and never keeps it.
     pub page_gate: Arc<tokio::sync::Mutex<()>>,
     selected: tokio::sync::watch::Sender<Option<(String, Instant)>>,
     pub foreground_waiting: Notify,
@@ -403,14 +421,41 @@ impl Worker {
             .unwrap_or(self.poll)
     }
 
-    /// The Outbox Messages that are due, then the queued jobs.
-    pub(crate) async fn local_work(&self) -> Result<()> {
+    /// A batch of local work: the Outbox Messages that are due, then the queued jobs, in slices
+    /// until no job may go. A large change is many slices, and what the person does meanwhile
+    /// waits for one of them.
+    async fn local_work(&self) -> Result<()> {
+        let mut batch = Batch::default();
+        while self.slice(&mut batch).await? {}
+        Ok(())
+    }
+
+    /// One slice of the local work, a new Outbox Message first. `true` when it stopped at a
+    /// limit: more jobs can be ready.
+    pub(crate) async fn slice(&self, batch: &mut Batch) -> Result<bool> {
         self.signals.take_kick();
         let _guard = self.signals.page_gate.lock().await;
         self.send_due().await?;
         self.retire_drafts().await?;
-        self.flush_queue().await?;
-        self.flush_drafts().await
+        let more = self.flush_queue(batch).await?;
+        if more && batch.draft_failed {
+            return Ok(more);
+        }
+        match self.flush_drafts().await {
+            // Perhaps the server cannot take this one draft: the jobs that wait do not stop for
+            // it. When it is the connection, the next job says so.
+            Err(
+                e @ (Error::Offline(_)
+                | Error::Server {
+                    retry_after: None, ..
+                }),
+            ) if more => {
+                log::warn!("account {}: a server draft waits: {e}", self.account.0);
+                batch.draft_failed = true;
+            }
+            result => result?,
+        }
+        Ok(more)
     }
 
     /// The server drafts of other clients whose local editor was sent or discarded, when a stop
@@ -492,7 +537,9 @@ impl Worker {
         let _ = self.events.send(event);
     }
 
-    /// Sends the queued jobs that may go, in order (`jobs.rs`). What an error does:
+    /// Sends the queued jobs that may go, in order (`jobs.rs`), up to the limits of a slice:
+    /// `true` when it stopped at one. A job that waits for its time, is held or failed may not
+    /// go, so it never makes one more slice. What an error does:
     /// - offline, sign-in, blocked, or a server that asked to wait (`retry_after`): the
     ///   account waits, not the job. The batch stops here and the job keeps its count.
     /// - a local failure (the keyring did not give the sign-in): the server never saw the job,
@@ -500,25 +547,28 @@ impl Worker {
     /// - another server error while the account works: the job's own problem (one Message the
     ///   server cannot change). It counts, the job waits, and the batch goes on with the jobs of
     ///   other Messages; it is not the account's error, so a sync that works shows the account
-    ///   working. A second one in a row stops the batch as the server's error: the server fails
-    ///   as a whole, and the next jobs must not each spend a try on it.
+    ///   working. A second one in a row, also in the next slice, stops the batch as the server's
+    ///   error: the server fails as a whole, and the next jobs must not each spend a try on it.
     /// - a server error while the last sync did not work: perhaps the server's, as a whole. It
     ///   does not count, so an outage does not use up the jobs' tries, and the batch stops with
     ///   the error: the account waits. When the sync of the same round works, the round drops
     ///   this error (`round`), and the job's next error counts.
     /// - any other error: the job is dropped and reported.
-    async fn flush_queue(&self) -> Result<()> {
+    async fn flush_queue(&self, batch: &mut Batch) -> Result<bool> {
         let account = self.account;
         self.end_cut_jobs().await;
-        let mut server_failed = false;
-        loop {
+        let started = Instant::now();
+        for sent in 0..SLICE_JOBS {
+            if sent > 0 && started.elapsed() >= SLICE_TIME {
+                break;
+            }
             let now = self.clock.now_ms();
             let Some(queued) = self
                 .db
                 .call(move |s| s.queue.claim_job(account, now))
                 .await?
             else {
-                return Ok(());
+                return Ok(false);
             };
             let result = match &queued.job {
                 Job::Apply(action) => self.source.apply(action).await,
@@ -533,7 +583,7 @@ impl Worker {
             let sync_works = self.sync_works.load(Ordering::SeqCst);
             match result {
                 Ok(applied) => {
-                    server_failed = false;
+                    batch.server_failed = false;
                     let ended = self
                         .db
                         .call(move |s| after_apply(s, account, queued, applied))
@@ -558,7 +608,7 @@ impl Worker {
                             error: error.clone(),
                         });
                     }
-                    if std::mem::replace(&mut server_failed, true) {
+                    if std::mem::replace(&mut batch.server_failed, true) {
                         return Err(error);
                     }
                 }
@@ -600,7 +650,7 @@ impl Worker {
                     return Err(e);
                 }
                 Err(error) => {
-                    server_failed = false;
+                    batch.server_failed = false;
                     log::warn!("account {}: action failed: {error}", account.0);
                     self.emit(Event::ActionFailed { account, error });
                     let reconcile = self
@@ -621,6 +671,7 @@ impl Worker {
                 }
             }
         }
+        Ok(true)
     }
 }
 
@@ -635,7 +686,7 @@ impl Worker {
         }
     }
 
-    /// The jobs that are `sending` before a batch, when nothing is on its way: saves the end of the
+    /// The jobs that are `sending` before a slice, when nothing is on its way: saves the end of the
     /// ones that the server took, and counts the others. An error here stops no other job.
     async fn end_cut_jobs(&self) {
         let account = self.account;
