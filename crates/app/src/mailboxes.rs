@@ -353,11 +353,7 @@ mod tests {
         let inbox = store
             .set_folders(
                 account.id,
-                &[RemoteFolder::new(
-                    "INBOX",
-                    "Inbox",
-                    Some(FolderRole::Inbox),
-                )],
+                &[RemoteFolder::new("INBOX", "Inbox", Some(FolderRole::Inbox))],
             )
             .unwrap()[0]
             .id;
@@ -405,7 +401,10 @@ mod tests {
             .collect();
         assert_eq!(
             own,
-            [json!(["Work", "Work", 0]), json!(["Clients", "Work/Clients", 1])]
+            [
+                json!(["Work", "Work", 0]),
+                json!(["Clients", "Work/Clients", 1])
+            ]
         );
     }
 

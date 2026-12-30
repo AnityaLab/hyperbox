@@ -529,7 +529,10 @@ mod tests {
             placed(5, "Bills", Some(2)),
         ];
         assert_eq!(
-            own(&folders).into_iter().map(|(l, _)| l).collect::<Vec<_>>(),
+            own(&folders)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>(),
             ["Zoo", "Bills", "Item 2", "Item 10", "Alpha"]
         );
     }

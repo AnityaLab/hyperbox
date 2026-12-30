@@ -184,8 +184,8 @@ pub fn move_thread(
         ));
     }
     let is_in = |own: &[&Folder], folder: &Folder| own.iter().any(|f| f.id == folder.id);
-    let from =
-        from.filter(|f| !server_fills(f, no_folder) && mail.iter().any(|(_, own, _)| is_in(own, f)));
+    let from = from
+        .filter(|f| !server_fills(f, no_folder) && mail.iter().any(|(_, own, _)| is_in(own, f)));
     let first = mail.iter().map(|(.., place)| *place).min();
 
     let (mut steps, mut moved) = (Vec::new(), Vec::new());

@@ -10,8 +10,7 @@ use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{FlagChanges, Flags, FolderRole};
 use hyperbox_core::contract::source::{
     Action, Applied, Change, FolderRights, MailSource, MailSubmission, RemoteFolder, RemoteSummary,
-    SentCopy,
-    SyncCursor,
+    SentCopy, SyncCursor,
 };
 use hyperbox_gmail::GmailSource;
 use serde_json::{Value, json};

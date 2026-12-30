@@ -433,10 +433,9 @@ mod tests {
             message(lina, vec![], vec![FolderId(2)]),
             MessageBody::default(),
         )];
-        assert_eq!(
-            reader(&thread, &account(), &folders, &[&account().address]).folders,
-            ["Travel/2026"]
-        );
+        let view = reader(&thread, &account(), &folders, &[&account().address]);
+        assert_eq!(view.folders, ["Travel/2026"]);
+        assert_eq!(view.messages[0].folders, ["Travel/2026"]);
     }
 
     #[test]
