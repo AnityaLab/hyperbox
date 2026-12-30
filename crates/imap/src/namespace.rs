@@ -135,11 +135,7 @@ mod tests {
     /// Which of `paths` are not the person's own, by the answer `classes`.
     fn of_others<'a>(classes: &str, paths: &[&'a str]) -> Vec<&'a str> {
         let namespaces = parse(classes).unwrap();
-        let folder = |path: &str| RemoteFolder {
-            remote_id: path.into(),
-            name: path.into(),
-            role: None,
-        };
+        let folder = |path: &str| RemoteFolder::new(path, path, None);
         let others = paths.iter().filter(|p| !namespaces.own(&folder(p)));
         others.copied().collect()
     }
@@ -215,11 +211,7 @@ mod tests {
     #[test]
     fn a_mailbox_in_no_namespace_is_own_by_its_role() {
         let namespaces = parse(r#"(("INBOX." ".")) NIL (("shared." "."))"#).unwrap();
-        let folder = |role| RemoteFolder {
-            remote_id: "Sent".into(),
-            name: "Sent".into(),
-            role,
-        };
+        let folder = |role| RemoteFolder::new("Sent", "Sent", role);
         assert!(namespaces.own(&folder(Some(FolderRole::Sent))));
         assert!(!namespaces.own(&folder(None)));
         assert!(Namespaces::default().own(&folder(None)));
@@ -228,11 +220,7 @@ mod tests {
     #[test]
     fn a_role_does_not_make_a_shared_mailbox_an_own_one() {
         let namespaces = parse(r#"(("" "/")) (("Other/" "/")) NIL"#).unwrap();
-        let sent_of_ann = RemoteFolder {
-            remote_id: "Other/ann/Sent".into(),
-            name: "Sent".into(),
-            role: Some(FolderRole::Sent),
-        };
+        let sent_of_ann = RemoteFolder::new("Other/ann/Sent", "Sent", Some(FolderRole::Sent));
         assert!(!namespaces.own(&sent_of_ann));
     }
 

@@ -12,7 +12,8 @@ use hyperbox_core::contract::model::{
     MessageMeta, ProfileId, SubmitBackend,
 };
 use hyperbox_core::contract::source::{
-    Action, Applied, MailSource, MailSubmission, RemoteMessage, SentCopy, SyncCursor,
+    Action, Applied, FolderRights, MailSource, MailSubmission, RemoteFolder, RemoteMessage,
+    SentCopy, SyncCursor,
 };
 use hyperbox_core::demo::demo;
 use hyperbox_core::mail::ThreadSummary;
@@ -57,7 +58,7 @@ fn demo_accounts_are_typed_gmail_records() {
         assert_eq!(account.submit.backend, SubmitBackend::GmailRest);
         assert_eq!(account.submit.credential, mail);
         assert_eq!(account.calendar, None);
-        assert!(account.semantics.labels);
+        assert!(account.semantics.many_folders && account.semantics.no_folder);
         assert_eq!(account.semantics.archive, ArchiveMode::RemoveInbox);
     }
 }
@@ -86,12 +87,30 @@ fn folders_are_gmail_like() {
             ("CATEGORY_FORUMS", "Forums", None),
             ("Label_2", "Legal", None),
             ("Label_3", "Receipts", None),
-            ("Label_4", "Travel/2026", None),
+            ("Label_4", "2026", None),
         ]
     );
+    for f in &folders {
+        let user = f.remote_id.starts_with("Label_");
+        let rights = FolderRights {
+            add_mail: !["SENT", "DRAFT"].contains(&f.remote_id.as_str()),
+            remove_mail: true,
+            add_folder: user,
+            rename: user,
+            delete: user,
+        };
+        assert_eq!(f.rights, rights, "{}", f.name);
+    }
     // Only the first demo Account has Gmail's categories.
     let work = block_on(DemoSource::new(3).folders()).unwrap();
     assert!(work.iter().all(|f| !f.remote_id.starts_with("CATEGORY_")));
+
+    let nested = |folders: Vec<RemoteFolder>| -> Vec<(String, String)> {
+        let inside = folders.into_iter();
+        inside.filter_map(|f| Some((f.name, f.parent?))).collect()
+    };
+    assert_eq!(nested(folders), [("2026".into(), "Label_1".into())]);
+    assert_eq!(nested(work), [("North".into(), "Label_2".into())]);
 }
 
 /// A demo thread as the source serves it: the row and its Messages, oldest first.

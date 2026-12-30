@@ -539,7 +539,7 @@ impl Session {
             })
             .collect();
         if self.gmail() {
-            let folders = crate::folders::server_folders(listed);
+            let folders = crate::folders::gmail_folders(listed);
             self.gmail_folders = Some(folders.clone());
             Ok(folders)
         } else {

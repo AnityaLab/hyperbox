@@ -164,11 +164,11 @@ pub fn move_thread(
     let t = load(s.store.as_ref(), thread)?;
     let to = t.folder(to)?;
     let from = from.map(|id| t.folder(id)).transpose()?;
-    let labels = t.account.semantics.labels;
-    let many = labels || matches!(t.account.mail.backend, MailBackend::Jmap { .. });
+    let many = t.account.semantics.many_folders;
+    let no_folder = t.account.semantics.no_folder;
     // Fastmail shows a deleted Message in each folder that it keeps, so it keeps none, as in
     // `Action::Trash`. A Gmail Message keeps its labels: "Not spam" must find them again.
-    let alone = many && !labels && holds_deleted(to);
+    let alone = many && !no_folder && holds_deleted(to);
 
     let mail: Vec<_> = t
         .messages
@@ -184,8 +184,8 @@ pub fn move_thread(
         ));
     }
     let is_in = |own: &[&Folder], folder: &Folder| own.iter().any(|f| f.id == folder.id);
-    let from =
-        from.filter(|f| !server_fills(f, labels) && mail.iter().any(|(_, own, _)| is_in(own, f)));
+    let from = from
+        .filter(|f| !server_fills(f, no_folder) && mail.iter().any(|(_, own, _)| is_in(own, f)));
     let first = mail.iter().map(|(.., place)| *place).min();
 
     let (mut steps, mut moved) = (Vec::new(), Vec::new());
@@ -250,7 +250,7 @@ pub fn move_back(s: &mut State, to: FolderId, messages: &[Moved]) -> Result<Chan
             continue;
         }
         let step = step(meta, &back, &taken);
-        if step.1.is_empty() && !account.semantics.labels {
+        if step.1.is_empty() && !account.semantics.no_folder {
             return Err(Error::Rejected(
                 "The folder that the message left is gone. Move the message to another folder."
                     .into(),
@@ -323,17 +323,17 @@ pub fn restore(s: &mut State, messages: &[(MessageId, Vec<FolderId>)]) -> Result
     let mut steps = Vec::new();
     for (meta, (_, folders)) in found.iter().filter(|(m, _)| in_trash(m)) {
         let back: Vec<&Folder> = all.iter().filter(|f| folders.contains(&f.id)).collect();
-        let labels = account.semantics.labels;
+        let no_folder = account.semantics.no_folder;
         let mut add: Vec<&Folder> = back
             .iter()
             .copied()
-            .filter(|f| !server_fills(f, labels))
+            .filter(|f| !server_fills(f, no_folder))
             .collect();
-        if add.is_empty() && !labels {
+        if add.is_empty() && !no_folder {
             // Only in a virtual mailbox: the server still needs a target.
             add.clone_from(&back);
         }
-        if add.is_empty() && !labels {
+        if add.is_empty() && !no_folder {
             return Err(Error::Rejected(
                 "The folder of the deleted message is gone. Move the message from Trash.".into(),
             ));
@@ -349,12 +349,12 @@ pub fn restore(s: &mut State, messages: &[(MessageId, Vec<FolderId>)]) -> Result
 }
 
 /// Folders that the server fills itself, so a move must not name them: Gmail's Sent, Drafts and
-/// All Mail labels, and the virtual mailboxes of an IMAP server.
-fn server_fills(folder: &Folder, labels: bool) -> bool {
+/// All Mail labels (`no_folder`), and the virtual mailboxes of an IMAP server.
+fn server_fills(folder: &Folder, no_folder: bool) -> bool {
     match folder.role {
         Some(FolderRole::All) => true,
-        Some(FolderRole::Sent | FolderRole::Drafts) => labels,
-        Some(FolderRole::Starred | FolderRole::Important) => !labels,
+        Some(FolderRole::Sent | FolderRole::Drafts) => no_folder,
+        Some(FolderRole::Starred | FolderRole::Important) => !no_folder,
         _ => false,
     }
 }
@@ -384,7 +384,7 @@ fn folder_change<'a>(
             continue;
         }
         let step = step(m, if add_always { add } else { &added }, &removed);
-        if step.1.is_empty() && !t.account.semantics.labels {
+        if step.1.is_empty() && !t.account.semantics.no_folder {
             return Err(Error::Rejected(
                 "An IMAP message must stay in a folder. Choose a folder to move it to.".into(),
             ));

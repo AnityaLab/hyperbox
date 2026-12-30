@@ -36,6 +36,7 @@ use hyperbox_core::contract::model::{
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::folder_path::Paths;
 use hyperbox_demo::{DEMO_NOW, DemoSource, demo_accounts};
 use hyperbox_imap::ImapSettings;
 use hyperbox_store::SqliteStore;
@@ -828,7 +829,7 @@ impl Service {
                     })?;
                 Some(archive::Choice {
                     id: folder.remote_id.clone(),
-                    name: folder.name.clone(),
+                    name: Paths::new(&folders).of(folder),
                 })
             }
         };
@@ -836,7 +837,7 @@ impl Service {
         self.save_accounts(vec![account]).await
     }
 
-    /// The facts of the "Archive folder" choice, as JSON: `automatic` (the name of the Folder
+    /// The facts of the "Archive folder" choice, as JSON: `automatic` (the path of the Folder
     /// Hyperbox finds, or empty), `chosen` (`{ id, name }`, or null for Automatic), `gone` (the
     /// chosen one is not on the server) and `folders` (`[{ id, name }]`, the ones a person may
     /// choose, A to Z).
@@ -847,15 +848,20 @@ impl Service {
         let folders = self.read(move |store| store.folders(id)).await?;
         let chosen = archive::choice(&account.settings);
         let gone = archive::target(&account.settings, &folders) == archive::Target::ChosenGone;
-        let mut choices: Vec<_> = folders.iter().filter(|f| archive::can_choose(f)).collect();
-        choices.sort_by_cached_key(|f| (f.name.to_lowercase(), f.remote_id.clone()));
+        let paths = Paths::new(&folders);
+        let mut choices: Vec<_> = folders
+            .iter()
+            .filter(|f| archive::can_choose(f))
+            .map(|f| (paths.of(f), &f.remote_id))
+            .collect();
+        choices.sort_by_cached_key(|(path, id)| (path.to_lowercase(), *id));
         Ok(serde_json::json!({
-            "automatic": archive::automatic(&folders).map_or("", |f| f.name.as_str()),
+            "automatic": archive::automatic(&folders).map_or_else(String::new, |f| paths.of(f)),
             "chosen": chosen.map(|c| serde_json::json!({ "id": c.id, "name": c.name })),
             "gone": gone,
             "folders": choices
                 .iter()
-                .map(|f| serde_json::json!({ "id": f.remote_id, "name": f.name }))
+                .map(|(path, id)| serde_json::json!({ "id": id, "name": path }))
                 .collect::<Vec<_>>(),
         }))
     }
@@ -1266,6 +1272,11 @@ fn new_account(
     (mail, submit): (ServiceConfig<MailBackend>, ServiceConfig<SubmitBackend>),
     calendar: Option<&NewCalendar>,
 ) -> Account {
+    let semantics = MailSemantics {
+        // JMAP keeps a message in every folder it is put in (RFC 8621).
+        many_folders: matches!(mail.backend, MailBackend::Jmap { .. }),
+        ..MailSemantics::folders()
+    };
     Account {
         id: AccountId(0),
         address,
@@ -1276,7 +1287,7 @@ fn new_account(
         mail,
         submit,
         calendar: calendar.map(NewCalendar::config),
-        semantics: MailSemantics::folders(),
+        semantics,
         settings: serde_json::json!({}),
     }
 }
@@ -1410,6 +1421,29 @@ pub(crate) mod tests {
         assert_eq!(free_tone(&all), 2);
     }
 
+    #[test]
+    fn only_jmap_of_the_password_accounts_keeps_mail_in_many_folders() {
+        let many = |backend| {
+            let account = new_account(
+                "me@example.com".into(),
+                "Me".into(),
+                1,
+                ProfileId::Generic,
+                (
+                    ServiceConfig::new(backend, CredentialRef::Password),
+                    ServiceConfig::new(SubmitBackend::Jmap, CredentialRef::Password),
+                ),
+                None,
+            );
+            assert!(!account.semantics.no_folder);
+            account.semantics.many_folders
+        };
+        assert!(many(MailBackend::Jmap {
+            session: "https://api.example.com/session".into(),
+        }));
+        assert!(!many(MailBackend::Graph));
+    }
+
     /// The "Archive folder" choice: the list leaves out the Folders with another job, a choice
     /// saves next to the other settings, Automatic removes it, and a Folder that is not on the
     /// server or has another job (the Inbox) is refused with nothing saved.
@@ -1430,7 +1464,9 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|f| f["name"].as_str())
             .collect();
-        assert!(names.contains(&"Travel"), "{names:?}");
+        for own in ["Travel", "Travel/2026"] {
+            assert!(names.contains(&own), "{own} is not in {names:?}");
+        }
         for other in [
             "Inbox",
             "Sent",

@@ -788,11 +788,7 @@ impl MailSubmission for Fake {
 }
 
 pub fn folder(remote_id: &str, name: &str, role: Option<FolderRole>) -> RemoteFolder {
-    RemoteFolder {
-        remote_id: remote_id.into(),
-        name: name.into(),
-        role,
-    }
+    RemoteFolder::new(remote_id, name, role)
 }
 
 pub fn gmail_folders() -> Vec<RemoteFolder> {
