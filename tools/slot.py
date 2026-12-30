@@ -9,11 +9,12 @@ cargo and sccache reuse almost everything and a new task builds in about the tim
     python3 tools/slot.py warm                  # build origin/main in every free slot, lowest priority
     python3 tools/slot.py list
 
-A claim is written to the slot's git dir. A slot is free when no process uses it, it has no
-uncommitted work, and its claimed branch has commits that are all in origin/main. Nothing is
-deleted: `git switch` refuses if work is left.
+A slot is free when no process uses it, it has no uncommitted work, and its branch has commits of
+its own that are all in origin/main, or it has no branch. To give back a slot without commits, run
+`git switch --detach` in it. Nothing is deleted: `git switch` refuses if work is left.
 """
 
+import fcntl
 import os
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ from pathlib import Path
 SLOTS = 4  # at most 2 cargo-heavy agents run at once; reviewers take the other slots
 
 sys.path.insert(0, str(Path(__file__).parent))
-from disk_clean import busy_paths, git, is_busy  # noqa: E402
+from disk_clean import LOW_DISK, busy_paths, gb, git, is_busy  # noqa: E402
 from hb import match_qt  # noqa: E402
 
 
@@ -33,6 +34,18 @@ def repo_root():
 
 def slot_paths(repo):
     return [repo / ".claude" / "worktrees" / f"slot-{n}" for n in range(1, SLOTS + 1)]
+
+
+def lock(repo):
+    """Held from a look at the slots to the switch, so two claims at once never get the same slot."""
+    f = open(repo / ".git" / "hb-slots.lock", "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def fetch(repo):
+    if git("fetch", "-q", "origin", cwd=repo).returncode != 0:
+        sys.exit("git fetch failed; cannot tell which slots are free")
 
 
 def claim_file(path):
@@ -46,53 +59,55 @@ def state(path, busy):
         return "in use"
     if git("status", "--porcelain", cwd=path).stdout:
         return "uncommitted work"
+    if git("merge-base", "--is-ancestor", "HEAD", "origin/main", cwd=path).returncode != 0:
+        return "work not merged"
+    # A new task looks merged too, also after it takes a newer main. Pull requests merge with a merge
+    # commit, so only a branch without a commit of its own has its tip on main's first-parent line.
+    branch = git("branch", "--show-current", cwd=path).stdout.strip()
     head = git("rev-parse", "HEAD", cwd=path).stdout.strip()
-    claim = claim_file(path)
-    base = claim.read_text().split()[1] if claim.exists() else None
-    if head == base:
-        return "claimed, no commits"  # a new task looks merged too; it is not free
-    if git("merge-base", "--is-ancestor", "HEAD", "origin/main", cwd=path).returncode == 0:
-        return "free"
-    return "work not merged"
+    if branch and head in git("rev-list", "--first-parent", "origin/main", cwd=path).stdout.split():
+        return "claimed, no commits"
+    return "free"
 
 
 def main():
     repo = repo_root()
-    if git("fetch", "-q", "origin", cwd=repo).returncode != 0:
-        sys.exit("git fetch failed; cannot tell which slots are free")
-    busy = busy_paths()
-    if sys.argv[1:2] == ["list"]:
-        for p in slot_paths(repo):
-            branch = git("branch", "--show-current", cwd=p).stdout.strip() if p.exists() else ""
-            print(f"{p.name}  {state(p, busy):18} {branch}")
-        return
     if sys.argv[1:2] == ["warm"]:
-        warm(repo, busy)
+        warm(repo)
         return
-    if len(sys.argv) != 3 or sys.argv[1] not in ("claim", "join"):
-        sys.exit(__doc__)
-    branch = sys.argv[2]
-    if sys.argv[1] == "join":
+    with lock(repo):
+        fetch(repo)
+        busy = busy_paths()
+        if sys.argv[1:2] == ["list"]:
+            for p in slot_paths(repo):
+                branch = git("branch", "--show-current", cwd=p).stdout.strip() if p.exists() else ""
+                print(f"{p.name}  {state(p, busy):18} {branch}")
+            return
+        if len(sys.argv) != 3 or sys.argv[1] not in ("claim", "join"):
+            sys.exit(__doc__)
+        branch = sys.argv[2]
+        if sys.argv[1] == "join":
+            for p in slot_paths(repo):
+                if p.exists() and git("branch", "--show-current", cwd=p).stdout.strip() == branch:
+                    print(p)
+                    return
+            sys.exit(f"no slot holds {branch}")
         for p in slot_paths(repo):
-            if p.exists() and git("branch", "--show-current", cwd=p).stdout.strip() == branch:
-                print(p)
-                return
-        sys.exit(f"no slot holds {branch}")
-    for p in slot_paths(repo):
-        s = state(p, busy)
-        if s == "free (new)":
-            r = git("worktree", "add", "-b", branch, str(p), "origin/main", cwd=repo)
-        elif s.startswith("free"):
-            r = git("switch", "-c", branch, "origin/main", cwd=p)
-        else:
-            continue
-        if r.returncode != 0:
-            sys.exit(r.stderr.strip())
-        copy_env(repo, p)
-        claim_file(p).write_text(f"{branch} {git('rev-parse', 'HEAD', cwd=p).stdout.strip()}\n")
-        print(p)
-        return
-    sys.exit("no free slot; use a normal worktree (it builds cold) or wait")
+            s = state(p, busy)
+            if s == "free (new)":
+                r = git("worktree", "add", "-b", branch, str(p), "origin/main", cwd=repo)
+            elif s.startswith("free"):
+                r = git("switch", "-c", branch, "origin/main", cwd=p)
+            else:
+                continue
+            if r.returncode != 0:
+                sys.exit(r.stderr.strip())
+            copy_env(repo, p)
+            # Copies of this tool on branches of an older main still look for it.
+            claim_file(p).write_text(f"{branch} {git('rev-parse', 'HEAD', cwd=p).stdout.strip()}\n")
+            print(p)
+            return
+        sys.exit("no free slot; use a normal worktree (it builds cold) or wait")
 
 
 def copy_env(repo, slot):
@@ -103,18 +118,31 @@ def copy_env(repo, slot):
         shutil.copy2(env, copy)
 
 
-def warm(repo, busy):
+def low_disk(repo):
+    free = shutil.disk_usage(repo).free
+    if free < LOW_DISK:
+        print(f"stopped: {gb(free)} free, less than {gb(LOW_DISK)}; run python3 tools/disk_clean.py --apply")
+    return free < LOW_DISK
+
+
+def warm(repo):
     """After a merge: each free slot moves to origin/main and builds the app and capture tool, so
-    the next agent starts warm. A slot that is building counts as in use, so claim skips it."""
+    the next agent starts warm. A slot that is building counts as in use, so claim skips it. It stops
+    before it fills the disk."""
+    with lock(repo):
+        fetch(repo)
     for p in slot_paths(repo):
-        s = state(p, busy)
-        if s == "free (new)":
-            r = git("worktree", "add", "--detach", str(p), "origin/main", cwd=repo)
-        elif s.startswith("free"):
-            r = git("switch", "--detach", "origin/main", cwd=p)
-        else:
-            print(f"{p.name}: {s}, not warmed")
-            continue
+        if low_disk(repo):
+            return
+        with lock(repo):
+            s = state(p, busy_paths())
+            if s == "free (new)":
+                r = git("worktree", "add", "--detach", str(p), "origin/main", cwd=repo)
+            elif s.startswith("free"):
+                r = git("switch", "--detach", "origin/main", cwd=p)
+            else:
+                print(f"{p.name}: {s}, not warmed")
+                continue
         if r.returncode != 0:
             print(f"{p.name}: {r.stderr.strip()}")
             continue
@@ -126,7 +154,8 @@ def warm(repo, busy):
             code = subprocess.run(["nice", "-n", "19", "cargo", *args, "-p", "hyperbox"], cwd=p, env=env).returncode
             print(f"{p.name}: warm {args[0]} {'done' if code == 0 else 'failed'}")
     # The PR review worktree (tools/pr.py) too, so the next PR that changes only QML needs no build.
-    subprocess.run([sys.executable, Path(__file__).with_name("pr.py"), "warm"])
+    if not low_disk(repo):
+        subprocess.run([sys.executable, Path(__file__).with_name("pr.py"), "warm"])
 
 
 if __name__ == "__main__":
