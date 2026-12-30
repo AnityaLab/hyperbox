@@ -314,15 +314,17 @@ async fn one_message_leaves_at_a_time_in_order() {
 
 #[tokio::test(start_paused = true)]
 async fn an_account_removed_during_a_send_sends_nothing_more() {
-    let (t, submit) = two_servers().await;
+    let (mut t, submit) = two_servers().await;
     submit.script().send_delay = Some(20 * SECOND);
     send_now(&t, "First").await;
     send_now(&t, "Second").await;
     run_for(5).await;
     let removed = t.engine.remove_account(t.account).await.unwrap();
     assert_eq!(removed.drafts.len(), 2);
+    t.events();
     run_for(3600).await;
     assert_eq!(submit.calls("send").len(), 1);
+    assert_eq!(t.events(), [], "no lane runs for it");
 }
 
 /// A sync page brings the server's copy before the submission said that the Message left.
