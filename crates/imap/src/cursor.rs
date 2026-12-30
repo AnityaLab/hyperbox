@@ -92,6 +92,9 @@ pub(crate) struct FolderState {
     pub(crate) checked: Option<u64>,
     /// Every copy the source has reported, Messages and aliases, with its own flags.
     pub(crate) known: BTreeMap<u32, Flags>,
+    /// Known copies with `\Deleted`: another app took them out of the mailbox and expunges
+    /// them later (see [`State::paths`]). Always empty for Gmail.
+    pub(crate) marked: BTreeSet<u32>,
     pub(crate) gmail_ids: BTreeMap<u32, u64>,
     /// Hash of the Message-ID of a known copy, by UID. `None` means the UID was checked and
     /// has none (or is gone), so a partial backfill does not fetch it again. Absent means not
@@ -165,6 +168,9 @@ impl State {
                     .unwrap_or_default(),
                 id_retry: f.id_retry,
                 known,
+                marked: UidSet::parse(&f.marked)
+                    .map(|set| set.iter().collect())
+                    .unwrap_or_default(),
                 aliases,
                 stored_ids: f.stored_ids,
             });
@@ -208,6 +214,7 @@ impl State {
                     id_after: f.id_after,
                     id_defer: f.id_defer.iter().copied().collect::<UidSet>().to_string(),
                     id_retry: f.id_retry,
+                    marked: f.marked.iter().copied().collect::<UidSet>().to_string(),
                     flags: groups
                         .into_iter()
                         .map(|(m, uids)| (m, uids.into_iter().collect::<UidSet>().to_string()))
@@ -296,6 +303,7 @@ impl State {
             exists: None,
             checked: None,
             known: BTreeMap::new(),
+            marked: BTreeSet::new(),
             gmail_ids: BTreeMap::new(),
             message_ids: BTreeMap::new(),
             ids_indexed: true,
@@ -383,18 +391,24 @@ impl State {
         remote_id_of(path, uidvalidity, loc.uid)
     }
 
-    /// The mailboxes that hold the Message: its own, then those of its aliases.
+    /// The mailboxes that hold the Message: its own, then those of its aliases. A copy that
+    /// waits for its expunge counts only when each copy does: the Message still exists.
     pub(crate) fn paths(&self, canonical: Loc) -> Vec<String> {
         let canonical = self.canonical(canonical);
-        let mut paths: Vec<String> = Vec::new();
+        let (mut kept, mut marked): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         for loc in std::iter::once(canonical).chain(self.aliases_of(canonical)) {
-            if let Some(f) = self.folder(loc.folder)
-                && !paths.contains(&f.path)
-            {
-                paths.push(f.path.clone());
+            if let Some(f) = self.folder(loc.folder) {
+                let paths = if f.marked.contains(&loc.uid) {
+                    &mut marked
+                } else {
+                    &mut kept
+                };
+                if !paths.contains(&f.path) {
+                    paths.push(f.path.clone());
+                }
             }
         }
-        paths
+        if kept.is_empty() { marked } else { kept }
     }
 
     /// Records a copy; `alias_of` names the Message's own copy when this is an alias.
@@ -424,9 +438,21 @@ impl State {
         }
     }
 
+    /// Records whether a known copy waits for its expunge.
+    pub(crate) fn set_marked(&mut self, loc: Loc, marked: bool) {
+        if let Some(f) = self.folder_mut(loc.folder) {
+            if marked {
+                f.marked.insert(loc.uid);
+            } else {
+                f.marked.remove(&loc.uid);
+            }
+        }
+    }
+
     pub(crate) fn remove(&mut self, loc: Loc) {
         if let Some(f) = self.folder_mut(loc.folder) {
             f.known.remove(&loc.uid);
+            f.marked.remove(&loc.uid);
             f.gmail_ids.remove(&loc.uid);
             f.message_ids.remove(&loc.uid);
             f.aliases.remove(&loc.uid);
@@ -975,6 +1001,8 @@ struct WireFolder {
     id_defer: String,
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     id_retry: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    marked: String,
     flags: BTreeMap<u8, String>,
     aliases: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

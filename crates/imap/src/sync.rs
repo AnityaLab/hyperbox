@@ -489,6 +489,7 @@ pub(crate) async fn folder_page(
         } else if state.is_known(loc) {
             if let Some(flags) = fetched.flags {
                 state.set_flags(loc, flags);
+                state.set_marked(loc, fetched.marked);
             }
             // A full header, not the flag-only refresh, can be the first time this copy's
             // Message-ID is known. Merge a temporary duplicate into the older Message.
@@ -652,6 +653,7 @@ async fn refresh_cached_head(
             if loc == canonical {
                 run.flagged.insert(canonical);
             }
+            state.set_marked(loc, fetched.marked);
         }
         state.set_flags(loc, flags);
         reused.insert(loc);
@@ -826,6 +828,8 @@ struct Found {
     /// UIDs given out since the last sync that are gone already.
     given_gone: Vec<u32>,
     flags: Vec<(u32, Flags)>,
+    /// Known copies that got or lost `\Deleted`.
+    marks: Vec<(u32, bool)>,
     /// Its `id` counts after [`Self::apply`].
     scan: Scan,
 }
@@ -860,6 +864,10 @@ impl Found {
                 run.flagged.insert(loc(uid));
             }
         }
+        for (uid, marked) in self.marks {
+            state.set_marked(loc(uid), marked);
+            run.moved.insert(state.canonical(loc(uid)));
+        }
         Scan { id, ..self.scan }
     }
 }
@@ -887,6 +895,7 @@ async fn scan(
         vanished: BTreeSet::new(),
         given_gone: Vec::new(),
         flags: Vec::new(),
+        marks: Vec::new(),
         scan,
     };
     let mut check_examine = false;
@@ -928,6 +937,7 @@ async fn scan(
     // A mailbox seen for the first time starts like `State::add_folder`.
     let nothing = BTreeMap::new();
     let known = folder.map_or(&nothing, |f| &f.known);
+    let marked = |uid| folder.is_some_and(|f| f.marked.contains(&uid));
     let uidnext = folder.map_or(mailbox.uidnext, |f| f.uidnext);
     let modseq = folder.map_or(mailbox.highest_modseq.unwrap_or(0), |f| f.modseq);
     let mut below = folder.map_or(below_for(mailbox.uidnext), |f| f.below);
@@ -945,6 +955,7 @@ async fn scan(
         vanished: BTreeSet::new(),
         given_gone: Vec::new(),
         flags: Vec::new(),
+        marks: Vec::new(),
         scan: Scan {
             id: 0,
             mailbox,
@@ -1041,8 +1052,14 @@ async fn scan(
             continue;
         };
         match known.get(&fetched.uid) {
-            Some(&old) if old != flags => found.flags.push((fetched.uid, flags)),
-            Some(_) => {}
+            Some(&old) => {
+                if old != flags {
+                    found.flags.push((fetched.uid, flags));
+                }
+                if !session.gmail() && fetched.marked != marked(fetched.uid) {
+                    found.marks.push((fetched.uid, fetched.marked));
+                }
+            }
             None => {
                 new_above.insert(fetched.uid);
             }
@@ -1386,6 +1403,7 @@ async fn item_by_item(session: &mut Session, uid: u32, gmail: bool) -> Result<Fe
         for part in answer.messages {
             message.header = message.header.or(part.header);
             message.flags = message.flags.or(part.flags);
+            message.marked |= part.marked;
             message.internal_date = message.internal_date.or(part.internal_date);
             message.size = message.size.or(part.size);
             message.gmail_id = message.gmail_id.or(part.gmail_id);
@@ -1416,6 +1434,9 @@ async fn save_promoted(
                 state.rename(loc);
                 if let Some(flags) = fetched.flags {
                     state.set_flags(loc, flags);
+                    if !session.gmail() {
+                        state.set_marked(loc, fetched.marked);
+                    }
                 }
                 if !session.gmail() {
                     record_message_id(state, run, loc, fetched.header.as_deref());
@@ -1513,15 +1534,18 @@ async fn join_copies(
     }
     for (i, (loc, fetched)) in picked.into_iter().enumerate() {
         let flags = fetched.flags.unwrap_or_default();
+        let marked = fetched.marked;
         match alias_of.get(&i) {
             Some(&canonical) => {
                 state.add(loc, flags, Some(canonical));
+                state.set_marked(loc, marked);
                 record_message_id(state, run, loc, fetched.header.as_deref());
                 run.moved.insert(state.canonical(canonical));
                 state.remember_folders(canonical);
             }
             None => {
                 state.add(loc, flags, None);
+                state.set_marked(loc, marked);
                 record_message_id(state, run, loc, fetched.header.as_deref());
                 run.new.push((loc, fetched));
             }
@@ -2104,6 +2128,8 @@ fn note_backfill_id(state: &mut State, run: &mut Run, folder: u32, fetched: &Fet
 pub(crate) struct Copy {
     pub(crate) uid: u32,
     pub(crate) message_id: String,
+    /// It waits for an expunge, so it does not keep the Message.
+    pub(crate) marked: bool,
 }
 
 /// Outcome of searching one mailbox for Message-ID copies.
@@ -2182,7 +2208,7 @@ async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<V
     let answer = session
         .uid_fetch(
             &set.to_string(),
-            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
             None,
             Budget::Listing,
         )
@@ -2196,6 +2222,7 @@ async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<V
             ids.contains(&message_id.as_str()).then_some(Copy {
                 uid: fetched.uid,
                 message_id,
+                marked: fetched.marked,
             })
         })
         .collect();

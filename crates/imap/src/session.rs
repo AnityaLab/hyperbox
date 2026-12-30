@@ -138,6 +138,8 @@ pub(crate) struct Listed {
 pub(crate) struct Fetched {
     pub(crate) uid: u32,
     pub(crate) flags: Option<Flags>,
+    /// `\Deleted`: the message waits for an expunge. Read together with `flags`.
+    pub(crate) marked: bool,
     pub(crate) internal_date: Option<i64>,
     pub(crate) size: Option<u32>,
     pub(crate) gmail_id: Option<u64>,
@@ -1530,7 +1532,10 @@ fn fetched(attributes: Vec<AttributeValue<'_>>) -> Option<Fetched> {
             AttributeValue::GmailLabels(labels) => {
                 f.gmail_labels = Some(labels.iter().map(|label| unquote(label)).collect());
             }
-            AttributeValue::Flags(list) => f.flags = Some(flags(&list)),
+            AttributeValue::Flags(list) => {
+                f.flags = Some(flags(&list));
+                f.marked = list.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"));
+            }
             AttributeValue::InternalDate(date) => f.internal_date = internal_date(&date),
             AttributeValue::Rfc822Size(size) => f.size = Some(size),
             AttributeValue::BodyStructure(s) => f.structure = Some(s.into_owned()),

@@ -399,6 +399,7 @@ pub(crate) async fn run(
             // temporary duplicate that copy was merged into.
             let canonical = state.canonical(earlier);
             state.add(loc, flags, Some(canonical));
+            state.set_marked(loc, header.marked);
             super::record_message_id(&mut state, &mut run, loc, header.header.as_deref());
             new_locs.push(loc);
             let root = state.canonical(canonical);

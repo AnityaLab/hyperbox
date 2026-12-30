@@ -2,12 +2,12 @@
 //! with a test certificate. No network, no real accounts.
 
 mod connect;
-mod elsewhere;
 mod hardening;
 mod imap;
 mod kept;
 mod limits;
 mod long_sets;
+mod mail_gone;
 mod message_id_index;
 mod moves;
 mod no_uidnext;

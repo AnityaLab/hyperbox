@@ -1,9 +1,10 @@
 //! Another app deletes mail: it leaves the store at the next sync. Mail that still exists stays,
 //! also when the server refuses a part of its answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use hyperbox_core::contract::source::{Change, MailSource, SyncCursor};
+use hyperbox_core::contract::source::{Action, Change, MailSource, StoredMessages, SyncCursor};
+use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_imap::ImapSource;
 
 use super::imap::{CONDSTORE, PLAIN, QRESYNC, World};
@@ -349,4 +350,150 @@ async fn a_fault_of_the_server_removes_no_mail() {
             }
         }
     }
+}
+
+/// Another app deletes in the way of many phones: a copy in the Trash, `\Deleted` on the message
+/// in the Inbox, and the expunge some time later.
+fn mark_deleted(world: &World, copy: bool) {
+    let mut s = world.imap.lock();
+    if copy {
+        s.copy("INBOX", 1, "Trash");
+    }
+    s.set_flags("INBOX", 1, &["\\Seen", "\\Deleted"]);
+}
+
+fn folders(stored: &Stored) -> Vec<Vec<String>> {
+    stored.messages.values().cloned().collect()
+}
+
+#[tokio::test]
+async fn mail_that_waits_for_its_expunge_is_only_in_the_trash() {
+    for capabilities in [PLAIN, CONDSTORE, QRESYNC] {
+        let (world, source, mut stored) = plain(capabilities, 1, false).await;
+        mark_deleted(&world, true);
+        source.refresh();
+        stored.sync(&source, 500).await;
+        assert_eq!(folders(&stored), [["Trash"]], "{capabilities:?}");
+        // The cursor keeps it.
+        stored.sync(&source, 500).await;
+        assert_eq!(folders(&stored), [["Trash"]], "{capabilities:?}");
+        let id = stored.messages.keys().next().unwrap().clone();
+        for change in source.recheck_actions(&[id]).await.unwrap() {
+            if let Change::Folders { folders, .. } = change {
+                assert_eq!(folders, ["Trash"], "{capabilities:?}");
+            }
+        }
+
+        world.imap.lock().expunge("INBOX", 1);
+        stored.sync(&source, 500).await;
+        assert_eq!(folders(&stored), [["Trash"]], "{capabilities:?}");
+        empty(&world, "Trash");
+        stored.sync(&source, 500).await;
+        assert_eq!(stored.messages, BTreeMap::new(), "{capabilities:?}");
+    }
+}
+
+/// The store of the account, for a folder page that asks for no header again.
+struct AllStored;
+
+impl StoredMessages for AllStored {
+    fn existing<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<HashSet<String>>> {
+        Box::pin(async { Ok(ids.iter().cloned().collect()) })
+    }
+}
+
+/// The open folder has its own refresh, before the next sync of the account.
+#[tokio::test]
+async fn a_page_of_the_inbox_shows_no_mail_that_waits_for_its_expunge() {
+    for capabilities in [PLAIN, CONDSTORE, QRESYNC] {
+        for cached in [false, true] {
+            let (world, source, mut stored) = plain(capabilities, 1, false).await;
+            world.imap.lock().copy("INBOX", 1, "Trash");
+            stored.sync(&source, 500).await;
+            assert_eq!(folders(&stored), [["INBOX", "Trash"]], "{capabilities:?}");
+
+            world.imap.lock().set_flags("INBOX", 1, &["\\Deleted"]);
+            let account = stored.cursor.clone();
+            let page = if cached {
+                source.folder_page_cached("INBOX", None, 50, account.as_ref(), &AllStored)
+            } else {
+                source.folder_page_with_state("INBOX", None, 50, account.as_ref())
+            };
+            let (page, _) = page.await.unwrap();
+            stored.apply(page.changes);
+            assert_eq!(folders(&stored), [["Trash"]], "{capabilities:?} {cached}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mail_that_loses_its_mark_is_in_the_inbox_again() {
+    for capabilities in [PLAIN, CONDSTORE, QRESYNC] {
+        let (world, source, mut stored) = plain(capabilities, 1, false).await;
+        mark_deleted(&world, true);
+        source.refresh();
+        stored.sync(&source, 500).await;
+        assert_eq!(folders(&stored), [["Trash"]], "{capabilities:?}");
+        world.imap.lock().set_flags("INBOX", 1, &["\\Seen"]);
+        source.refresh();
+        stored.sync(&source, 500).await;
+        assert_eq!(folders(&stored), [["INBOX", "Trash"]], "{capabilities:?}");
+    }
+}
+
+/// The message still exists, and nothing else shows it.
+#[tokio::test]
+async fn marked_mail_without_another_copy_stays() {
+    for capabilities in [PLAIN, CONDSTORE, QRESYNC] {
+        let (world, source, mut stored) = plain(capabilities, 1, false).await;
+        mark_deleted(&world, false);
+        source.refresh();
+        stored.sync(&source, 500).await;
+        assert_eq!(folders(&stored), [["INBOX"]], "{capabilities:?}");
+        // A new account finds it too.
+        let mut fresh = Stored::default();
+        fresh.sync(&source, 500).await;
+        assert_eq!(folders(&fresh), [["INBOX"]], "{capabilities:?}");
+    }
+}
+
+/// The person takes the message out of the Trash, and then the other app expunges.
+#[tokio::test]
+async fn restored_mail_survives_the_expunge_of_another_app() {
+    for capabilities in [PLAIN, CONDSTORE, QRESYNC] {
+        let capabilities = [capabilities, &["MOVE", "UIDPLUS"]].concat();
+        for own in ["INBOX/101:1", "Trash/104:1"] {
+            let (world, source, _) = plain(&capabilities, 1, false).await;
+            mark_deleted(&world, true);
+            let restore = Action::Move {
+                remote_id: own.into(),
+                add: vec!["INBOX".into()],
+                remove: vec!["Trash".into()],
+            };
+            source.apply(&restore).await.unwrap();
+            let mut s = world.imap.lock();
+            for uid in s.uids("INBOX") {
+                if s.flags_of("INBOX", uid).iter().any(|f| f == "\\Deleted") {
+                    s.expunge("INBOX", uid);
+                }
+            }
+            assert_eq!(s.uids("INBOX").len(), 1, "{own} {capabilities:?}");
+            assert_eq!(s.uids("Trash"), [0; 0], "{own} {capabilities:?}");
+        }
+    }
+}
+
+/// A copy that waits for its expunge does not keep the message.
+#[tokio::test]
+async fn a_marked_copy_is_no_place_that_mail_stays_in() {
+    let (world, source, _) = plain(&["MOVE", "UIDPLUS"], 1, false).await;
+    mark_deleted(&world, true);
+    let remove = Action::Move {
+        remote_id: "Trash/104:1".into(),
+        add: Vec::new(),
+        remove: vec!["Trash".into()],
+    };
+    let answer = source.apply(&remove).await;
+    assert!(matches!(answer, Err(Error::Rejected(_))), "{answer:?}");
+    assert_eq!(world.imap.lock().uids("Trash"), [1]);
 }
