@@ -2124,6 +2124,10 @@ fn note_backfill_id(state: &mut State, run: &mut Run, folder: u32, fetched: &Fet
     true
 }
 
+/// What a move and a sync ask of the copies of a message. `recheck` asks for the UID first, so
+/// that a log of the commands shows which of them asked.
+pub(crate) const COPY_ITEMS: &str = "(FLAGS UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+
 /// A message in one mailbox with a wanted Message-ID.
 pub(crate) struct Copy {
     pub(crate) uid: u32,
@@ -2157,10 +2161,6 @@ pub(crate) async fn copies_in(session: &mut Session, path: &str, ids: &[&str]) -
         None => Ok(Copies::Refused),
     }
 }
-
-/// What a move and a sync ask of the copies of a message. `recheck` asks for the UID first, so
-/// that a log of the commands shows which of them asked.
-pub(crate) const COPY_ITEMS: &str = "(FLAGS UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
 
 async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<Vec<Copy>>> {
     let ids: Vec<&str> = ids
@@ -2210,12 +2210,7 @@ async fn copies_selected(session: &mut Session, ids: &[&str]) -> Result<Option<V
     }
     let set: UidSet = hits.into_iter().collect();
     let answer = session
-        .uid_fetch(
-            &set.to_string(),
-            COPY_ITEMS,
-            None,
-            Budget::Listing,
-        )
+        .uid_fetch(&set.to_string(), COPY_ITEMS, None, Budget::Listing)
         .await?;
     let copies = answer
         .messages

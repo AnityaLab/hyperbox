@@ -407,12 +407,7 @@ fn unique<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
 /// The Message-ID of a message in the selected mailbox, and whether it waits for an expunge.
 async fn message_id_of(session: &mut Session, uid: u32) -> Result<(Option<String>, bool)> {
     let answer = session
-        .uid_fetch(
-            &uid.to_string(),
-            COPY_ITEMS,
-            None,
-            Budget::Listing,
-        )
+        .uid_fetch(&uid.to_string(), COPY_ITEMS, None, Budget::Listing)
         .await?;
     let message = answer.messages.first();
     let id = message
