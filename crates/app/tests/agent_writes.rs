@@ -97,7 +97,7 @@ fn organize_offline_survives_a_crash_and_undo_puts_every_thread_back() {
                 .start(account, Session::single(source), DEFAULT_POLL)
                 .unwrap();
             for _ in 0..500 {
-                if inbox(&engine, account).await.1.len() >= 4 {
+                if inbox(&engine, account).await.1.len() >= 5 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -107,7 +107,7 @@ fn organize_offline_survives_a_crash_and_undo_puts_every_thread_back() {
         rt.shutdown_timeout(Duration::from_secs(1));
         result
     };
-    assert!(before.len() >= 4);
+    assert!(before.len() >= 5);
 
     // Offline (no loop runs): each write changes the store and waits in the queue; then a crash.
     let (threads, steps) = {
@@ -128,13 +128,28 @@ fn organize_offline_survives_a_crash_and_undo_puts_every_thread_back() {
                     .await
                     .unwrap(),
             );
+            let label = engine
+                .read(move |store| {
+                    Ok(store
+                        .folders(account)?
+                        .into_iter()
+                        .find(|f| f.role.is_none()))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            steps.extend(
+                commands::move_thread(&engine, threads[4], label.id, None)
+                    .await
+                    .unwrap(),
+            );
             (threads, steps)
         });
         // The crash: no settle, no close.
         rt.shutdown_timeout(Duration::ZERO);
         result
     };
-    assert!(queued(dir.path()) >= 4, "the writes wait for the server");
+    assert!(queued(dir.path()) >= 5, "the writes wait for the server");
 
     let rt = runtime();
     rt.block_on(async {
@@ -151,10 +166,14 @@ fn organize_offline_survives_a_crash_and_undo_puts_every_thread_back() {
             !now.contains(&threads[1]),
             "the trash stays after the restart"
         );
+        assert!(
+            !now.contains(&threads[4]),
+            "the move stays after the restart"
+        );
 
         commands::undo(&engine, steps).await.unwrap();
         let (_, back) = inbox(&engine, account).await;
-        for thread in &threads[..4] {
+        for thread in &threads[..5] {
             assert!(back.contains(thread), "{thread:?} is in the Inbox again");
         }
         let restored = mail(&engine).await;

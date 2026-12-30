@@ -872,9 +872,7 @@ impl Host for AppHost {
             Organize::Archive => commands::archive(engine, id).await?,
             Organize::Unarchive => commands::unarchive(engine, id).await?,
             Organize::Move { to, from } => {
-                let remove = from.filter(|f| *f != to).map(FolderId);
-                commands::move_to(engine, id, vec![FolderId(to)], remove.into_iter().collect())
-                    .await?
+                commands::move_thread(engine, id, FolderId(to), from.map(FolderId)).await?
             }
             Organize::AddFolder(f) => {
                 commands::move_to(engine, id, vec![FolderId(f)], vec![]).await?
@@ -1609,6 +1607,10 @@ mod tests {
                 messages: vec![(3, true, false)],
             }),
             Step::Mail(Undo::Unarchive { thread: 4 }),
+            Step::Mail(Undo::Moved {
+                to: 5,
+                messages: vec![(6, vec![1, 2], vec![5])],
+            }),
             Step::EventDelete {
                 calendar: 1,
                 uid: "abc".into(),
@@ -1618,7 +1620,11 @@ mod tests {
         let back: Vec<Step> = serde_json::from_value(json).unwrap();
         assert!(matches!(back[0], Step::Mail(Undo::Archive { thread: 9 })));
         let back: Vec<Step> = serde_json::from_value(serde_json::json!(steps)).unwrap();
-        assert_eq!(back.len(), 3);
+        assert_eq!(back.len(), 4);
+        let Step::Mail(Undo::Moved { to: 5, messages }) = &back[2] else {
+            panic!("{:?}", back[2]);
+        };
+        assert_eq!(*messages, [(6, vec![1, 2], vec![5])]);
         let settings = vec![
             Step::Settings {
                 values: vec![("appearance".into(), "density".into(), json!("compact"))],
