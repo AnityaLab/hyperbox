@@ -12,6 +12,7 @@ use hyperbox_core::contract::query::{self, Clause, Query, Term};
 use hyperbox_core::contract::source::Priority;
 use hyperbox_core::contract::store::{Page, Store};
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::folder_path::Paths;
 use hyperbox_mcp::Id;
 use hyperbox_mcp::host::{
     AccountInfo, DraftInput, EventEdit, EventInput, Host, Organize, SignatureInput, SnippetChange,
@@ -684,8 +685,9 @@ impl Host for AppHost {
             .map(|(m, _)| m.account)
             .ok_or_else(|| Error::NotFound("The thread is gone.".into()))?;
         let folders = s.read(move |store| store.folders(account)).await?;
-        let names: HashMap<FolderId, &str> =
-            folders.iter().map(|f| (f.id, f.name.as_str())).collect();
+        let paths = Paths::new(&folders);
+        let names: HashMap<FolderId, String> =
+            folders.iter().map(|f| (f.id, paths.of(f))).collect();
         let max = if full { FULL_CHARS } else { BODY_CHARS };
         let list: Vec<Value> = messages
             .iter()
@@ -726,9 +728,10 @@ impl Host for AppHost {
 
     async fn list_folders(&self, account: AccountId) -> Result<Value> {
         let folders = self.s().read(move |store| store.folders(account)).await?;
+        let paths = Paths::new(&folders);
         Ok(json!({"folders": folders.iter().map(|f| json!({
             "id": Id::Folder(f.id.0).to_string(),
-            "name": f.name,
+            "name": paths.of(f),
             "role": f.role.map(|r| format!("{r:?}").to_lowercase()),
         })).collect::<Vec<_>>()}))
     }

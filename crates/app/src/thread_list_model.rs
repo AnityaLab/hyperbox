@@ -1800,11 +1800,8 @@ mod tests {
         let mut store = hyperbox_store::SqliteStore::in_memory().unwrap();
         let account = crate::service::google_account("omar@example.org".into(), "Work".into(), 1);
         let account = store.add_account(&account).unwrap();
-        let remote = ["Work/2026", "Home/2026"].map(|remote_id| RemoteFolder {
-            remote_id: remote_id.into(),
-            name: "2026".into(),
-            role: None,
-        });
+        let remote =
+            ["Work/2026", "Home/2026"].map(|remote_id| RemoteFolder::new(remote_id, "2026", None));
         let folders = store.set_folders(account, &remote).unwrap();
         for folder in &folders {
             let id = &folder.remote_id;
@@ -1842,11 +1839,7 @@ mod tests {
         let mut store = hyperbox_store::SqliteStore::in_memory().unwrap();
         let mut account = crate::service::gmail_api_account("omar@example.org", "Work", 1);
         account.id = store.add_account(&account).unwrap();
-        let folder = |remote: &str, role| RemoteFolder {
-            remote_id: remote.into(),
-            name: remote.into(),
-            role: Some(role),
-        };
+        let folder = |remote: &str, role| RemoteFolder::new(remote, remote, Some(role));
         let folders = store
             .set_folders(
                 account.id,
