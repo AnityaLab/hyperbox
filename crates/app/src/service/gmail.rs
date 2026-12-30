@@ -184,6 +184,8 @@ pub(super) mod tests {
 
     use super::*;
 
+    mod delete_forever;
+
     const ADDRESS: &str = "someone@example.com";
     const API: &str = "/gmail/v1/users/me";
     const LONG: Duration = Duration::from_secs(60);
