@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
@@ -24,6 +24,7 @@ fn main() {
     }
 
     let qt = QtHeaders::query();
+    translations(&app_dir, &qt.host_bins);
     // X11-only Qt installations need no Wayland development module.
     let wayland = qt
         .private("QtWaylandClient")
@@ -249,6 +250,7 @@ fn main() {
                 "src/mailboxes.rs",
                 "src/migrate.rs",
                 "src/hyperbox_file.rs",
+                "src/i18n.rs",
                 "src/system_setup.rs",
                 "src/page_heights.rs",
                 "src/platform_qml.rs",
@@ -276,6 +278,7 @@ fn main() {
             .cpp_file("cpp/qml_dev.cpp")
             .cpp_file("cpp/clipboard_file.cpp")
             .cpp_file("cpp/attachment_cache.cpp")
+            .cpp_file("cpp/i18n.cpp")
             .cc_builder(|cc| {
                 // Avoid a temporary assembly file for each generated QML source.
                 cc.flag_if_supported("-pipe");
@@ -316,6 +319,8 @@ fn main() {
 struct QtHeaders {
     headers: PathBuf,
     libs: PathBuf,
+    /// The tools that run on the build machine.
+    host_bins: PathBuf,
     version: String,
 }
 
@@ -334,14 +339,16 @@ impl QtHeaders {
             .as_deref()
             .map_or(vec!["qmake6", "qmake"], |q| vec![q]);
         for qmake in candidates {
-            if let (Some(headers), Some(libs), Some(version)) = (
+            if let (Some(headers), Some(libs), Some(host_bins), Some(version)) = (
                 query(qmake, "QT_INSTALL_HEADERS"),
                 query(qmake, "QT_INSTALL_LIBS"),
+                query(qmake, "QT_HOST_BINS"),
                 query(qmake, "QT_VERSION"),
             ) {
                 return Self {
                     headers: PathBuf::from(headers),
                     libs: PathBuf::from(libs),
+                    host_bins: PathBuf::from(host_bins),
                     version,
                 };
             }
@@ -371,8 +378,76 @@ impl QtHeaders {
     }
 }
 
+/// Makes each translation `i18n/hyperbox_<name>.ts` a pack with Qt's `lrelease`, and lists them in
+/// `translations.rs` (`crate::i18n`). A release build needs `lrelease`: its users would lose their
+/// language. A development build without it is in English only.
+fn translations(app_dir: &Path, host_bins: &Path) {
+    let folder = app_dir.join("i18n");
+    println!("cargo:rerun-if-changed={}", folder.display());
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let mut packs = String::new();
+    if let Some(lrelease) = lrelease(host_bins) {
+        let mut sources: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .expect("the translations folder")
+            .map(|entry| entry.expect("a translation file").path())
+            .collect();
+        sources.sort();
+        for source in sources {
+            let name = source
+                .file_name()
+                .and_then(|file| {
+                    file.to_str()?
+                        .strip_prefix("hyperbox_")?
+                        .strip_suffix(".ts")
+                })
+                .unwrap_or_else(|| panic!("{} is not hyperbox_<language>.ts", source.display()));
+            let pack = output.join(format!("hyperbox_{name}.qm"));
+            // An unfinished text, or one that is the same in English, takes no space in the pack.
+            let status = Command::new(&lrelease)
+                .args(["-silent", "-nounfinished", "-removeidentical"])
+                .arg(&source)
+                .arg("-qm")
+                .arg(&pack)
+                .status()
+                .expect("start lrelease");
+            assert!(
+                status.success(),
+                "lrelease cannot read {}",
+                source.display()
+            );
+            packs.push_str(&format!("    ({name:?}, include_bytes!({pack:?})),\n"));
+        }
+    } else {
+        const MISSING: &str =
+            "lrelease not found: install Qt's Linguist tools (qt6-tools on Arch Linux)";
+        assert!(
+            std::env::var("PROFILE").as_deref() != Ok("release"),
+            "{MISSING}"
+        );
+        println!("cargo:warning={MISSING}. This build is in English only");
+    }
+    std::fs::write(
+        output.join("translations.rs"),
+        format!("static PACKS: &[(&str, &[u8])] = &[\n{packs}];\n"),
+    )
+    .expect("write the list of translations");
+}
+
+/// Qt's `lrelease`: beside this Qt's other tools, else on the path.
+fn lrelease(host_bins: &Path) -> Option<PathBuf> {
+    let beside = host_bins.join(format!("lrelease{}", std::env::consts::EXE_SUFFIX));
+    [beside, "lrelease6".into(), "lrelease".into()]
+        .into_iter()
+        .find(|tool| {
+            Command::new(tool)
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+}
+
 /// Only the publishable CDN key is distributed in the desktop executable.
-fn embed_logo_key(app_dir: &std::path::Path) {
+fn embed_logo_key(app_dir: &Path) {
     const NAME: &str = "HYPERBOX_LOGO_DEV_TOKEN";
     let value = env_value(app_dir, NAME).unwrap_or_default();
     let value = value.trim();
@@ -389,7 +464,7 @@ fn embed_logo_key(app_dir: &std::path::Path) {
 }
 
 /// `name` from the environment, else from the project's `.env`.
-fn env_value(app_dir: &std::path::Path, name: &str) -> Option<String> {
+fn env_value(app_dir: &Path, name: &str) -> Option<String> {
     let file = app_dir.join("../../.env");
     // Cargo counts a missing watched file as changed, which reran this script and rebuilt the app
     // on every build in a checkout without `.env`. After you add `.env`, touch this file once.
@@ -414,7 +489,7 @@ fn env_value(app_dir: &std::path::Path, name: &str) -> Option<String> {
 /// show it), the dev icon for a dev profile (the rule of crates/core/build.rs); its name and
 /// version (VERSIONINFO); and the system libraries of cpp/taskbar.cpp and
 /// cpp/window_chrome_windows.cpp. The resource compiler is LLVM's in a build from Linux, else the Windows SDK's.
-fn windows_resources(app_dir: &std::path::Path) {
+fn windows_resources(app_dir: &Path) {
     for lib in ["shell32", "user32", "ole32", "advapi32", "comctl32"] {
         println!("cargo:rustc-link-lib={lib}");
     }
