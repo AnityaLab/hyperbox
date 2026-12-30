@@ -304,6 +304,10 @@ impl Worker {
     /// Message that is new in this run, has its Message-ID and is in the move's destination
     /// Folder; their changes are put on that Message in the store too. With none or several,
     /// the jobs are dropped and reported. A hold waits while its destination does not open.
+    ///
+    /// A permanent delete goes on in the same way with the one Message that the pages kept out
+    /// of the store for it. With none, the server has no such Message any more: that is what the
+    /// person asked for, so nothing is reported.
     async fn decide(
         &self,
         markers: Vec<Marker>,
@@ -318,17 +322,42 @@ impl Worker {
         let (released, dropped) = self
             .db
             .call(move |s| {
-                let folders = s.store.folders(account)?;
-                let trash = folders
-                    .iter()
-                    .find(|f| f.role == Some(FolderRole::Trash))
-                    .map(|f| f.id);
-                let ids: HashMap<String, FolderId> =
-                    folders.into_iter().map(|f| (f.remote_id, f.id)).collect();
+                let places = delta::Places::new(&s.store.folders(account)?);
                 let (mut released, mut dropped) = (false, 0);
-                for marker in markers {
-                    let destination = marker.folder.as_ref().and_then(|f| ids.get(f));
+                for marker in &markers {
+                    let place = s.queue.place_of_delete(account, &marker.remote_id)?;
+                    let looked_in = place.as_ref().or(marker.folder.as_ref());
+                    let destination = looked_in.and_then(|f| places.ids.get(f));
                     if destination.is_some_and(|d| unopened.contains(d)) {
+                        continue;
+                    }
+                    if let Some(place) = &place {
+                        // Two deletes that look for the same Message-ID in one Folder: nothing
+                        // tells which one a found Message is.
+                        let alone = !markers.iter().any(|other| {
+                            other.remote_id != marker.remote_id
+                                && other.header == marker.header
+                                && other.folder == marker.folder
+                        });
+                        let found = match &marker.header {
+                            Some(header) if destination.is_some() => {
+                                Some(s.queue.candidates(account, header, place)?)
+                            }
+                            _ => None,
+                        };
+                        if let Some([one]) = found.as_deref()
+                            && alone
+                        {
+                            s.queue.release(account, marker, one)?;
+                            released = true;
+                            continue;
+                        }
+                        let jobs = s.queue.drop_held(account, marker)?;
+                        let gone = found.is_some_and(|found| found.is_empty());
+                        let after = jobs.iter().rev();
+                        dropped += after
+                            .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
+                            .count();
                         continue;
                     }
                     let matches: Vec<&Found> = found
@@ -339,16 +368,16 @@ impl Worker {
                         })
                         .collect();
                     let [one] = matches[..] else {
-                        dropped += s.queue.drop_held(account, &marker)?.len();
+                        dropped += s.queue.drop_held(account, marker)?.len();
                         continue;
                     };
-                    let jobs = s.queue.release(account, &marker, &one.remote_id)?;
+                    let jobs = s.queue.release(account, marker, &one.remote_id)?;
                     released |= !jobs.is_empty();
                     s.queue.observe_flags(account, &one.remote_id, one.flags)?;
                     s.queue
                         .observe_folders(account, &one.remote_id, &one.folders)?;
                     let flags = delta::flags_after(one.flags, &jobs);
-                    let on = delta::folders_after(one.folders.clone(), &jobs, &ids, trash);
+                    let on = delta::folders_after(one.folders.clone(), &jobs, &places);
                     for done in [
                         s.store.set_flags(account, &one.remote_id, flags),
                         s.store.set_message_folders(account, &one.remote_id, &on),
@@ -984,6 +1013,9 @@ struct Saved {
 /// A Message with jobs the server has not done yet gets the server's state with those jobs
 /// put on top (`delta`), so the sync neither undoes a local change nor loses a server change
 /// to something else. With `collect`, it returns the saved Messages for the hold decision.
+///
+/// A Message that the person deleted for good stays out of the store while its delete waits, and
+/// so does one that is perhaps the same Message under a new id (`deletes`).
 fn save(
     s: &mut State,
     account: AccountId,
@@ -1018,10 +1050,6 @@ fn save(
         .iter()
         .find(|f| f.role == Some(FolderRole::Inbox))
         .map(|f| f.id);
-    let trash = folder_list
-        .iter()
-        .find(|f| f.role == Some(FolderRole::Trash))
-        .map(|f| f.id);
     let sent = folder_list
         .iter()
         .find(|f| f.role == Some(FolderRole::Sent))
@@ -1033,12 +1061,13 @@ fn save(
     // Only an Account that sent Messages in the last day looks for their copies.
     let sought = s.queue.outcomes.looks_for(account);
     let mut landed: Vec<MessageId> = Vec::new();
-    let ids: HashMap<String, FolderId> = folder_list
-        .into_iter()
-        .map(|f| (f.remote_id, f.id))
-        .collect();
+    let places = delta::Places::new(&folder_list);
     let on_top =
         |remote_id: &str| -> &[Action] { pending.get(remote_id).map_or(&[], Vec::as_slice) };
+    let mut waiting = s.queue.waiting_deletes(account)?;
+    // Only the id of an IMAP copy can change while the delete waits.
+    let renamed = !waiting.is_empty() && crate::edits::keeps_copies(s.store.as_ref(), account)?;
+    let mut show = false;
 
     let store = s.store.as_mut();
     let mut saved = Saved {
@@ -1091,12 +1120,40 @@ fn save(
                     s.queue
                         .observe_folders(account, &meta.remote_id, &meta.folders)?;
                 }
+                let deleted = waiting.waits(&meta.remote_id);
+                if deleted {
+                    waiting.refresh(&s.queue.conn, &meta, &body)?;
+                }
                 meta.flags = delta::flags_after(meta.flags, jobs);
-                meta.folders = delta::folders_after(meta.folders, jobs, &ids, trash);
+                meta.folders = delta::folders_after(meta.folders, jobs, &places);
                 if full {
                     seen.push((meta.remote_id.clone(), true));
                 }
-                if collect && let Some(header) = &meta.message_id {
+                if deleted {
+                    count += upsert(store, &mut batch)?;
+                    if store.message_state(account, &meta.remote_id)?.is_none() {
+                        continue;
+                    }
+                    if meta.folders.is_empty() {
+                        store.delete_message(account, &meta.remote_id)?;
+                        saved.changed = true;
+                        continue;
+                    }
+                }
+                let mut place = None;
+                if renamed && let Some(name) = waiting.place_of(&meta, &places) {
+                    place = Some(name.to_owned());
+                    count += upsert(store, &mut batch)?;
+                    if !waiting.found(&meta.remote_id)
+                        && store.message_state(account, &meta.remote_id)?.is_some()
+                    {
+                        place = None;
+                    }
+                }
+                if place.is_none()
+                    && collect
+                    && let Some(header) = &meta.message_id
+                {
                     saved.found.push(Found {
                         header: header.clone(),
                         remote_id: meta.remote_id.clone(),
@@ -1106,6 +1163,13 @@ fn save(
                 }
                 let body = crate::sent_bodies::fill(&s.queue.conn, account, sent, &mut meta, body)?;
                 crate::sent_bodies::apply_parts(&s.queue.conn, account, sent, &mut meta, &body)?;
+                if let Some(place) = place {
+                    waiting.keep(&s.queue.conn, &place, &meta, &body)?;
+                    continue;
+                }
+                if waiting.found(&meta.remote_id) {
+                    waiting.release(&s.queue.conn, account, &meta.remote_id)?;
+                }
                 batch.push((meta, body));
                 continue;
             }
@@ -1113,6 +1177,20 @@ fn save(
                 if full {
                     seen.push((remote_id, false));
                 }
+                continue;
+            }
+            Step::Flags(remote_id, flags) if waiting.found(&remote_id) => {
+                show |= waiting.change(&s.queue.conn, account, &remote_id, &places, |meta| {
+                    meta.flags = flags;
+                })?;
+                continue;
+            }
+            Step::Folders(remote_id, folders) | Step::Delete(remote_id, folders)
+                if waiting.found(&remote_id) && !folders.is_empty() =>
+            {
+                show |= waiting.change(&s.queue.conn, account, &remote_id, &places, |meta| {
+                    meta.folders = folders;
+                })?;
                 continue;
             }
             Step::Flags(remote_id, flags) => {
@@ -1134,8 +1212,12 @@ fn save(
                 if rechecks.contains(&remote_id) {
                     observed.push((remote_id.clone(), Some("folders")));
                 }
-                let folders = delta::folders_after(folders, on_top(&remote_id), &ids, trash);
-                store.set_message_folders(account, &remote_id, &folders)
+                let folders = delta::folders_after(folders, on_top(&remote_id), &places);
+                if folders.is_empty() && waiting.waits(&remote_id) {
+                    store.delete_message(account, &remote_id)
+                } else {
+                    store.set_message_folders(account, &remote_id, &folders)
+                }
             }
             Step::Delete(remote_id, kept) => {
                 count += upsert(store, &mut batch)?;
@@ -1143,14 +1225,21 @@ fn save(
                     observed.push((remote_id.clone(), None));
                 }
                 if kept.is_empty() {
+                    if waiting.waits(&remote_id) || waiting.found(&remote_id) {
+                        waiting.lose(&s.queue.conn, account, &remote_id)?;
+                    }
                     store.delete_message(account, &remote_id)
                 } else {
                     let jobs = on_top(&remote_id);
                     if !jobs.is_empty() {
                         s.queue.observe_folders(account, &remote_id, &kept)?;
                     }
-                    let folders = delta::folders_after(kept, jobs, &ids, trash);
-                    store.set_message_folders(account, &remote_id, &folders)
+                    let folders = delta::folders_after(kept, jobs, &places);
+                    if folders.is_empty() && waiting.waits(&remote_id) {
+                        store.delete_message(account, &remote_id)
+                    } else {
+                        store.set_message_folders(account, &remote_id, &folders)
+                    }
                 }
             }
         };
@@ -1162,6 +1251,7 @@ fn save(
         }
     }
     count += upsert(store, &mut batch)?;
+    s.queue.deletes_pending |= show;
     saved.changed |= count > 0;
     saved.copies = copies(s, account, landed, sent, drafts);
     for (remote, kind) in observed {
@@ -1208,6 +1298,13 @@ fn rekey_held(
     let stored = s.store.existing_remote_ids(account, &ids)?;
     let folders = s.store.folders(account)?;
     for marker in markers {
+        // The row of a Message that the person deleted is its copy in another Folder.
+        if s.queue
+            .place_of_delete(account, &marker.remote_id)?
+            .is_some()
+        {
+            continue;
+        }
         let destination = folders
             .iter()
             .find(|f| marker.folder.as_ref() == Some(&f.remote_id));

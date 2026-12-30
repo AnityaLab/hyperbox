@@ -8,6 +8,7 @@
 
 mod mail;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hyperbox_core::contract::model::{
@@ -58,11 +59,13 @@ fn account(a: hyperbox_core::mail::Account) -> Account {
 pub struct Recorded {
     pub actions: Vec<Action>,
     /// Current server draft copies, by their Message-ID.
-    pub drafts: std::collections::HashMap<String, Vec<u8>>,
+    pub drafts: HashMap<String, Vec<u8>>,
     /// Each sent message and its provider thread.
     pub sent: Vec<(Vec<u8>, Option<String>)>,
     /// Each appended message: Folder, bytes and flags.
     pub appended: Vec<(String, Vec<u8>, Flags)>,
+    /// The Messages deleted for good.
+    pub gone: HashSet<String>,
 }
 
 /// The demo server of one Account: its Folders and its mail, newest first.
@@ -71,6 +74,8 @@ pub struct DemoSource {
     folders: Vec<RemoteFolder>,
     recorded: Mutex<Recorded>,
 }
+
+const SPAM: &str = "SPAM";
 
 /// The Folders of the demo Account with `tone`, as the Gmail source lists labels: the system
 /// labels, and the user labels of the sidebar artboards (Main). The first Account also
@@ -86,7 +91,7 @@ fn folders(tone: u8) -> Vec<RemoteFolder> {
         folder(mail::SENT, "Sent", Some(FolderRole::Sent)),
         folder(mail::DRAFTS, "Drafts", Some(FolderRole::Drafts)),
         folder(mail::TRASH, "Trash", Some(FolderRole::Trash)),
-        folder("SPAM", "Spam", Some(FolderRole::Spam)),
+        folder(SPAM, "Spam", Some(FolderRole::Spam)),
         folder(mail::STARRED, "Starred", Some(FolderRole::Starred)),
         folder("IMPORTANT", "Important", Some(FolderRole::Important)),
         folder(mail::TRAVEL, "Travel", None),
@@ -240,6 +245,17 @@ impl DemoSource {
         self.recorded.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Deletes a Message for good, when it is in the trash or Spam. Returns whether it is gone.
+    fn delete(&self, remote_id: &str) -> bool {
+        let stays = self.messages().iter().any(|m| {
+            m.remote_id == remote_id && !m.folders.iter().any(|f| f == mail::TRASH || f == SPAM)
+        });
+        if !stays {
+            self.record().gone.insert(remote_id.to_owned());
+        }
+        !stays
+    }
+
     fn messages(&self) -> MutexGuard<'_, Vec<DemoMessage>> {
         self.mail.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -248,7 +264,16 @@ impl DemoSource {
     fn page(&self, start: usize, limit: usize) -> Changes {
         let mail = self.messages();
         let end = start.saturating_add(limit.max(1)).min(mail.len());
-        let changes = mail[start..end].iter().map(remote_change).collect();
+        let gone = self.record().gone.clone();
+        let changes = mail[start..end]
+            .iter()
+            .map(|m| match gone.contains(&m.remote_id) {
+                true => Change::Deleted {
+                    remote_id: m.remote_id.clone(),
+                },
+                false => remote_change(m),
+            })
+            .collect();
         Changes {
             changes,
             cursor: SyncCursor(format!("demo:{end}")),
@@ -385,7 +410,8 @@ impl MailSource for DemoSource {
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>> {
         let (Action::Move { remote_id, .. }
         | Action::SetFlags { remote_id, .. }
-        | Action::Trash { remote_id }) = action;
+        | Action::Trash { remote_id }
+        | Action::Delete { remote_id }) = action;
         if let Some(m) = self
             .messages()
             .iter_mut()
@@ -418,10 +444,17 @@ impl MailSource for DemoSource {
                 Action::Trash { .. } => {
                     m.folders = vec![mail::TRASH.into()];
                 }
+                Action::Delete { .. } => {}
             }
         }
+        let gone = matches!(action, Action::Delete { .. }) && self.delete(remote_id);
         self.record().actions.push(action.clone());
-        Box::pin(std::future::ready(Ok(Applied::Unchanged)))
+        let applied = if gone {
+            Applied::Gone
+        } else {
+            Applied::Unchanged
+        };
+        Box::pin(std::future::ready(Ok(applied)))
     }
 
     fn mirror_draft<'a>(

@@ -54,6 +54,9 @@ pub struct Script {
     /// changes it.
     pub server: BTreeMap<String, Remote>,
     pub ids: Ids,
+    /// The server has labels (Gmail): a delete takes the whole Message, with its other labels.
+    /// Else (IMAP, JMAP) a copy in another Folder stays.
+    pub labels: bool,
     /// `connect` says the server can only diff (`DeltaKind::FullDiff`); else it has a history.
     pub full_diff: bool,
     /// Moves that gave a Message a new id: (old, new).
@@ -331,6 +334,7 @@ impl Script {
             Action::SetFlags { remote_id, .. }
             | Action::Move { remote_id, .. }
             | Action::Trash { remote_id } => remote_id.clone(),
+            Action::Delete { remote_id } => return Ok(self.delete(remote_id)),
         };
         let mailbox_uids = matches!(self.ids, Ids::Copyuid | Ids::Unknown);
         let mut m = match self.server.remove(&id) {
@@ -367,6 +371,7 @@ impl Script {
                     .find(|f| f.role == Some(FolderRole::Trash));
                 m.folders = trash.map(|f| f.remote_id.clone()).into_iter().collect();
             }
+            Action::Delete { .. } => unreachable!("answered above"),
         }
         let renamed = !matches!(action, Action::SetFlags { .. })
             && matches!(self.ids, Ids::Copyuid | Ids::Unknown);
@@ -386,6 +391,32 @@ impl Script {
             Ids::Copyuid => Applied::Renamed(new_id),
             Ids::Silent | Ids::Unknown => Applied::Unknown,
         })
+    }
+
+    /// `Action::Delete`: only what is in the trash or in Spam now.
+    fn delete(&mut self, id: &str) -> Applied {
+        let bin = |f: &String| {
+            self.folders.iter().any(|known| {
+                known.remote_id == *f
+                    && matches!(known.role, Some(FolderRole::Trash | FolderRole::Spam))
+            })
+        };
+        let Some(mut m) = self.server.get(id).cloned() else {
+            return match self.ids {
+                Ids::Copyuid | Ids::Unknown => Applied::Unknown,
+                Ids::Stable | Ids::Silent => Applied::Gone,
+            };
+        };
+        if !m.folders.iter().any(bin) {
+            return Applied::Unchanged;
+        }
+        m.folders.retain(|f| !bin(f));
+        if self.labels || m.folders.is_empty() {
+            self.server.remove(id);
+            return Applied::Gone;
+        }
+        self.server.insert(id.to_string(), m);
+        Applied::Unchanged
     }
 }
 
@@ -687,7 +718,8 @@ impl MailSource for Fake {
             let remote_id = match action {
                 Action::SetFlags { remote_id, .. }
                 | Action::Move { remote_id, .. }
-                | Action::Trash { remote_id } => remote_id,
+                | Action::Trash { remote_id }
+                | Action::Delete { remote_id } => remote_id,
             };
             if let Some(error) = s.apply_errors.get(remote_id) {
                 return Err(error.clone());

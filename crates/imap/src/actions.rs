@@ -73,6 +73,9 @@ pub(crate) async fn apply(session: &mut Session, action: &Action) -> Result<Appl
             let remove: Vec<String> = own.iter().map(|f| f.remote_id.clone()).collect();
             already_moved(move_message(session, remote_id, &add, &remove, takes).await)
         }
+        Action::Delete { .. } => Err(Error::Rejected(
+            "Hyperbox cannot delete this message forever yet.".into(),
+        )),
     }
 }
 

@@ -321,7 +321,8 @@ fn action_id(action: &Action) -> &str {
     match action {
         Action::SetFlags { remote_id, .. }
         | Action::Move { remote_id, .. }
-        | Action::Trash { remote_id } => remote_id,
+        | Action::Trash { remote_id }
+        | Action::Delete { remote_id } => remote_id,
     }
 }
 

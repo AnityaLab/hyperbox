@@ -35,6 +35,11 @@ pub(crate) async fn apply(api: &Api, action: &Action) -> Result<Applied> {
             let trash = trash(api).await?;
             (remote_id, json!({ "mailboxIds": { trash: true } }))
         }
+        Action::Delete { .. } => {
+            return Err(Error::Rejected(
+                "Hyperbox cannot delete this message forever yet.".into(),
+            ));
+        }
     };
     if !is_id(remote_id) {
         return Err(Error::Invalid("not a JMAP message id".into()));

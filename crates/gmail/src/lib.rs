@@ -288,6 +288,11 @@ impl GmailSource {
             Action::Trash { remote_id } => {
                 return self.api.post_empty(&["messages", remote_id, "trash"]).await;
             }
+            Action::Delete { .. } => {
+                return Err(Error::Rejected(
+                    "Hyperbox cannot delete this message forever yet.".into(),
+                ));
+            }
             Action::SetFlags { remote_id, changes } => (remote_id, flags_modify(changes)),
             Action::Move {
                 remote_id,

@@ -49,6 +49,12 @@ impl GraphMail {
                 self.write(self.move_to(remote_id, DELETED_ITEMS), true)
                     .await?
             }
+            Action::Delete { .. } => {
+                return Err(hyperbox_core::contract::Error::Rejected(
+                    "Hyperbox cannot delete this message forever yet.".into(),
+                ))
+                .map_err(Into::into);
+            }
         }
         Ok(Applied::Unchanged)
     }
