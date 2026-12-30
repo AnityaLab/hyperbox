@@ -3,6 +3,7 @@
 
 It deletes only what git or cargo can make again:
   1. A worktree that is idle, clean, and has all its commits in origin/main: `git worktree remove`.
+     A build slot stays while a task has it, also before the first commit (tools/slot.py).
   2. The target/ of a worktree that is idle for a day (its work stays).
   3. Old test binaries and incremental data in any other target/.
   4. In a build slot and the review worktree, the programs and incremental data that newer builds
@@ -88,6 +89,28 @@ def busy_paths_ps(names):
 def is_busy(path, busy):
     root = str(path)
     return any(p == root or (root + "/") in p for p in busy)
+
+
+def lock(repo):
+    """Held from a look at the slots to the change, so two claims at once never get the same slot and the
+    clean-up never removes one that a task just took."""
+    f = open(repo / ".git" / "hb-slots.lock", "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def is_merged(path):
+    return git("merge-base", "--is-ancestor", "HEAD", "origin/main", cwd=path).returncode == 0
+
+
+def is_claimed(path):
+    """A build slot whose task has no commit yet. It looks merged too, also after it takes a newer main. Pull
+    requests merge with a merge commit, so only a branch without a commit of its own has its tip on main's
+    first-parent line."""
+    branch = git("branch", "--show-current", cwd=path).stdout.strip()
+    head = git("rev-parse", "HEAD", cwd=path).stdout.strip()
+    on_main = head in git("rev-list", "--first-parent", "origin/main", cwd=path).stdout.split()
+    return path.name.startswith("slot-") and branch != "" and on_main
 
 
 def last_activity(path, gitdir):
@@ -211,10 +234,13 @@ def main():
         if in_use:
             print(f"keep   {path}  (in use)")
             continue
+        if is_claimed(path):
+            print(f"keep   {path}  (claimed, no commits)")
+            continue
         gitdir = Path(git("rev-parse", "--path-format=absolute", "--git-dir", cwd=path).stdout.strip())
         idle = now - last_activity(path, gitdir)
         clean = git("status", "--porcelain", cwd=path).stdout == ""
-        merged = git("merge-base", "--is-ancestor", "HEAD", "origin/main", cwd=path).returncode == 0
+        merged = is_merged(path)
         if clean and merged and branch != "main" and idle > REMOVE_IDLE:
             plan.append(("remove worktree", path, size(path)))
         elif target.is_dir() and idle > TARGET_IDLE:
@@ -238,7 +264,11 @@ def main():
         return
     for action, p, _ in plan:
         if action == "remove worktree":
-            r = git("worktree", "remove", str(p), cwd=repo)  # never --force: git refuses if work is left
+            with lock(repo):
+                if is_claimed(p) or not is_merged(p):
+                    print(f"skipped {p}: a task took it after the plan")
+                    continue
+                r = git("worktree", "remove", str(p), cwd=repo)  # never --force: git refuses if work is left
             if r.returncode != 0:
                 print(f"skipped {p}: {r.stderr.strip()}")
         elif action == "delete target":
