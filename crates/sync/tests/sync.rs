@@ -1042,6 +1042,48 @@ async fn a_server_search_in_a_folder_asks_for_its_name_and_is_kept_for_this_fold
     assert_eq!(fake.script().searches.last(), Some(&words()));
 }
 
+/// Gmail knows a label only by its complete name, so a source gets the path of the Folder, also
+/// when the person typed only its own name.
+#[tokio::test(start_paused = true)]
+async fn a_server_search_asks_for_the_path_of_a_folder() {
+    use hyperbox_core::contract::query::{FolderRef, Term};
+    let mut folders = gmail_folders();
+    for (id, name, parent) in [
+        ("Label_90", "Work", None),
+        ("Label_91", "Clients", Some("Label_90")),
+        ("Label_92", "2026", Some("Label_90")),
+        ("Label_93", "Home", None),
+        ("Label_94", "2026", Some("Label_93")),
+    ] {
+        let mut label = folder(id, name, None);
+        label.parent = parent.map(str::to_owned);
+        folders.push(label);
+    }
+    let fake = Fake::new(folders);
+    let t = setup(gmail_account(), fake.clone()).await;
+    t.start();
+    run_for(1).await;
+    let clients = t.folder_id("Label_91").await;
+    let name = |name: &str| FolderRef::Name(name.into());
+    for (asked, sent) in [
+        (FolderRef::Id(clients), "Work/Clients"),
+        (name("work/clients"), "Work/Clients"),
+        (name("Clients"), "Work/Clients"),
+        (name("Home/2026"), "Home/2026"),
+        // Two labels, or none: as the person typed it.
+        (name("2026"), "2026"),
+        (name("Receipts/2019"), "Receipts/2019"),
+    ] {
+        let query = |folder| Query::default().and(Term::In(folder));
+        t.engine
+            .search_remote(t.account, &query(asked.clone()), 25)
+            .await
+            .unwrap();
+        let last = fake.script().searches.last().cloned();
+        assert_eq!(last, Some(query(name(sent))), "{asked:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn new_mail_is_a_delivery_after_the_initial_sync_once_across_folder_and_account_reads() {
     use hyperbox_core::contract::source::Changes;

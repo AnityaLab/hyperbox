@@ -488,7 +488,7 @@ impl Queue {
 /// Folder has its own copy, and the ones that are not the person's own stay.
 fn keeps_copies(store: &dyn Store, account: AccountId) -> Result<bool> {
     let record = crate::local::account(store, account)?;
-    Ok(!record.semantics.labels && matches!(record.mail.backend, MailBackend::Imap(_)))
+    Ok(!record.semantics.no_folder && matches!(record.mail.backend, MailBackend::Imap(_)))
 }
 
 pub fn prune(conn: &Connection, account: AccountId, remote: &str) -> Result<()> {

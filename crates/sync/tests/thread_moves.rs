@@ -40,9 +40,13 @@ fn account(kind: Kind) -> Account {
         Outlook => on(MailBackend::Graph),
         GmailApi => gmail_account(),
         GmailImap => google_imap_account(),
-        Fastmail => on(MailBackend::Jmap {
-            session: "https://jmap.example.com/session".into(),
-        }),
+        Fastmail => {
+            let mut account = on(MailBackend::Jmap {
+                session: "https://jmap.example.com/session".into(),
+            });
+            account.semantics.many_folders = true;
+            account
+        }
     }
 }
 
