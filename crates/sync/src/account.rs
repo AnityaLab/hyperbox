@@ -554,7 +554,7 @@ impl Worker {
         if !matches!(sent, Ok(true)) {
             let refused = self.refused().take();
             if let Some(error) = refused {
-                self.emit(Event::ActionFailed { account, error });
+                self.emit(Event::DeleteRefused { account, error });
             }
         }
         sent

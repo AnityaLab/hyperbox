@@ -203,7 +203,7 @@ fn rows(dir: &TempDir, table: &str) -> i64 {
 
 /// How often the person hears that an action did not happen.
 fn messages(events: &[Event]) -> usize {
-    let failed = |e: &&Event| matches!(e, Event::ActionFailed { .. });
+    let failed = |e: &&Event| matches!(e, Event::ActionFailed { .. } | Event::DeleteRefused { .. });
     events.iter().filter(failed).count()
 }
 
@@ -735,7 +735,7 @@ async fn a_refused_list_comes_back_with_one_message() {
         assert!(stored(&t.engine, account).await.is_empty(), "{server:?}");
         let events = t.events();
         assert_eq!(messages(&events), 1, "{server:?}");
-        assert!(events.contains(&Event::ActionFailed {
+        assert!(events.contains(&Event::DeleteRefused {
             account: t.account,
             error: refusal(),
         }));

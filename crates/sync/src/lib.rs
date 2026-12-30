@@ -322,6 +322,12 @@ pub enum Event {
         account: AccountId,
         error: Error,
     },
+    /// The server did not delete Messages for good ([`Engine::delete_forever`]): they are back.
+    /// One event for all the ones that were sent together, with the first error.
+    DeleteRefused {
+        account: AccountId,
+        error: Error,
+    },
     /// A service of the Account is blocked (contract v14d): it waits for
     /// [`Engine::retry_service`]. The other services go on. `help` is the provider's page for
     /// the fix. Sent again when a retry is blocked again.
@@ -1057,7 +1063,7 @@ impl Engine {
     /// Returns how many. When it stops part-way with an error, the Messages before are deleted.
     ///
     /// Each one leaves the server only while it is still in the trash or Spam there. The ones
-    /// that the server does not delete come back, with one [`Event::ActionFailed`] for all.
+    /// that the server does not delete come back, with one [`Event::DeleteRefused`] for all.
     pub async fn delete_forever(&self, messages: Vec<MessageId>) -> Result<usize> {
         let deleted = self
             .inner

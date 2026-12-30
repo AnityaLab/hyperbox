@@ -460,6 +460,10 @@ impl cxx_qt::Initialize for qobject::MailService {
                         let text = format!("Could not apply a change: {error}");
                         qt.queue(move |service| service.notice(QString::from(text.as_str())))
                     }
+                    Some(Event::DeleteRefused { error, .. }) => {
+                        let text = delete_refused(&error);
+                        qt.queue(move |service| service.notice(QString::from(text.as_str())))
+                    }
                     // Refresh on changes to either the configured accounts or their sync states.
                     // A sent Message can have switched its Account to Graph (no event says so).
                     Some(
@@ -511,6 +515,23 @@ impl cxx_qt::Initialize for qobject::MailService {
             }
         });
     }
+}
+
+/// What the person reads when the server kept mail that they deleted forever. A refusal of
+/// Hyperbox is a sentence with the next step; one of the server is in its own words.
+fn delete_refused(error: &Error) -> String {
+    let reason = match error {
+        Error::Rejected(reason) => reason.clone(),
+        other => other.to_string(),
+    };
+    let mut letters = reason.chars();
+    let reason: String = letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default();
+    format!("Hyperbox did not delete the mail forever. {reason}")
+        .trim_end()
+        .to_owned()
 }
 
 impl qobject::MailService {
@@ -949,5 +970,28 @@ impl qobject::MailService {
                 let _ = qt.queue(move |service| service.notice(QString::from(text.as_str())));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_permanent_delete_says_why_in_a_sentence() {
+        let own = "This Gmail sign-in does not let Hyperbox delete forever. To allow it, sign in to Gmail again in Settings.";
+        for (error, text) in [
+            (Error::Rejected(own.into()), own),
+            (
+                Error::Rejected("permission denied".into()),
+                "Permission denied",
+            ),
+            (Error::Offline("no route".into()), "Offline: no route"),
+        ] {
+            let expected = format!("Hyperbox did not delete the mail forever. {text}");
+            assert_eq!(delete_refused(&error), expected);
+        }
+        let silent = delete_refused(&Error::Rejected(String::new()));
+        assert_eq!(silent, "Hyperbox did not delete the mail forever.");
     }
 }

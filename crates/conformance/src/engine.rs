@@ -224,5 +224,5 @@ pub async fn run_for(secs: u64) {
 pub fn action_failed(events: &[Event]) -> bool {
     events
         .iter()
-        .any(|e| matches!(e, Event::ActionFailed { .. }))
+        .any(|e| matches!(e, Event::ActionFailed { .. } | Event::DeleteRefused { .. }))
 }

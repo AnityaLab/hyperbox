@@ -163,7 +163,7 @@ impl Person {
             .unwrap();
         for _ in 0..500 {
             while let Ok(event) = self.events.try_recv() {
-                if let Event::ActionFailed { error, .. } = event {
+                if let Event::DeleteRefused { error, .. } = event {
                     return Some(error);
                 }
             }
