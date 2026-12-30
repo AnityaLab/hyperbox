@@ -535,9 +535,7 @@ async fn a_message_of_a_deleted_mailbox_is_gone() {
     let world = with_file(&[]).await;
     let source = world.source();
     sync_all(&source, None, 10).await;
-    let mut s = world.imap.lock();
-    s.mailboxes.retain(|m| m.path != "Archive");
-    drop(s);
+    (world.imap.lock().mailboxes).retain(|m| m.path != "Archive");
     let result = source.body(MAIN).await;
     assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
 }
