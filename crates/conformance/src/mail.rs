@@ -251,6 +251,17 @@ impl Fake {
         self.script().server.get(remote_id).cloned()
     }
 
+    /// Every Message on the server with its Folders: `"m1: INBOX, Travel"`.
+    pub fn listing(&self) -> Vec<String> {
+        let server = &self.script().server;
+        let mut rows: Vec<String> = server
+            .iter()
+            .map(|(id, m)| row(id, m.folders.iter().map(String::as_str)))
+            .collect();
+        rows.sort();
+        rows
+    }
+
     /// A sync answer that reports the renames so far: the old id deleted, the new one new.
     pub fn rename_page(&self, cursor: &str) {
         let changes = self.script().rename_changes();
@@ -312,9 +323,7 @@ impl Script {
         std::mem::take(&mut self.renames)
             .into_iter()
             .flat_map(|(old, new)| {
-                let m = self.server[&new].clone();
-                [
-                    Change::Deleted { remote_id: old },
+                let moved = self.server.get(&new).cloned().map(|m| {
                     Change::New(RemoteMessage {
                         remote_id: new,
                         provider_thread: m.thread,
@@ -322,9 +331,11 @@ impl Script {
                         flags: m.flags,
                         received: None,
                         raw: m.raw,
-                    }),
-                ]
+                    })
+                });
+                [Some(Change::Deleted { remote_id: old }), moved]
             })
+            .flatten()
             .collect()
     }
 
@@ -804,6 +815,13 @@ impl MailSubmission for Fake {
             answer
         })
     }
+}
+
+/// One line of a listing: the Message and its Folders in order.
+pub(crate) fn row<'a>(remote_id: &str, folders: impl Iterator<Item = &'a str>) -> String {
+    let mut on: Vec<&str> = folders.collect();
+    on.sort();
+    format!("{remote_id}: {}", on.join(", "))
 }
 
 pub fn folder(remote_id: &str, name: &str, role: Option<FolderRole>) -> RemoteFolder {

@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::delta::{self, Places};
 use crate::edits::{self, AfterMove, Resolution};
-use crate::jobs::{self, Queued, Target};
+use crate::jobs::{self, Marker, Queued, Target};
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -573,6 +573,19 @@ impl Queue {
             .db()
     }
 
+    /// Whether a change of another Message with the same Message-ID waits. What a sync finds can
+    /// then be that one, which the person perhaps only moved to the trash.
+    pub(crate) fn has_rival(&self, account: AccountId, marker: &Marker) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM actions
+                 WHERE account = ? AND header = ? AND remote_id <> ?)",
+                params![account.0, marker.header, marker.remote_id],
+                |r| r.get(0),
+            )
+            .db()
+    }
+
     /// The end of a permanent delete. Returns whether a sync has to ask the server next, and
     /// whether the lists changed.
     pub(crate) fn settle_delete(
@@ -708,5 +721,41 @@ impl Queue {
             self.recover_deletes(store)?;
         }
         Ok((ask || lost, back))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyperbox_conformance::engine::imap_account;
+    use hyperbox_conformance::mail::{folder, raw};
+    use hyperbox_core::contract::model::FolderRole;
+    use hyperbox_store::SqliteStore;
+
+    use super::*;
+
+    /// A page saved the new id before the delete of the old one had it: the Message leaves the
+    /// store under the new id too.
+    #[test]
+    fn a_new_id_that_the_store_has_already_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("q.sqlite3")).unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        let account = store.add_account(&imap_account()).unwrap();
+        let trash = folder("Trash", "Trash", Some(FolderRole::Trash));
+        let trash = store.set_folders(account, &[trash]).unwrap()[0].id;
+        let save = |store: &mut SqliteStore, id: &str| {
+            let (mut meta, body) = hyperbox_mime::parse(&raw(1), account, id, None).unwrap();
+            meta.folders = vec![trash];
+            store.upsert_message(&meta, &body).unwrap()
+        };
+        let old = save(&mut store, "m1");
+        assert_eq!(queue.delete_forever(&mut store, &[old]).unwrap().count, 1);
+        save(&mut store, "u1");
+        assert!(queue.recover_deletes(&mut store).unwrap().is_empty());
+        assert_eq!(store.remote_ids(account).unwrap(), ["u1"]);
+
+        queue.rename(account, "m1", "u1").unwrap();
+        assert_eq!(queue.recover_deletes(&mut store).unwrap(), [account]);
+        assert!(store.remote_ids(account).unwrap().is_empty());
     }
 }

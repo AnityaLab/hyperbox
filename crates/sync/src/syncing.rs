@@ -332,13 +332,6 @@ impl Worker {
                         continue;
                     }
                     if let Some(place) = &place {
-                        // Two deletes that look for the same Message-ID in one Folder: nothing
-                        // tells which one a found Message is.
-                        let alone = !markers.iter().any(|other| {
-                            other.remote_id != marker.remote_id
-                                && other.header == marker.header
-                                && other.folder == marker.folder
-                        });
                         let found = match &marker.header {
                             Some(header) if destination.is_some() => {
                                 Some(s.queue.candidates(account, header, place)?)
@@ -346,7 +339,7 @@ impl Worker {
                             _ => None,
                         };
                         if let Some([one]) = found.as_deref()
-                            && alone
+                            && !s.queue.has_rival(account, marker)?
                         {
                             s.queue.release(account, marker, one)?;
                             released = true;
