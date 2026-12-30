@@ -9,8 +9,8 @@ use hyperbox_conformance::gmail::{FakeToken, TOKEN, fake_gmail};
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{FlagChanges, Flags, FolderRole};
 use hyperbox_core::contract::source::{
-    Action, Applied, Change, MailSource, MailSubmission, RemoteFolder, RemoteSummary, SentCopy,
-    SyncCursor,
+    Action, Applied, Change, FolderRights, MailSource, MailSubmission, RemoteFolder, RemoteSummary,
+    SentCopy, SyncCursor,
 };
 use hyperbox_gmail::GmailSource;
 use serde_json::{Value, json};
@@ -147,7 +147,10 @@ async fn folders_are_labels_with_roles() {
             {"id": "CATEGORY_PROMOTIONS", "name": "CATEGORY_PROMOTIONS", "type": "system"},
             {"id": "Label_1", "name": "Travel", "type": "user",
              "messageListVisibility": "show", "labelListVisibility": "labelShow"},
-            {"id": "Label_2", "name": "Work/Clients", "type": "user"},
+            {"id": "Label_2", "name": "Work/Clients", "type": "user",
+             "messageListVisibility": "hide", "labelListVisibility": "labelHide"},
+            {"id": "Label_3", "name": "Work", "type": "user"},
+            {"id": "Label_4", "name": "Home/2026", "type": "user"},
         ]})))
         .expect(1)
         .mount(&server)
@@ -155,25 +158,36 @@ async fn folders_are_labels_with_roles() {
 
     let folders = gmail.folders().await.unwrap();
 
-    let folder = |id: &str, name: &str, role| RemoteFolder {
-        remote_id: id.into(),
-        name: name.into(),
-        role,
+    let system = |id: &str, name: &str, role| RemoteFolder {
+        rights: FolderRights {
+            add_mail: !["SENT", "DRAFT"].contains(&id),
+            remove_mail: true,
+            add_folder: false,
+            rename: false,
+            delete: false,
+        },
+        ..RemoteFolder::new(id, name, role)
     };
     assert_eq!(
         folders,
         [
-            folder("INBOX", "Inbox", Some(FolderRole::Inbox)),
-            folder("SENT", "Sent", Some(FolderRole::Sent)),
-            folder("DRAFT", "Drafts", Some(FolderRole::Drafts)),
-            folder("TRASH", "Trash", Some(FolderRole::Trash)),
-            folder("SPAM", "Spam", Some(FolderRole::Spam)),
-            folder("STARRED", "Starred", Some(FolderRole::Starred)),
-            folder("IMPORTANT", "Important", Some(FolderRole::Important)),
-            folder("CATEGORY_SOCIAL", "Social", None),
-            folder("CATEGORY_PROMOTIONS", "Promotions", None),
-            folder("Label_1", "Travel", None),
-            folder("Label_2", "Work/Clients", None),
+            system("INBOX", "Inbox", Some(FolderRole::Inbox)),
+            system("SENT", "Sent", Some(FolderRole::Sent)),
+            system("DRAFT", "Drafts", Some(FolderRole::Drafts)),
+            system("TRASH", "Trash", Some(FolderRole::Trash)),
+            system("SPAM", "Spam", Some(FolderRole::Spam)),
+            system("STARRED", "Starred", Some(FolderRole::Starred)),
+            system("IMPORTANT", "Important", Some(FolderRole::Important)),
+            system("CATEGORY_SOCIAL", "Social", None),
+            system("CATEGORY_PROMOTIONS", "Promotions", None),
+            RemoteFolder::new("Label_1", "Travel", None),
+            RemoteFolder {
+                parent: Some("Label_3".into()),
+                hidden: true,
+                ..RemoteFolder::new("Label_2", "Clients", None)
+            },
+            RemoteFolder::new("Label_3", "Work", None),
+            RemoteFolder::new("Label_4", "Home/2026", None),
         ]
     );
 }

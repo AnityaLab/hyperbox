@@ -10,6 +10,7 @@ mod calendar_series;
 mod codec;
 mod contacts;
 mod files;
+mod folders;
 mod messages;
 mod schema;
 mod search;
@@ -46,7 +47,7 @@ use hyperbox_core::contract::store::{
 use hyperbox_core::contract::{Error, Result};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
-use codec::{Column, Json};
+use codec::Json;
 
 /// The page cache of a connection, in KiB, unless it opens with its own
 /// ([`SqliteStore::open_with_cache`]). The app opens five connections, and a 64 MiB cache in each
@@ -314,61 +315,13 @@ impl Store for SqliteStore {
     fn set_folders(&mut self, account: AccountId, folders: &[RemoteFolder]) -> Result<Vec<Folder>> {
         let tx = self.conn.transaction().db()?;
         require_account(&tx, account)?;
-        let mut saved = Vec::with_capacity(folders.len());
-        {
-            let mut upsert = tx
-                .prepare_cached(
-                    "INSERT INTO folders (account, remote_id, name, role) VALUES (?, ?, ?, ?)
-                     ON CONFLICT (account, remote_id)
-                     DO UPDATE SET name = excluded.name, role = excluded.role
-                     RETURNING id",
-                )
-                .db()?;
-            for f in folders {
-                let id = upsert
-                    .query_row(
-                        params![account.0, f.remote_id, f.name, f.role.map(codec::role)],
-                        |r| r.get(0),
-                    )
-                    .db()?;
-                saved.push(Folder {
-                    id: FolderId(id),
-                    account,
-                    remote_id: f.remote_id.clone(),
-                    name: f.name.clone(),
-                    role: f.role,
-                });
-            }
-        }
-        let keep: Vec<i64> = saved.iter().map(|f| f.id.0).collect();
-        tx.execute(
-            "DELETE FROM folders WHERE account = ? AND id NOT IN (SELECT value FROM json_each(?))",
-            params![account.0, codec::json(&keep)?],
-        )
-        .db()?;
+        let saved = folders::save(&tx, account, folders)?;
         tx.commit().db()?;
         Ok(saved)
     }
 
     fn folders(&self, account: AccountId) -> Result<Vec<Folder>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT id, remote_id, name, role FROM folders WHERE account = ? ORDER BY id",
-            )
-            .db()?;
-        stmt.query_map([account.0], |r| {
-            Ok(Folder {
-                id: FolderId(r.get(0)?),
-                account,
-                remote_id: r.get(1)?,
-                name: r.get(2)?,
-                role: r.get::<_, Option<Column<_>>>(3)?.map(|c| c.0),
-            })
-        })
-        .db()?
-        .collect::<rusqlite::Result<_>>()
-        .db()
+        folders::of_account(&self.conn, account)
     }
 
     fn upsert_message(&mut self, meta: &MessageMeta, body: &MessageBody) -> Result<MessageId> {
