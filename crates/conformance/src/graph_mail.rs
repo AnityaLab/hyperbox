@@ -137,6 +137,8 @@ pub struct MailState {
     pub failed_message_reads: usize,
     /// The status and Graph code of a failed message read; `None`: 503.
     pub message_read_failure: Option<(u16, &'static str)>,
+    /// What another device does with the message right after the next answered read of it.
+    pub after_message_read: Option<fn(&mut MailState, &str)>,
     /// Links in the slash form `mailFolders/{id}`, not Microsoft's key form.
     pub slash_links: bool,
     /// Entries added after the others to the next round of a folder: (folder, entry).
@@ -198,6 +200,29 @@ pub struct Upload {
     pub message: String,
     pub size: usize,
     pub attachment: FakeAttachment,
+}
+
+impl MailState {
+    /// Moves a message to `folder` (another device); its id stays.
+    pub fn move_to(&mut self, id: &str, folder: &str) {
+        self.version += 1;
+        let version = self.version;
+        let message = self.messages.get_mut(id).expect("a fake message");
+        let from = std::mem::replace(&mut message.folder, folder.into());
+        message.left.push((from, version));
+        message.json["parentFolderId"] = folder.into();
+        message.version = version;
+    }
+
+    /// Deletes a message for good.
+    pub fn delete(&mut self, id: &str) {
+        self.version += 1;
+        let version = self.version;
+        let message = self.messages.get_mut(id).expect("a fake message");
+        message.deleted = true;
+        message.left.push((message.folder.clone(), version));
+        message.version = version;
+    }
 }
 
 pub struct FakeGraphMail {
@@ -288,14 +313,7 @@ impl FakeGraphMail {
 
     /// Moves a message to `folder` (another device); its id stays.
     pub fn move_to(&self, id: &str, folder: &str) {
-        let mut state = self.state();
-        state.version += 1;
-        let version = state.version;
-        let message = state.messages.get_mut(id).expect("a fake message");
-        let from = std::mem::replace(&mut message.folder, folder.into());
-        message.left.push((from, version));
-        message.json["parentFolderId"] = folder.into();
-        message.version = version;
+        self.state().move_to(id, folder);
     }
 
     pub fn mark_read(&self, id: &str) {
@@ -309,13 +327,7 @@ impl FakeGraphMail {
 
     /// Deletes a message for good.
     pub fn delete(&self, id: &str) {
-        let mut state = self.state();
-        state.version += 1;
-        let version = state.version;
-        let message = state.messages.get_mut(id).expect("a fake message");
-        message.deleted = true;
-        message.left.push((message.folder.clone(), version));
-        message.version = version;
+        self.state().delete(id);
     }
 
     /// Deletes a folder and its messages for good (as when Deleted Items is emptied).
@@ -544,10 +556,16 @@ fn answer(
                 .unwrap_or((503, "ServiceUnavailable"));
             error(status, code)
         }
-        ["v1.0", "me", "messages", id] => match state.messages.get(*id).filter(|m| !m.deleted) {
-            Some(m) => ok(m.json.clone()),
-            None => error(404, "ErrorItemNotFound"),
-        },
+        ["v1.0", "me", "messages", id] => {
+            let Some(m) = state.messages.get(*id).filter(|m| !m.deleted) else {
+                return error(404, "ErrorItemNotFound");
+            };
+            let answer = ok(m.json.clone());
+            if let Some(change) = state.after_message_read.take() {
+                change(state, id);
+            }
+            answer
+        }
         _ => error(400, "BadRequest"),
     }
 }

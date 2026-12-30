@@ -59,7 +59,7 @@ struct Folder {
 impl GraphMail {
     /// Every synced folder, the Inbox first, parents before their children.
     pub(crate) async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
-        let known = self.well_known().await?;
+        let known = self.well_known(Lane::Sync).await?;
         let mut folders = Vec::new();
         let mut seen = HashSet::new();
         let mut queue = VecDeque::from([self.api.url(&["me", "mailFolders"])]);
@@ -142,18 +142,28 @@ impl GraphMail {
             .unwrap_or_else(|| folder.to_owned()))
     }
 
-    async fn well_known(&self) -> Result<WellKnown> {
+    /// The ids of Deleted Items and Junk Email, not of the folders below them.
+    pub(crate) async fn trash_and_spam(&self) -> Result<Vec<String>> {
+        let known = self.well_known(Lane::Now).await?;
+        let roles = known.roles.into_iter();
+        Ok(roles
+            .filter(|(_, role)| matches!(role, FolderRole::Trash | FolderRole::Spam))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    async fn well_known(&self, lane: Lane) -> Result<WellKnown> {
         if let Some(known) = self.well_known.lock().unwrap().clone() {
             return Ok(known);
         }
         let mut known = WellKnown::default();
         for (name, role) in ROLES {
-            if let Some(id) = self.well_known_id(name, Lane::Sync).await? {
+            if let Some(id) = self.well_known_id(name, lane).await? {
                 known.roles.insert(id, role);
             }
         }
         for name in SKIPPED {
-            if let Some(id) = self.well_known_id(name, Lane::Sync).await? {
+            if let Some(id) = self.well_known_id(name, lane).await? {
                 known.skipped.insert(id);
             }
         }
