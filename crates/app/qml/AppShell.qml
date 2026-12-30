@@ -239,7 +239,7 @@ AppFrame {
             if (!error) navigation.clear()
             if (!error && account === root.scope) {
                 const remaining = root.accounts.filter(a => a.id !== account)
-                root.setMailbox(remaining.length === 1 ? remaining[0].id : -1, "inbox", "")
+                root.setMailbox(remaining.length === 1 ? remaining[0].id : -1, "inbox")
             }
         }
     }
@@ -519,7 +519,7 @@ AppFrame {
     function openThreadWindow(thread) {
         let win = readerWindows.find(w => w.threadId === thread)
         if (!win) {
-            win = readerWindowComponent.createObject(root, { shell: root, threadId: thread, folder: root.folder, mailbox: root.mailbox, searching: inbox.searching })
+            win = readerWindowComponent.createObject(root, { shell: root, threadId: thread, folderId: root.folderId, mailbox: root.mailbox, searching: inbox.searching })
             win.closeRequested.connect(() => closeThreadWindow(win))
             readerWindows = readerWindows.concat([win])
         }
@@ -744,7 +744,7 @@ AppFrame {
         onViewSentRequested: record => root.viewSent(record)
         // Open Outbox on a send's pill: the Outbox opens as its sidebar entry opens it.
         onOutboxRequested: {
-            root.go(root.scope, "outbox", "")
+            root.go(root.scope, "outbox")
             root.showPage(1)
         }
     }
@@ -807,7 +807,7 @@ AppFrame {
     // place at the top of the list, 10 s at most. With one page at a time the list shows, then the copy.
     property var viewing: null
     function viewSent(record) {
-        go(record.account, "sent", "")
+        go(record.account, "sent")
         if (paged) showPage(1)
         // The copy's row is the one to select, not the newest row.
         pickFirst = false
@@ -875,28 +875,46 @@ AppFrame {
     }
 
     // The mailbox on screen. `scope` is an account id, or -1 for all accounts; `mailbox`
-    // a key (inbox, starred, sent, drafts, archive, spam, trash); `folder` a folder name.
+    // a key (inbox, starred, sent, drafts, archive, spam, trash), or "" for a folder, whose
+    // sidebar row is `folderRow`. Two folders of an account can have the same name (`folder`):
+    // `folderId` says which one it is.
     property real scope: -1
     property string mailbox: "inbox"
-    property string folder: ""
+    property var folderRow: null
+    readonly property string folder: folderRow?.folder ?? ""
+    readonly property real folderId: folderRow?.id ?? -1
     // Only a full application window restores navigation. Standalone previews start in Inbox.
     property bool rememberMailbox: false
     property bool mailboxChosen: false
     readonly property bool restoringMailbox: rememberMailbox && !mailboxChosen && typeof windowSettings.lastMailbox?.key === "string"
-    onNavChanged: if (rememberMailbox && !mailboxChosen) Qt.callLater(restoreMailbox)
+    onNavChanged: {
+        if (folderRow) {
+            const row = rowNow(scope, folderRow)
+            if (row.id === folderId) folderRow = row
+            else setMailbox(scope, mailbox, row, false)
+        }
+        if (rememberMailbox && !mailboxChosen) Qt.callLater(restoreMailbox)
+    }
+    // The row that the sidebar has now for a folder: its name can be new, and a folder that comes
+    // back to the server's list has a new id. A folder that is gone keeps its last row.
+    function rowNow(account, row) {
+        const rows = nav.accounts.find(a => a.id === account)?.rows ?? []
+        return rows.find(r => r.id === row.id) ?? rows.find(r => r.remoteId === row.remoteId) ?? row
+    }
 
     function restoreMailbox() {
         if (!rememberMailbox || mailboxChosen || !nav.accounts.length) return
         const saved = windowSettings.lastMailbox
         if (!saved || typeof saved.key !== "string") { mailboxChosen = true; return }
         const owner = nav.accounts.find(a => a.id === saved.account && a.address === saved.address)
-        if (saved.account >= 0 && !owner) return setMailbox(-1, "inbox", "", false)
+        if (saved.account >= 0 && !owner) return setMailbox(-1, "inbox", null, false)
         const account = owner ? owner.id : -1
         const available = owner ?? nav.accounts[0]
-        if (available.rows.some(r => r.key === saved.key && r.folder === saved.folder))
-            setMailbox(account, saved.key, saved.folder, false)
-        else
-            setMailbox(account, "inbox", "", false)
+        // An older version saved only the name of a folder.
+        const row = available.rows.find(r => r.key === saved.key
+            && (saved.remoteId ? r.remoteId === saved.remoteId : r.folder === saved.folder))
+        if (row) setMailbox(account, saved.key, row, false)
+        else setMailbox(account, "inbox", null, false)
     }
 
     // The sidebar and its counts.
@@ -907,7 +925,7 @@ AppFrame {
         looking: root.Window.active && root.visible && root.mailContentActive && root.mailbox === "inbox"
             && root.folder === "" && !inbox.searching && (!root.compact || root.page > 0)
     }
-    readonly property alias nav: sidebarState.nav
+    property alias nav: sidebarState.nav
     // The sidebar's Outbox: its rows, but a send that counts down or leaves shows itself, not
     // here. A failed or queued one stays.
     readonly property var sidebarOutbox: Object.assign({}, nav.outbox, { count: Math.max(0, compose.outbox.length - compose.sends.quietCount) })
@@ -943,7 +961,7 @@ AppFrame {
     onOutboxViewChanged: Qt.callLater(pickOutbox)
     function pickOutbox() {
         if (!outboxView) return
-        if (outboxRows.count === 0) go(-1, "inbox", "")
+        if (outboxRows.count === 0) go(-1, "inbox")
         else if (list.currentIndex < 0 || list.currentIndex >= outboxRows.count) list.currentIndex = 0
     }
     readonly property var outboxMessage: outboxView && list.currentIndex >= 0 && list.currentIndex < outboxRows.count
@@ -959,7 +977,7 @@ AppFrame {
     function showDraftThread(account, thread) {
         if (thread <= 0 || !accounts.some(a => a.id === account)) return false
         if (currentThread !== thread) {
-            if (!draftsView || (scope >= 0 && scope !== account)) go(account, "drafts", "")
+            if (!draftsView || (scope >= 0 && scope !== account)) go(account, "drafts")
             draftReaderThread = thread
         }
         // Over the summary of the checked drafts, as a row's click in the other mailboxes.
@@ -1032,31 +1050,37 @@ AppFrame {
         .concat(scopeAccount && !singleAccount ? [scopeAccount.name] : []).concat(["Hyperbox"]).join(" · ")
 
     // Opens a mailbox: the list shows it from its top, with no search; the scope follows.
-    function go(account, key, folderName) {
+    // `row` is the sidebar row of a folder; a mailbox needs none.
+    function go(account, key, row) {
         if (singleAccount && account < 0) account = nav.accounts[0].id
+        const same = shows(account, key, row)
         // The mailbox on screen again: back to its newest mail.
-        if (scope === account && mailbox === key && folder === folderName && !query) list.scrollToTop()
-        if (compact || scope !== account || mailbox !== key || folder !== folderName || query)
-            navigation.leaving()
-        setMailbox(account, key, folderName)
+        if (same && !query) list.scrollToTop()
+        if (compact || !same || query) navigation.leaving()
+        setMailbox(account, key, row)
         // The sidebar stays beside a full reader page: a mailbox chosen there shows its list.
         if (readerPaged) showPage(1)
     }
-    function setMailbox(account, key, folderName, revealAccount = true) {
+    function shows(account, key, row) {
+        return scope === account && mailbox === key && folderId === (row?.id ?? -1)
+    }
+    function setMailbox(account, key, row, revealAccount = true) {
         pendingThread = -1
         draftReaderThread = -1
         if (singleAccount && account < 0) account = nav.accounts[0].id
-        const same = scope === account && mailbox === key && folder === folderName
+        const same = shows(account, key, row)
         if (revealAccount && account >= 0 && openAccounts[account] !== true) setOpen(account, true)
         if (rememberMailbox) {
             const owner = nav.accounts.find(a => a.id === account)
-            windowSettings.lastMailbox = { account, address: owner?.address ?? "", key, folder: folderName }
+            // The store can give the folder another id later: the server's id for it stays.
+            windowSettings.lastMailbox = { account, address: owner?.address ?? "", key,
+                folder: row?.folder ?? "", remoteId: row?.remoteId ?? "" }
         }
         searchReturn = null
         list.search.text = ""
         list.search.chips = []
         if (same) {
-            inbox.setView(account, key, folderName)
+            inbox.setView(account, key, folderId)
             if (!draftsView && restoringMailbox && inbox.threadCount > 0 && list.currentIndex < 0 && addedAccount === "") list.currentIndex = 0
             mailboxChosen = true
             return
@@ -1066,9 +1090,9 @@ AppFrame {
         draftRows.clearChecked()
         scope = account
         mailbox = key
-        folder = folderName
+        folderRow = row?.id >= 0 ? rowNow(account, row) : null
         localRead = false
-        inbox.setView(account, key, folderName)
+        inbox.setView(account, key, folderId)
         list.currentIndex = -1
         chosenThread = -1
         pickFirst = true
@@ -1078,7 +1102,7 @@ AppFrame {
     property real pendingThread: -1
     // `chosen`: the person opened the thread (a click on its notification), not an agent.
     function openInboxNotification(account, thread, chosen) {
-        go(account, "inbox", "")
+        go(account, "inbox")
         pendingThread = thread
         if (chosen && thread >= 0) choose(thread)
         if (thread >= 0) openReader()
@@ -1127,10 +1151,10 @@ AppFrame {
         }
     }
     // The same mailbox in the scope people are in: G S, G T, G D, G A (rule 4).
-    function goHere(key) { go(scope, key, "") }
+    function goHere(key) { go(scope, key) }
     // Account n (from 0) in sidebar order: its Inbox, its folders open (G 1 … G 9).
     function goAccount(index) {
-        if (index < nav.accounts.length) go(nav.accounts[index].id, "inbox", "")
+        if (index < nav.accounts.length) go(nav.accounts[index].id, "inbox")
     }
     function setOpen(account, open) {
         openAccounts = Object.assign({}, openAccounts, { [account]: open })
@@ -1150,7 +1174,7 @@ AppFrame {
                 { label: qsTr("Close all groups"), icon: "chevron-right", run: () => setAll(false) }]
     }
 
-    KeyAction { action: "mail.goInbox"; enabled: root.mailKeys; onActivated: root.go(-1, "inbox", "") }
+    KeyAction { action: "mail.goInbox"; enabled: root.mailKeys; onActivated: root.go(-1, "inbox") }
     KeyAction { action: "mail.goStarred"; enabled: root.mailKeys; onActivated: root.goHere("starred") }
     KeyAction { action: "mail.goSent"; enabled: root.mailKeys; onActivated: root.goHere("sent") }
     KeyAction { action: "mail.goDrafts"; enabled: root.mailKeys; onActivated: root.goHere("drafts") }
@@ -1386,7 +1410,7 @@ AppFrame {
     }
     function mailLocation(thread = pendingThread >= 0 ? pendingThread : currentThread) {
         const destination = paged || navigation.hasPage ? page : paneOpen && thread >= 0 && !showSummary ? 2 : 1
-        return { account: scope, key: mailbox, folder, thread, page: destination,
+        return { account: scope, key: mailbox, folder: folderRow, thread, page: destination,
                  text: list.search.text, chips: list.search.chips.slice() }
     }
     function restoreReader(id) {
@@ -1400,7 +1424,7 @@ AppFrame {
         return true
     }
     function restoreLocation(target) {
-        const same = scope === target.account && mailbox === target.key && folder === target.folder
+        const same = shows(target.account, target.key, target.folder)
             && list.search.text === target.text && JSON.stringify(list.search.chips) === JSON.stringify(target.chips)
         pendingThread = -1
         if (same && ((paged && target.page !== 2) || restoreReader(target.thread))) {
@@ -1690,7 +1714,7 @@ AppFrame {
     // A choice in the rail: all accounts opens the Unified Inbox, an account its Inbox.
     function chooseAccount(index) {
         if (overlay.visible) overlay.finishChoice()
-        if (index < 0) go(-1, "inbox", "")
+        if (index < 0) go(-1, "inbox")
         else goAccount(index)
     }
 
@@ -1740,7 +1764,7 @@ AppFrame {
                 accounts: root.sidebarAccounts
                 selectedAccount: root.scope
                 selectedKey: root.mailbox
-                selectedFolder: root.folder
+                selectedFolder: root.folderId
                 unified: root.sidebarTotal
                 countUnread: root.countUnread
                 outbox: root.sidebarOutbox
@@ -1748,8 +1772,8 @@ AppFrame {
                 headerReveal: root.docked && root.scopeFlightNeeded ? dockMotion.progress : 1
                 titleHidden: scopeFlight.visible
                 onComposeClicked: root.compose.newMessage("sidebar")
-                onMailboxActivated: (account, key, folderName) => {
-                    root.go(account, key, folderName)
+                onMailboxActivated: (account, key, folder) => {
+                    root.go(account, key, folder)
                     root.showPage(1)
                 }
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
@@ -1913,12 +1937,12 @@ AppFrame {
                 accounts: root.sidebarAccounts
                 selectedAccount: root.scope
                 selectedKey: root.mailbox
-                selectedFolder: root.folder
+                selectedFolder: root.folderId
                 unified: root.sidebarTotal
                 countUnread: root.countUnread
                 outbox: root.sidebarOutbox
                 onComposeClicked: { overlay.finishChoice(); root.compose.newMessage("sidebar") }
-                onMailboxActivated: (account, key, folderName) => { overlay.finishChoice(); root.go(account, key, folderName) }
+                onMailboxActivated: (account, key, folder) => { overlay.finishChoice(); root.go(account, key, folder) }
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
             }
         }
@@ -2372,7 +2396,7 @@ AppFrame {
             actions: words.actions ?? []
             onActionClicked: index => {
                 if (actions[index].key === "compose") compose.newMessage("empty_state")
-                else root.go(-1, "inbox", "")
+                else root.go(-1, "inbox")
             }
         }
     }

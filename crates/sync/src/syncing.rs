@@ -644,10 +644,18 @@ impl Worker {
         // Check after acquiring the gate. Two readers opening the same search share
         // the first successful download, even when both saw a miss before queuing.
         let key = query.clone();
-        let cached = self
+        let (cached, folders) = self
             .db
-            .call(move |s| s.store.cached_search(account, &key))
+            .call(move |s| {
+                Ok((
+                    s.store.cached_search(account, &key)?,
+                    s.store.folders(account)?,
+                ))
+            })
             .await?;
+        let Some(asked) = crate::search::by_folder_name(query, &folders) else {
+            return Ok((Vec::new(), false));
+        };
         if let Some(page) = &cached
             && crate::search::fresh(page, &self.clock)
             && (page.limit >= limit || !page.more)
@@ -680,7 +688,7 @@ impl Worker {
         let current = self.db.call(move |s| current_cursor(s, account)).await?;
         let page = self
             .source
-            .search(query, limit, current.as_ref(), self)
+            .search(&asked, limit, current.as_ref(), self)
             .await?;
         let parsed = if page.messages.is_empty() {
             ParsedPage::default()

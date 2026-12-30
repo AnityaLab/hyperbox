@@ -338,6 +338,7 @@ impl Test {
             Term::In(FolderRef::Name(name)) => {
                 Forms::folder("f.name = ? COLLATE NOCASE", Value::Text(name.clone()))
             }
+            Term::In(FolderRef::Id(id)) => Forms::folder("f.id = ?", Value::Integer(id.0)),
             Term::Is(State::Unread) => Forms::same("m.seen = 0", None),
             Term::Is(State::Starred) => Forms::same("m.starred = 1", None),
             Term::Is(State::Automated) => Forms::same("m.automated = 1", None),

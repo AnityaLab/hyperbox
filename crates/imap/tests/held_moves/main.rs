@@ -1,6 +1,7 @@
 //! The engine on `ImapSource` and a fake IMAP server: a queued move whose mailbox UID is gone
 //! when it is sent (contract v13, docs/adr/0016 D3). No network, no real accounts.
 
+mod search;
 mod shared;
 
 use std::sync::Arc;

@@ -119,6 +119,8 @@ pub struct Script {
     pub older_pages: VecDeque<Result<Changes>>,
     pub older_cursors: Vec<Option<SyncCursor>>,
     pub search_page: Vec<RemoteSummary>,
+    /// The query of each `search` call, in order.
+    pub searches: Vec<Query>,
     pub search_headers: Vec<String>,
     pub folder_pages: VecDeque<Result<Changes>>,
     /// IDLE-style push (contract v14c): a notify per Folder that `watch` reports. Empty: no
@@ -422,14 +424,15 @@ impl MailSource for Fake {
 
     fn search<'a>(
         &'a self,
-        _query: &'a Query,
+        query: &'a Query,
         limit: usize,
         _cursor: Option<&'a SyncCursor>,
         stored: &'a dyn hyperbox_core::contract::source::StoredMessages,
     ) -> BoxFuture<'a, Result<SearchPage>> {
         Box::pin(async move {
             let (mut messages, more) = {
-                let script = self.call("search")?;
+                let mut script = self.call("search")?;
+                script.searches.push(query.clone());
                 (
                     script
                         .search_page

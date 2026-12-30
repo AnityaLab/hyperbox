@@ -300,7 +300,7 @@ Item {
     }
     function sourceFolder(c) {
         if (!shell.threads.searching) {
-            if (shell.folder) return c.folders.find(f => f.name === shell.folder)?.id ?? -1
+            if (shell.folderId >= 0) return c.folders.find(f => f.id === shell.folderId)?.id ?? -1
             const active = c.folders.find(f => f.role === shell.mailbox && f.current)
             if (active) return active.id
         }

@@ -267,6 +267,13 @@ A folder that does not open does not stop the sync of the other folders. `Change
 - **JMAP and the Gmail API** ask about the whole account, never about one folder. Their list is always empty.
 - **Limit.** A full sync starts without positions. A folder that is closed during a full sync is read from the start when it opens, and mail that the server lost there in the meantime stays in the store until the next full sync.
 
+## Contract v22 (2026-12-30, owner-approved)
+One folder in a query by its ID, `FolderRef::Id(FolderId)`. Two folders of an account can have the same name: IMAP, Graph and JMAP give only the last part of the path, so "2026" in Work and "2026" in Home are both "2026". Before v22 the app opened a folder by its name: the two folders showed one mixed list and one number, and a move took the email from the first of them.
+- **The app sets it, a person never types it.** The list, the numbers of the sidebar, the chosen Archive folder and the source of a move use the ID. A typed `in:name` keeps `FolderRef::Name` and finds every folder with this name.
+- **A source does not know the ID.** The engine puts the name of the folder in its place before it asks a source (`sync::search::by_folder_name`), so the server can also give mail of the other folder with this name. The reader of the hits checks each one against the ID in the store and does not show it. A folder that the store does not have gives no hits and no request. Without its ID, `-in:` leaves out nothing at the server, because its name would also leave out mail of the other folder. A source that gets an ID refuses the query (`Invalid`).
+- **A saved server search keeps the ID in its key**, so each folder has its own result.
+- **The ID belongs to the store of one computer.** The settings outlive the store and go into an export file, so they keep the server's own ID for the folder (`remote_id`): in the last mailbox on screen and in the view options. Older versions kept the name there. A name still opens the first folder that has it, and its view options count until the folder gets its own.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.
@@ -294,7 +301,7 @@ A background request can decline to start a transfer while the command connectio
 
 ### Interactive server search
 
-The store resolves an unfinished free word with FTS5 prefix matching. The provider receives the parsed clauses after account scoping. A search returns a bounded page of matching headers. It may update the IMAP copy identity map under the account page lock. It cannot advance sync or infer a deletion. The engine caches results through the same optimistic overlays and body-preserving upsert as a folder open. It returns distinct thread identities, including messages whose body matched only on the server.
+The store resolves an unfinished free word with FTS5 prefix matching. The provider receives the parsed clauses after account scoping, with the name of a folder in the place of its ID (contract v22). A search returns a bounded page of matching headers. It may update the IMAP copy identity map under the account page lock. It cannot advance sync or infer a deletion. The engine caches results through the same optimistic overlays and body-preserving upsert as a folder open. It returns distinct thread identities, including messages whose body matched only on the server.
 
 The mail database keeps the ordered provider IDs of the 32 most recently fetched searches per account, including empty pages. Each record has the parsed provider query, the time of the successful response, its requested limit and whether more results exist. Local thread IDs are resolved again on read so deleted messages and changed thread assignments follow the current store. An adequate page is fresh for five minutes. A stale page stays visible during a refresh or a network failure. Successful refreshes replace membership.
 

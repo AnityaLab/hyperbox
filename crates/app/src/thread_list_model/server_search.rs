@@ -75,6 +75,8 @@ fn remote_filters(query: &Query, folders: &[hyperbox_core::contract::model::Fold
         Term::In(FolderRef::Name(name)) => {
             folders.iter().any(|f| f.name.eq_ignore_ascii_case(name))
         }
+        // The provider looks for the folder by its name, which another folder can have too.
+        Term::In(FolderRef::Id(_)) => true,
         Term::Is(State::Unread | State::Starred | State::Automated) | Term::Account(_) => true,
         _ => false,
     };
@@ -523,7 +525,7 @@ impl qobject::ThreadListModel {
 mod tests {
     use super::*;
     use hyperbox_core::contract::model::{Folder, FolderId, FolderRole};
-    use hyperbox_core::contract::query::parse;
+    use hyperbox_core::contract::query::{FolderRef, parse};
 
     #[test]
     fn changing_search_mode_cancels_paging_only_once() {
@@ -583,9 +585,11 @@ mod tests {
         let query =
             parse("in:archive in:hidden -in:spam is:unread -is:automated has:attachment invoice")
                 .unwrap();
+        // The folder on screen stays, also when the account does not have it any more.
+        let open = Term::In(FolderRef::Id(FolderId(2)));
         assert_eq!(
-            remote_filters(&query, &[spam]),
-            parse("-in:spam is:unread -is:automated").unwrap()
+            remote_filters(&query.and(open.clone()), &[spam]),
+            parse("-in:spam is:unread -is:automated").unwrap().and(open)
         );
     }
 }
