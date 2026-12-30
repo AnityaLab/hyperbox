@@ -1417,6 +1417,29 @@ pub(crate) mod tests {
         assert_eq!(free_tone(&all), 2);
     }
 
+    #[test]
+    fn only_jmap_of_the_password_accounts_keeps_mail_in_many_folders() {
+        let many = |backend| {
+            let account = new_account(
+                "me@example.com".into(),
+                "Me".into(),
+                1,
+                ProfileId::Generic,
+                (
+                    ServiceConfig::new(backend, CredentialRef::Password),
+                    ServiceConfig::new(SubmitBackend::Jmap, CredentialRef::Password),
+                ),
+                None,
+            );
+            assert!(!account.semantics.no_folder);
+            account.semantics.many_folders
+        };
+        assert!(many(MailBackend::Jmap {
+            session: "https://api.example.com/session".into(),
+        }));
+        assert!(!many(MailBackend::Graph));
+    }
+
     /// The "Archive folder" choice: the list leaves out the Folders with another job, a choice
     /// saves next to the other settings, Automatic removes it, and a Folder that is not on the
     /// server or has another job (the Inbox) is refused with nothing saved.
@@ -1437,7 +1460,9 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|f| f["name"].as_str())
             .collect();
-        assert!(names.contains(&"Travel"), "{names:?}");
+        for own in ["Travel", "Travel/2026"] {
+            assert!(names.contains(&own), "{own} is not in {names:?}");
+        }
         for other in [
             "Inbox",
             "Sent",
