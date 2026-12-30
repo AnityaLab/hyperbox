@@ -561,7 +561,7 @@ async fn a_page_of_the_inbox_names_the_mailbox_that_never_opened() {
         s.copy("INBOX", 1, "Shared");
         s.refuse("Shared", REFUSED);
     }
-    let (_, cursor) = sync_all(&world.source(), None, 10).await;
+    let (_, cursor, _) = sync(&world.source(), None, 10).await;
 
     let source = world.source();
     let (page, state) = source

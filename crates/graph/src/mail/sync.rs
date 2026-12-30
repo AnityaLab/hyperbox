@@ -252,7 +252,6 @@ impl GraphMail {
                     }
                     folder.unopened = true;
                     folder.pending = false;
-                    state.turn = i + 1;
                 }
                 Err(err) => return Err(err),
             }
