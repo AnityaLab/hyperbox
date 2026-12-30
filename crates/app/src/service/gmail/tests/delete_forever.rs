@@ -167,9 +167,8 @@ impl Person {
                     return Some(error);
                 }
             }
-            if self.mailbox.lock().unwrap().mail[0].1.is_none() {
-                return None;
-            }
+            // The server has the message no more: the delete is done.
+            self.mailbox.lock().unwrap().mail[0].1?;
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("no answer to the delete");
