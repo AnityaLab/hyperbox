@@ -163,6 +163,17 @@ impl MailSource for GraphMail {
         Box::pin(async move { self.recheck(ids).await.map_err(|e| self.contract(e)) })
     }
 
+    fn recheck_actions<'a>(
+        &'a self,
+        ids: &'a [String],
+    ) -> BoxFuture<'a, contract::Result<Vec<Change>>> {
+        Box::pin(async move {
+            self.recheck_refused(ids)
+                .await
+                .map_err(|e| self.contract(e))
+        })
+    }
+
     fn older<'a>(
         &'a self,
         from: Option<&'a SyncCursor>,
