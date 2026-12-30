@@ -51,7 +51,8 @@ Item {
         ReaderToolbar {
             id: toolbar
             width: 900
-            place: "trash"
+            place: "folder"
+            forever: true
             onArchiveClicked: test.log.push("archive")
             onDeleteClicked: test.log.push("delete")
         }
@@ -86,7 +87,7 @@ Item {
         steps: [
             { what: "the bars are laid out", until: () => toolbar.width > 0 && test.button(toolbar, "Move to Inbox") !== null,
               then: () => {
-                  check(test.button(toolbar, "Delete forever") !== null, "in Trash, Delete reads Delete forever")
+                  check(test.button(toolbar, "Delete forever") !== null, "forever: Delete reads Delete forever")
                   test.click(test.button(toolbar, "Move to Inbox"))
                   test.click(test.button(toolbar, "Delete forever"))
                   check(test.log.join() === "archive,delete", "the renamed buttons send archiveClicked and deleteClicked; got " + test.log)

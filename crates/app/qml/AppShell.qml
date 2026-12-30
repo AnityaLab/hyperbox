@@ -464,6 +464,7 @@ AppFrame {
             return
         }
         if (r.kind === "move") inbox.moveThreads(JSON.stringify(r.rows), r.name)
+        else if (r.kind === "forever") inbox.deleteForever(JSON.stringify(r.rows))
         for (const row of r.rows) {
             if (r.kind === "archive") inbox.archive(row.id)
             else if (r.kind === "delete") inbox.trash(row.id)
@@ -475,7 +476,7 @@ AppFrame {
             const ids = r.rows.map(row => row.id)
             if (r.kind === "archive") offerUnarchive(ids)
             else offerUndoTrash(ids)
-        }
+        } else if (r.kind === "forever") showDeletedForever(r.rows.map(row => row.id))
     }
     function threadCount(n) { return n === 1 ? qsTr("1 thread") : qsTr("%1 threads").arg(n.toLocaleString(Format.locale, "f", 0)) }
     // After an archive (E, the row's button, a row swipe, a selection): the toast offers Undo (Z).
@@ -493,6 +494,10 @@ AppFrame {
             for (const id of ids) MailService.undoTrash(id)
             if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
         })
+    }
+    // Nothing brings these back, so the toast has no Undo, and it takes the place of an older one.
+    function showDeletedForever(ids) {
+        compose.showToast({ message: qsTr("Deleted %1 forever").arg(threadCount(ids.length)), icon: "trash" })
     }
     function searchSender(address) {
         if (!address) return
@@ -677,13 +682,12 @@ AppFrame {
         // calendar) on its own, and shows again with the checks when the mail comes back.
         visible: root.mailContentActive && root.selecting && !root.readerPaged && !root.paletteOpen && !commands.opened && root.removal === null
         count: root.checks.checkedCount
-        place: root.draftsView ? "drafts" : root.mailbox === "trash" && root.folder === "" ? "trash"
-            : root.mailbox === "inbox" && root.folder === "" && !inbox.searching ? "inbox" : "folder"
+        place: root.draftsView ? "drafts" : root.mailbox === "inbox" && root.folder === "" && !inbox.searching ? "inbox" : "folder"
         markLabel: root.selection.unread ? qsTr("Mark as read") : qsTr("Mark as unread")
         starLabel: root.selection.starred ? qsTr("Unstar") : qsTr("Star")
         moveBlocked: (root.selection.accounts?.length ?? 0) > 1 ? qsTr("Pick threads from one account to move them.") : ""
-        // Delete forever needs the engine's call.
-        deleteBlocked: place === "trash" ? qsTr("Delete forever is not available yet.") : ""
+        forever: actions.checkedForever
+        deleteBlocked: forever ? actions.offlineReason(root.accounts.filter(a => root.selection.accounts?.includes(a.id)).map(a => a.address)) : ""
         menuOpen: actions.menu.visible && actions.fromBar
         onClearClicked: root.checks.clearChecked()
         onArchiveClicked: root.archive("selection_bar")
