@@ -117,8 +117,8 @@ impl Service {
     }
 
     /// Starts a sign-in, gives its page to `browser`, and waits for the grant. The caller's
-    /// ticket bounds the wait. `gmail_api`: the Account reads the Gmail API, whose grant has the
-    /// legacy Gmail scope. `hint`: the address Google's page offers first.
+    /// ticket bounds the wait. `gmail_api`: the Account reads the Gmail API, whose grant can have
+    /// the legacy Gmail scope. `hint`: the address Google's page offers first.
     pub(super) async fn google_sign_in(
         &self,
         gmail_api: bool,
