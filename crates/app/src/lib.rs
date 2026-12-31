@@ -63,6 +63,8 @@ pub mod startup;
 pub mod system_setup;
 pub mod text_editor;
 pub mod themes;
+// Its bridge has a signal with one argument more than Clippy allows, and takes no attribute itself.
+#[allow(clippy::too_many_arguments)]
 pub mod thread_list_model;
 pub mod thread_reader;
 pub mod tray;

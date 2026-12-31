@@ -151,7 +151,7 @@ Item {
             // The menu is still open as its Archive closes the window.
             { what: "Archive in its menu", until: () => choice(second.actions.menu, "archive"),
               then: () => click(choice(second.actions.menu, "archive")) },
-            { what: "the archived thread's window closes", until: () => test.closed === 2 && shell.threads.rowOf(test.other) < 0, then: () => {
+            { what: "the archived thread's window closes", until: () => test.closed === 2 && shell.threads.rowOf(test.other) < 0 && shell.toast.visible, then: () => {
                 check(test.windows.length === 1 && shows(test.windows[0], test.open), "the other window stays")
                 check(shell.threads.rowOf(test.open) >= 0, "and its thread too")
                 check(shell.toast.visible && shell.toast.action === "Undo", "the main window offers Undo")
@@ -178,7 +178,7 @@ Item {
             } },
             { what: "Delete in a window", until: () => ready(test.windows[0]), then: () => key(Qt.Key_Delete) },
             { what: "the deleted thread's window closes",
-              until: () => test.closed === 5 && test.windows.length === 0 && shell.threads.rowOf(test.open) < 0,
+              until: () => test.closed === 5 && test.windows.length === 0 && shell.threads.rowOf(test.open) < 0 && shell.toast.visible,
               then: () => {
                   check(shell.toast.message === "Moved 1 thread to Trash" && shell.toast.action === "Undo", "the main window offers Undo of the delete")
                   shell.toast.actionClicked()
