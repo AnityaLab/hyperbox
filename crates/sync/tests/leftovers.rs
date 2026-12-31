@@ -79,6 +79,19 @@ async fn mail_in_trash_that_the_server_does_not_have_goes_after_one_question() {
     assert_eq!(asked(&t).len(), 2, "it asks once");
 }
 
+/// The server could say only that a copy is gone, and another copy is still there.
+#[tokio::test(start_paused = true)]
+async fn mail_that_is_in_another_folder_too_gives_no_question() {
+    let fake = Fake::new(folders());
+    let both = new(3, &["Trash", "Travel"], Flags::default(), None);
+    fake.page(vec![both], "c1", false);
+    let t = setup(imap_account(), fake).await;
+    t.start();
+    run_for(1).await;
+    assert_eq!(stored(&t).await, ["m3"]);
+    assert_eq!(asked(&t), Vec::<Vec<String>>::new());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_question_deletes_nothing_and_comes_again() {
     let fake = Fake::new(folders());

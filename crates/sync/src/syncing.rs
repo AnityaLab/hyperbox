@@ -275,9 +275,22 @@ impl Worker {
             return Ok(());
         };
         let mut failed = None;
-        for ids in folders {
+        for folder in folders {
+            let ids = self
+                .db
+                .call(move |s| s.store.folder_head(account, &folder, u32::MAX))
+                .await?;
+            // In chunks, so app reads do not wait for one long store call.
             for ids in ids.chunks(SWEEP_CHUNK) {
-                let changes = match self.source.recheck_members(ids).await {
+                let ids = ids.to_vec();
+                let ids = self
+                    .db
+                    .call(move |s| leftovers::asked(s, account, ids))
+                    .await?;
+                if ids.is_empty() {
+                    continue;
+                }
+                let changes = match self.source.recheck_members(&ids).await {
                     Ok(changes) => changes,
                     // The other Folder can still answer.
                     Err(e) => {

@@ -37,13 +37,13 @@ impl Queue {
     }
 }
 
-/// The Messages to ask for in Trash and in Spam. `None` when there is nothing to do: another
+/// The ids of Trash and Spam on the server. `None` when there is nothing to do: another
 /// provider, or an Account that is done. A Folder that did not open is asked in a later sync.
 pub(crate) fn unchecked(
     s: &State,
     account: AccountId,
     unopened: &[FolderId],
-) -> Result<Option<Vec<Vec<String>>>> {
+) -> Result<Option<Vec<String>>> {
     let profile = crate::local::account(s.store.as_ref(), account)?;
     if !matches!(profile.mail.backend, MailBackend::Imap(_))
         || s.queue.leftovers_checked(account)?
@@ -54,12 +54,16 @@ pub(crate) fn unchecked(
     if folders.iter().any(|(id, _)| unopened.contains(id)) {
         return Ok(None);
     }
+    Ok(Some(
+        folders.into_iter().map(|(_, folder)| folder).collect(),
+    ))
+}
+
+/// Those of `ids` that the server is asked about. Each id is a look in the store: give a part of
+/// a Folder in one call.
+pub(crate) fn asked(s: &State, account: AccountId, ids: Vec<String>) -> Result<Vec<String>> {
     let waiting = s.queue.pending(account)?;
-    let ids = folders.iter().map(|(_, folder)| {
-        let ids = s.store.folder_head(account, folder, u32::MAX)?;
-        only_there(s, account, ids, &waiting)
-    });
-    ids.collect::<Result<_>>().map(Some)
+    only_there(s, account, ids, &waiting)
 }
 
 /// Keeps what the server says is gone, except Messages that got a job or another Folder while
