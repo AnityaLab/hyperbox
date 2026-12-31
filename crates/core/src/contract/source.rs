@@ -250,11 +250,13 @@ pub const CALENDAR_PUSH: &str = "\0hyperbox:calendar";
 
 pub use super::draft::DraftMirror;
 
-/// Who waits for a transfer (contract v11).
+/// Who waits for a transfer (contract v11) or for a change (`Bulk`: contract v26).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Priority {
     /// A person waits: preview, save, open, copy or drag.
     Now,
+    /// A large job that takes turns with the sync.
+    Bulk,
     /// A download ahead of need: the lowest priority, below sync and body downloads.
     Background,
 }
@@ -528,6 +530,23 @@ pub trait MailSource: Send + Sync {
     /// id outside the trash and Spam, or [`Applied::Unknown`] when a mailbox UID does not name a
     /// Message in the trash or in Spam any more; never `Renamed`.
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>>;
+
+    /// Does many actions, each on another Message (contract v26): one result for each action, in
+    /// the same order. Each result is about its own action, and it is final. A source that sends
+    /// one request for many Messages and gets one refusal for all of them finds the bad Message
+    /// itself (`groups::split`).
+    ///
+    /// The default calls `apply` for one action after the other. After an error that stops the
+    /// account (no connection, sign-in, blocked, a server that asks to wait) it calls nothing
+    /// more, and the other actions get the same error.
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<Result<Applied>>> {
+        let _ = priority;
+        Box::pin(crate::groups::one_by_one(self, actions))
+    }
 
     /// Stores `raw` in the Folder `folder` (a `RemoteFolder::remote_id`) with `flags`: the Sent
     /// copy of a Message sent over SMTP. Gmail keeps its own Sent copy and uses this only for

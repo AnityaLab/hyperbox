@@ -309,6 +309,18 @@ A person can mark thousands of emails at once. Before v25 each email was its own
 - **`Store::apply_edits(account, &[Edit])`** saves the flags and folders of many emails of one account in one transaction, and refreshes each thread one time. An `Edit` has the `remote_id`, and the new flags, the new folders, or both. The edits apply in the order of the list, so for one email the later value counts.
 - **All or nothing.** An email that is not in the store gives `NotFound`, and nothing is saved. The engine then saves the others one by one.
 
+## Contract v26 (2026-12-31, owner-approved)
+The queue can give many equal changes to a provider in one call. Before v26 each email was its own call, so an archive of 5,000 emails was 5,000 round trips.
+- **`MailSource::apply_all(&[Action], Priority)`** gives one result for each action, in the same order. Each result is about its own action, and it is final. The default calls `apply` for one action after the other and stops at an error of the account; the other actions then get the same error.
+- **`Priority::Bulk`** is a large job that takes turns with the sync. The queue gives `Now` for a small group and `Bulk` for a large one.
+- **A source finds the bad email itself.** When one request for many emails gets one refusal, the source sends it again in halves (`hyperbox_core::groups::split`). A server error or a lost connection is no refusal, and it ends the search.
+
+### The groups of the queue
+- The oldest job that may go is the first one of a group. The next jobs with the same change join it, at most 1,000. A job with an error of its own, a permanent delete, a Sent copy and a `Moved` marker go alone. An email is never in a group twice, because a job waits for the earlier jobs of its email.
+- **The size is learned** (`crates/sync/src/pace.rs`), because the queue does not know if a source sends one request for a group or one for each email. It starts with 5, grows fourfold after a full group in less than half a second, and halves after a group that took more than one second. The time that is left in the slice also limits a group. So a folder that opens still waits for about 2 seconds.
+- **The answers** are first noted in memory, then saved in parts. A job whose end the disk did not take never goes out again in this run.
+- **A server error** that one job of a group has is about its email: it counts, and the next job goes alone to show if the server works. An error that more jobs of the group have is one error of the server: it counts for no job, and the next group has half the size. So an email that breaks each group is alone after some tries, and only then its errors count.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.

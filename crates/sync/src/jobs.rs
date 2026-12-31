@@ -25,6 +25,9 @@
 //! job waits longer after each ([`wait_after`]), and after [`MAX_ATTEMPTS`] it is `failed`
 //! until the person retries or discards it. Offline tries do not count.
 //!
+//! Jobs that make the same change of different Messages go to the source in one call
+//! ([`Queue::claim_group`]). A server error that the whole group gets counts for none of them.
+//!
 //! Order: a job waits while an earlier job of the same Message is in the queue (in any state,
 //! also `failed`), because each job names the Message by the `remote_id` that the jobs before
 //! it leave, and a later flag or move must not overtake an earlier one. Sent copies (no
@@ -55,6 +58,36 @@ pub enum Job {
     /// Never sent: the server moved the Message to `folder` and did not say its new
     /// `remote_id`. While this marker is there, the Message's jobs are held.
     Moved { folder: Option<String> },
+}
+
+impl Job {
+    /// Whether `other` makes the same change of another Message, so both can go in one call. A
+    /// permanent delete goes alone: its end can start another search for the Message.
+    fn joins(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Apply(Action::Delete { .. }), _) => false,
+            (Self::Apply(a), Self::Apply(b)) => same_change(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Whether two actions differ only in their Message.
+pub(crate) fn same_change(a: &Action, b: &Action) -> bool {
+    match (a, b) {
+        (Action::SetFlags { changes: a, .. }, Action::SetFlags { changes: b, .. }) => a == b,
+        (
+            Action::Move { add, remove, .. },
+            Action::Move {
+                add: to,
+                remove: from,
+                ..
+            },
+        ) => add == to && remove == from,
+        (Action::Trash { .. }, Action::Trash { .. })
+        | (Action::Delete { .. }, Action::Delete { .. }) => true,
+        _ => false,
+    }
 }
 
 /// The Message a job is for.
@@ -101,6 +134,9 @@ const READY: &str = "a.account = ?1 AND a.state = 'queued' AND NOT EXISTS (
     SELECT 1 FROM actions b
     WHERE b.account = a.account AND b.remote_id IS a.remote_id AND b.id < a.id)";
 
+/// For a group, [`Queue::claim_group`] looks at this many times its size of the waiting jobs.
+const LOOK: usize = 4;
+
 /// A job that failed for good, for the person to retry or discard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedJob {
@@ -127,15 +163,15 @@ pub(crate) struct Taken {
     /// Without its bytes.
     pub job: Queued,
     pub after: Option<AfterMove>,
-    /// The Message whose `remote_id` a move kept ([`Queue::moved_in_place`]).
-    pub in_place: Option<String>,
 }
 
 impl Queue {
     /// The Account's changes that wait for their end to be saved.
-    pub(crate) fn taken(&self, account: AccountId) -> Vec<Taken> {
+    pub(crate) fn taken(&self, account: AccountId) -> Vec<i64> {
         let of_account = self.taken.values().filter(|t| t.account == account);
-        of_account.cloned().collect()
+        let mut ids: Vec<i64> = of_account.map(|t| t.job.id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn has_job(&self, id: i64) -> Result<bool> {
@@ -148,8 +184,9 @@ impl Queue {
 
     /// The Account's jobs that are `sending` while its loop sends none, and that no server is known
     /// to have taken: what became of the last try could not be saved. Such a try counts as a server
-    /// error, so the job waits, and it is `failed` in the end. Returns the jobs that are `failed`
-    /// now, without the permanent deletes ([`Self::stuck_deletes`]).
+    /// error, so the job waits, and it is `failed` in the end. Of a group no job counts it: they
+    /// only wait. Returns the jobs that are `failed` now, without the permanent deletes
+    /// ([`Self::stuck_deletes`]).
     pub(crate) fn count_cut_jobs(
         &mut self,
         account: AccountId,
@@ -168,6 +205,12 @@ impl Queue {
             .collect::<rusqlite::Result<_>>()
             .db()?;
         cut.retain(|(id, _)| !self.taken.contains_key(id));
+        if cut.len() > 1 {
+            let ids: Vec<i64> = cut.iter().map(|(id, _)| *id).collect();
+            let next_at = now_ms + wait_after(1).as_millis() as i64;
+            self.retry_jobs(&ids, next_at, error)?;
+            return Ok(0);
+        }
         let mut failed = 0;
         for (id, delete) in cut {
             failed += usize::from(self.count_failure(id, now_ms, error)? && !delete);
@@ -192,49 +235,96 @@ impl Queue {
     }
 
     /// The Account's oldest job that may go at `now_ms` (module doc), now `sending`.
+    #[cfg(test)]
     pub fn claim_job(&mut self, account: AccountId, now_ms: i64) -> Result<Option<Queued>> {
-        let row = self
-            .conn
-            .query_row(
-                &format!(
-                    "UPDATE actions SET state = 'sending' WHERE id = (
-                         SELECT a.id FROM actions a WHERE {READY} AND a.next_at <= ?2
-                         ORDER BY a.id LIMIT 1)
-                     RETURNING id, job, raw, header"
-                ),
-                params![account.0, now_ms],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<Vec<u8>>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .db()?;
-        row.map(|(id, job, raw, header)| {
-            Ok(Queued {
-                id,
-                job: parse(&job)?,
-                raw: raw.unwrap_or_default(),
-                header,
-            })
-        })
-        .transpose()
+        Ok(self.claim_group(account, now_ms, 1)?.pop())
     }
 
-    /// A job that waits for the account (offline, sign-in, a server that asked to wait), not
-    /// for itself: it goes again at `next_at_ms` and its count stays.
-    pub fn retry_job(&self, id: i64, next_at_ms: i64, error: &Error) -> Result<()> {
+    /// The Account's oldest job that may go at `now_ms` (module doc), and the next jobs that make
+    /// the same change of other Messages: at most `limit` jobs, now `sending`. A job that the
+    /// server failed before goes alone.
+    ///
+    /// It looks at a few times `limit` of the waiting jobs, not at all of them: the queue can hold
+    /// thousands.
+    pub fn claim_group(
+        &mut self,
+        account: AccountId,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<Queued>> {
+        let tx = self.conn.transaction().db()?;
+        let first = tx
+            .prepare_cached(&format!(
+                "SELECT a.id, a.job, a.raw, a.header, a.attempts FROM actions a
+                 WHERE {READY} AND a.next_at <= ?2 ORDER BY a.id LIMIT 1"
+            ))
+            .db()?
+            .query_row(params![account.0, now_ms], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, u32>(4)?,
+                ))
+            })
+            .optional()
+            .db()?;
+        let Some((id, job, raw, header, attempts)) = first else {
+            return Ok(Vec::new());
+        };
+        let mut group = vec![Queued {
+            id,
+            job: parse(&job)?,
+            raw: raw.unwrap_or_default(),
+            header,
+        }];
+        if attempts == 0 && limit > 1 {
+            let mut near = tx
+                .prepare_cached(&format!(
+                    "SELECT a.id, a.job, a.header FROM (
+                         SELECT id, account, remote_id, state, job, header, next_at, attempts
+                         FROM actions WHERE account = ?1 AND state = 'queued' AND id > ?3
+                         ORDER BY id LIMIT ?4) a
+                     WHERE {READY} AND a.next_at <= ?2 AND a.attempts = 0 ORDER BY a.id"
+                ))
+                .db()?;
+            let look = i64::try_from(limit.saturating_mul(LOOK)).unwrap_or(i64::MAX);
+            let mut rows = near.query(params![account.0, now_ms, id, look]).db()?;
+            while group.len() < limit
+                && let Some(row) = rows.next().db()?
+            {
+                let job: Job = parse(&row.get::<_, String>(1).db()?)?;
+                if group[0].job.joins(&job) {
+                    group.push(Queued {
+                        id: row.get(0).db()?,
+                        job,
+                        raw: Vec::new(),
+                        header: row.get(2).db()?,
+                    });
+                }
+            }
+        }
+        let ids: Vec<i64> = group.iter().map(|job| job.id).collect();
+        tx.execute(
+            "UPDATE actions SET state = 'sending' WHERE id IN (SELECT value FROM json_each(?))",
+            [json(&ids)?],
+        )
+        .db()?;
+        tx.commit().db()?;
+        Ok(group)
+    }
+
+    /// Jobs that wait for the account (offline, sign-in, a server that asked to wait), not for
+    /// themselves: they go again at `next_at_ms` and their count stays.
+    pub fn retry_jobs(&self, ids: &[i64], next_at_ms: i64, error: &Error) -> Result<()> {
         let (kind, text) = stored(error);
         self.conn
             .execute(
                 "UPDATE actions SET state = 'queued', next_at = ?,
                      error_kind = coalesce(?, error_kind), error = coalesce(?, error)
-                 WHERE id = ?",
-                params![next_at_ms, kind, text, id],
+                 WHERE id IN (SELECT value FROM json_each(?))",
+                params![next_at_ms, kind, text, json(&ids)?],
             )
             .db()
             .map(drop)
@@ -397,6 +487,7 @@ impl Queue {
         ))
     }
 
+    #[cfg(test)]
     pub fn finish_job(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM actions WHERE id = ?", [id])
@@ -407,38 +498,14 @@ impl Queue {
     /// The server gave the Message the `remote_id` `new`: its later jobs use it.
     pub fn rename(&mut self, account: AccountId, old: &str, new: &str) -> Result<()> {
         let tx = self.conn.transaction().db()?;
-        for (id, job) in rows(&tx, account, old, &["queued", "held", "failed"])? {
-            let job = match job {
-                Job::Apply(action) => Job::Apply(with_remote_id(action, new)),
-                other => other,
-            };
-            tx.execute(
-                "UPDATE actions SET remote_id = ?, job = ? WHERE id = ?",
-                params![new, json(&job)?, id],
-            )
-            .db()?;
-        }
-        crate::edits::rename_base(&tx, account, old, new)?;
-        let deletes = crate::deletes::rename(&tx, account, old, new)?;
-        crate::edits::prune(&tx, account, new)?;
-        keep_in_full_sync(&tx, account, new)?;
-        crate::edits::clear(&tx, account, old)?;
+        let deletes = rename_jobs(&tx, account, old, new)?;
         tx.commit().db()?;
         self.deletes_pending |= deletes;
         Ok(())
     }
 
-    /// A move or trash kept the Message's `remote_id` (`Applied::Unchanged`). A full sync in
-    /// progress may have read the destination before the move and the origin after it, so no
-    /// page gives the Message: its sweep keeps it.
-    pub fn moved_in_place(&mut self, account: AccountId, remote_id: &str) -> Result<()> {
-        keep_in_full_sync(&self.conn, account, remote_id)
-    }
-
-    /// An IMAP move that the source could not give a new `remote_id` for (no COPYUID). A
-    /// `Moved` marker with the move's destination Folder holds the Message's later jobs, and
-    /// new jobs for the old id. The engine syncs at once; the end of that sync run decides
-    /// ([`Queue::markers`], [`Queue::release`], [`Queue::drop_held`]).
+    /// [`hold_jobs`] for the end of a move, in a transaction of its own.
+    #[cfg(test)]
     pub fn hold(
         &mut self,
         account: AccountId,
@@ -736,8 +803,38 @@ pub fn add_action(
     }
 }
 
+/// The server gave the Message the `remote_id` `new`: its later jobs use it, and the journal has
+/// no row of the old one any more. Returns whether its permanent delete goes on with the new id.
+pub(crate) fn rename_jobs(
+    conn: &Connection,
+    account: AccountId,
+    old: &str,
+    new: &str,
+) -> Result<bool> {
+    for (id, job) in rows(conn, account, old, &["queued", "held", "failed"])? {
+        let job = match job {
+            Job::Apply(action) => Job::Apply(with_remote_id(action, new)),
+            other => other,
+        };
+        conn.execute(
+            "UPDATE actions SET remote_id = ?, job = ? WHERE id = ?",
+            params![new, json(&job)?, id],
+        )
+        .db()?;
+    }
+    crate::edits::rename_base(conn, account, old, new)?;
+    let deletes = crate::deletes::rename(conn, account, old, new)?;
+    crate::edits::prune(conn, account, new)?;
+    keep_in_full_sync(conn, account, new)?;
+    crate::edits::clear(conn, account, old)?;
+    Ok(deletes)
+}
+
 /// Holds the jobs of a Message whose `remote_id` is no longer known, behind a `Moved` marker
-/// with the Folder to look in.
+/// with the Folder to look in: an IMAP move that the source could not give a new `remote_id` for
+/// (no COPYUID). It holds the Message's later jobs, and new jobs for the old id. The engine syncs
+/// at once; the end of that sync run decides ([`Queue::markers`], [`Queue::release`],
+/// [`Queue::drop_held`]).
 pub(crate) fn hold_jobs(
     conn: &Connection,
     account: AccountId,
@@ -796,17 +893,20 @@ pub fn insert(
     .db()
 }
 
-/// A full sync in progress counts the Message as seen, so its sweep keeps it.
+/// A full sync in progress counts the Message as seen, so its sweep keeps it. A move that kept the
+/// `remote_id` needs this too: the sync may have read the destination before the move and the
+/// origin after it, so no page gives the Message.
 pub(crate) fn keep_in_full_sync(
     conn: &Connection,
     account: AccountId,
     remote_id: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR IGNORE INTO seen (account, remote_id)
          SELECT account, ? FROM full_sync WHERE account = ?",
-        params![remote_id, account.0],
     )
+    .db()?
+    .execute(params![remote_id, account.0])
     .db()
     .map(drop)
 }

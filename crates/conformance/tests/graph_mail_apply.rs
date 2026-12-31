@@ -17,7 +17,8 @@ use hyperbox_core::contract::model::{
 };
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::{
-    Action, Applied, Change, Changes, MailCapabilities, MailSource, RemoteFolder, SyncCursor,
+    Action, Applied, Change, Changes, MailCapabilities, MailSource, Priority, RemoteFolder,
+    SyncCursor,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_graph::{Graph, GraphMail, MailboxLimit};
@@ -616,6 +617,13 @@ impl Held {
     fn inner(&self) -> Arc<GraphMail> {
         self.inner.lock().unwrap().clone()
     }
+
+    /// The source of the next start takes the place of this one, when there is one.
+    fn restarted(&self) {
+        if let Some(mail) = self.restart.lock().unwrap().take() {
+            *self.inner.lock().unwrap() = Arc::new(mail);
+        }
+    }
 }
 
 impl MailSource for Held {
@@ -664,9 +672,18 @@ impl MailSource for Held {
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(async move {
             let applied = self.inner().apply(action).await;
-            if let Some(mail) = self.restart.lock().unwrap().take() {
-                *self.inner.lock().unwrap() = Arc::new(mail);
-            }
+            self.restarted();
+            applied
+        })
+    }
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<Result<Applied>>> {
+        Box::pin(async move {
+            let applied = self.inner().apply_all(actions, priority).await;
+            self.restarted();
             applied
         })
     }
