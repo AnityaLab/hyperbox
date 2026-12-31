@@ -244,6 +244,8 @@ class QuietSlots(Repo):
 
 
 class ReplacedCopies(Repo):
+    """With the build files of cargo before 1.100."""
+
     count = 0
 
     def build(self, kind, hours, package="mail", folder="deps", end=""):
@@ -264,7 +266,7 @@ class ReplacedCopies(Repo):
         return subprocess.Popen([name, "-c", "read line", *args], executable="/bin/bash", stdin=subprocess.PIPE, cwd=cwd)
 
     def assert_left(self, files, left):
-        self.assertEqual([f.name for f in files if f.exists()], [f.name for f in left])
+        self.assertEqual([f for f in files if f.exists()], left)
 
     def test_the_newest_copies_stay(self):
         for self.path in (self.slots[0], self.repo / ".claude" / "worktrees" / "review"):
@@ -316,9 +318,10 @@ class ReplacedCopies(Repo):
     def test_a_build_that_starts_after_the_plan_keeps_its_files(self):
         files = [self.build("test-lib-mail", hours) for hours in (2, 3, 0.1)]
         profile = self.path / "target" / "debug"
-        with open(profile / ".cargo-lock", "w") as lock:  # cargo compiles
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertFalse(disk_clean.delete_build_files(profile, files))
+        for kind in (fcntl.LOCK_EX, fcntl.LOCK_SH):  # cargo compiles; from 1.100 its lock here is shared
+            with open(profile / ".cargo-lock", "w") as lock:
+                fcntl.flock(lock, kind)
+                self.assertFalse(disk_clean.delete_build_files(profile, files))
         with self.process("cargo", cwd=self.path):  # cargo runs the tests
             self.assertFalse(disk_clean.delete_build_files(profile, files))
         self.assert_left(files, files)
@@ -344,6 +347,38 @@ class ReplacedCopies(Repo):
         files = [self.build("test-lib-mail", hours) for hours in (2, 3, 4)]
         self.assertRegex(self.run_tool(disk_clean), rf"prune +0\.0 GB  {self.path}/target  \(1 ")
         self.assert_left(files, files)
+
+
+class ReplacedCopiesInUnits(ReplacedCopies):
+    """The same with cargo 1.100, which gives each build a folder of its own."""
+
+    def build(self, kind, hours, package="mail", folder=None, end=""):
+        self.count += 1
+        unit, name = f"build/{package}/{self.count:016x}", kind.rpartition("-")[2]
+        self.file(f"{unit}/fingerprint/{kind}.json", hours)
+        self.file(f"{unit}/out/{name}.d", hours)
+        in_name = "" if kind.startswith(("bin-", "example-", "build-script-")) else f"-{self.count:016x}"
+        return self.file(f"{unit}/out/{name}{in_name}{end}", hours)
+
+    def test_what_other_builds_use_stays(self):
+        self.free = 0
+        kinds = {"build-script-build-script-build": "", "run-build-script-build-script-build": "", "lib-mail": ".so"}
+        files = [self.build(kind, hours, end=end) for kind, end in kinds.items() for hours in (2, 3, 72)]
+        self.run_tool(disk_clean, "--apply")
+        self.assert_left(files, files)
+
+    def test_only_the_program_of_an_old_build_goes(self):
+        old, finished = self.build("test-lib-mail", 72), self.build("bin-mail", 72)
+        os.link(finished, self.path / "target" / "debug" / "mail")
+        files = [old, old.with_name("mail.d"), finished]
+        self.run_tool(disk_clean, "--apply")
+        self.assert_left(files, files[1:])
+
+    def test_both_layouts_in_one_target_count_together(self):
+        files = [build("test-lib-mail", hours) for hours, build in
+                 ((2, super().build), (3, self.build), (4, super().build), (5, self.build))]
+        self.run_tool(disk_clean, "--apply")
+        self.assert_left(files, files[:2])
 
 
 if __name__ == "__main__":
