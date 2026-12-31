@@ -1,0 +1,239 @@
+import QtQuick
+import Hyperbox.Ui
+
+// The lines of the mail panel, top to bottom, as SidebarTree draws them: the mailboxes, the label
+// "Folders", the groups of the accounts, and each folder whose parents are all open. It walks only
+// the open folders, so its cost is the lines on the way, not all the folders.
+//
+// A line is { id, kind, size, … } with kind "row", "group", "label", "wait" (the folder list is not
+// here yet) or "gap". The `id` stays the same while the line is about the same thing, so the tree
+// can move it from its old place to its new one. A "row" has:
+//     account, key (its place in `openFolders`), row (as in `Mailboxes.json`), icon, name, path
+//     up: the id of the line around it, for the Left key
+//     level, pad: how deep it is, and the px before its icon
+//     lead: the folders shown before its name
+//     branch, open: it has folders inside, and they show
+//     kept: it is the open folder behind a closed one
+//     count, sum, strong, words: its number, and how the name and a screen reader say it
+//     cut: its guide lines from this level on end here
+QtObject {
+    id: root
+
+    required property var sidebar
+    // The accounts as the tree shows them: `sidebar.accounts`, or older rows while it holds them.
+    property var accounts: []
+    readonly property var account: sidebar.account ? accounts.find(a => a.id === sidebar.account.id) ?? null : null
+    // The folders that keep their row behind a closed folder though another one opened: the
+    // pointer is in the panel, and the rows under it must not move.
+    property var staying: []
+
+    // Rows deeper than this stand at this level and show the folder around them before the name.
+    readonly property int deepest: 3
+    readonly property int step: 16
+    // A row is 30 px and a group's head 28, with 1 px after it.
+    readonly property int rowSize: 31
+    readonly property int headSize: 29
+    readonly property int edge: 10
+    // In a group: 12 px in from the head.
+    readonly property int groupEdge: 22
+    // .hb-sidebar__label: 14 px above, 4 below and the 1 px gap.
+    readonly property int labelSize: 35
+    readonly property int waitRows: 5
+
+    // ---- The folders of an account as a tree, made once for each list of rows.
+    property var trees: ({})
+
+    // { nodes: [node], byKey: Map, top: [node], own: the unread mail in the account's own folders }
+    function tree(account) {
+        const rows = account.rows ?? []
+        const made = trees[account.id]
+        if (made && made.rows === rows) return made
+        const byKey = new Map()
+        const nodes = rows.map(row => {
+            const folder = row.folder !== ""
+            const node = {
+                id: "f:" + account.id + ":" + (folder ? row.id : row.key), key: folder ? String(row.id) : row.key,
+                account: account.id, row, folder, parent: null, kids: [], level: row.depth ?? 0,
+                // Mail that nobody has to read: its unread number is not shown.
+                calm: !folder && row.key !== "inbox",
+                // Trash and Spam, and what is inside them.
+                thrown: !folder && (row.key === "trash" || row.key === "spam"),
+                own: folder ? Math.max(0, row.count) : 0, inside: 0
+            }
+            byKey.set(node.key, node)
+            return node
+        })
+        const top = []
+        for (const node of nodes) {
+            node.parent = byKey.get(String(node.row.parent ?? "")) ?? null
+            if (node.parent) {
+                node.parent.kids.push(node)
+                node.thrown = node.thrown || node.parent.thrown
+            } else {
+                top.push(node)
+            }
+        }
+        let own = 0
+        for (let i = nodes.length - 1; i >= 0; i--) {
+            const node = nodes[i]
+            if (node.parent) node.parent.inside += node.own + node.inside
+            if (!node.thrown) own += node.own
+        }
+        return trees[account.id] = { rows, nodes, byKey, top, own }
+    }
+    function node(account, key) { return account ? tree(account).byKey.get(String(key)) ?? null : null }
+    function hasFolders(account) { return (account.rows ?? []).some(row => row.folder !== "") }
+    // The keys of a node and of all the folders inside it that have folders inside.
+    function branchesOf(node, keys = []) {
+        if (node.kids.length) keys.push(node.key)
+        for (const kid of node.kids) branchesOf(kid, keys)
+        return keys
+    }
+    // What a group shows: the account's own folders, and a mailbox that has folders inside, but
+    // never Trash or Spam (the mailboxes themselves are above, for all accounts).
+    function groupTop(account) {
+        return tree(account).top.filter(node => node.folder || node.kids.length && !node.thrown)
+    }
+
+    // ---- The lines.
+    function build() {
+        const s = sidebar, lines = []
+        if (account) {
+            const top = tree(account).top
+            for (const node of top) if (!node.folder) walk(lines, account, node, 0, edge, "")
+            const own = top.filter(node => node.folder)
+            // `listed` is false until the server has sent the folder list once.
+            const waits = account.listed === false && !own.length
+            if (own.length || waits) lines.push({ id: "label", kind: "label", size: labelSize })
+            if (waits) lines.push({ id: "wait", kind: "wait", size: waitRows * rowSize })
+            walkOwn(lines, account, own, edge, "")
+            outboxRows(lines, s.scopeAccount)
+        } else {
+            const inbox = accounts.reduce((n, a) => n + (a.unified === false ? 0 : a.unread ?? 0), 0)
+            mailbox(lines, -1, "inbox", qsTr("Unified Inbox"), "inbox", { count: s.unified, strong: inbox > 0 })
+            mailbox(lines, -1, "starred", qsTr("Starred"), "star")
+            mailbox(lines, -1, "sent", qsTr("Sent"), "send")
+            mailbox(lines, -1, "drafts", qsTr("Drafts"), "file")
+            outboxRows(lines, -1)
+            let first = true
+            accounts.forEach((entry, index) => {
+                if (!hasFolders(entry)) return
+                if (first) lines.push({ id: "label", kind: "label", size: labelSize })
+                first = false
+                group(lines, entry, index)
+            })
+        }
+        // A guide line ends at the last row under its folder.
+        for (let i = 0; i < lines.length; i++) if (lines[i].level > 0) lines[i].cut = Math.min(lines[i].level, lines[i + 1]?.level ?? 0)
+        return lines
+    }
+    function group(lines, account, index) {
+        const id = "g:" + account.id, open = account.open ?? false, unread = tree(account).own
+        const count = sidebar.countUnread ? unread : 0
+        lines.push({ id, kind: "group", size: headSize, account: account.id, index, name: account.name, up: "", branch: true, open, strong: unread > 0, count })
+        const from = lines.length
+        lines.push({ id: "p:" + id, kind: "gap", size: 1 })
+        if (open) {
+            walkOwn(lines, account, groupTop(account), groupEdge, id)
+        } else {
+            const kept = keptIn(node => node.account === account.id && !node.thrown)
+            // A mailbox without folders inside has no row in a group.
+            if (kept && (kept.folder || kept.kids.length)) lines.push(line(account, kept, 0, groupEdge, id, { kept: true, lead: kept.row.path.slice(0, -1) }))
+        }
+        if (lines.length > from + 1) lines.push({ id: "q:" + id, kind: "gap", size: 6 })
+        else lines.pop()
+    }
+    function walkOwn(lines, account, nodes, base, up) {
+        nodes.forEach((node, i) => {
+            walk(lines, account, node, 0, base, up)
+            // Gmail's categories are one block: 8 px after the last one.
+            if (node.row.category && nodes[i + 1] && !nodes[i + 1].row.category) lines.push({ id: "c:" + account.id, kind: "gap", size: 7 })
+        })
+    }
+    function walk(lines, account, node, level, base, up) {
+        const branch = node.kids.length > 0, open = branch && isOpen(account.id, node.key)
+        const lead = level > deepest ? node.row.path.slice(-2, -1) : []
+        lines.push(line(account, node, level, base, up, { branch, open, lead }))
+        if (open) {
+            for (const kid of node.kids) walk(lines, account, kid, level + 1, base, node.id)
+        } else if (branch) {
+            const kept = keptIn(other => within(other, node))
+            if (!kept) return
+            const way = kept.row.path.slice(node.row.path.length, -1)
+            lines.push(line(account, kept, level + 1, base, node.id, {
+                kept: true, lead: way.length || level + 1 <= deepest ? way : kept.row.path.slice(-2, -1) }))
+        }
+    }
+    function line(account, node, level, base, up, more) {
+        const s = sidebar, row = node.row, closed = node.kids.length > 0 && !more.open && !more.kept
+        const own = !node.folder && row.key === "inbox" ? account.unread ?? 0 : node.own
+        const inside = closed ? node.inside : 0
+        let count = 0
+        if (!s.countUnread) count = !node.folder && row.key === "inbox" ? s.inboxCount(account) : 0
+        else if (!node.thrown || node.folder) count = (node.calm ? 0 : own) + inside
+        if (node.thrown && !node.folder) count = 0
+        const words = []
+        if (s.countUnread || node.folder) {
+            if (own > 0) words.push(qsTr("%n unread", "", own))
+        } else if (count > 0) {
+            words.push(qsTr("%n new", "", count))
+        }
+        if (inside > 0) words.push(qsTr("%n unread inside", "", inside))
+        return Object.assign({
+            id: node.id, kind: "row", size: rowSize, account: account.id, key: node.key, row, node,
+            mailbox: node.folder ? "" : row.key, folder: node.folder ? row.id : -1,
+            icon: row.icon, name: row.label, path: row.path ?? [row.label], up, level,
+            pad: base + step * Math.min(level, deepest), base, lead: [], branch: false, open: false, kept: false,
+            // It holds only folders: a click opens and closes it.
+            bare: node.folder && row.holdsMail === false,
+            count, sum: inside > 0 && s.countUnread, unread: s.countUnread || node.folder,
+            strong: !node.calm && own > 0 || inside > 0 && (!node.calm || row.key === "trash"),
+            words: words.join(", ")
+        }, more)
+    }
+    // A mailbox that is not a row of an account.
+    function mailbox(lines, account, key, name, icon, more = {}) {
+        lines.push(Object.assign({
+            id: "m:" + key, kind: "row", size: rowSize, account, key, row: null, node: null, mailbox: key, folder: -1,
+            icon, name, path: [name], up: "", level: 0, pad: edge, base: edge, lead: [], branch: false, open: false, kept: false,
+            bare: false, count: 0, sum: false, unread: sidebar.countUnread && key === "inbox", strong: false, words: ""
+        }, more))
+    }
+    // The Outbox while it has mail, Scheduled while mail waits for its time.
+    function outboxRows(lines, account) {
+        const box = sidebar.outbox
+        if (box.count > 0) mailbox(lines, account, "outbox", qsTr("Outbox"), "clock", { count: box.count, danger: box.failed })
+        if (box.scheduled > 0) mailbox(lines, account, "scheduled", qsTr("Scheduled"), "calendar", { count: box.scheduled })
+    }
+
+    function isOpen(account, key) { return sidebar.openFolders[account]?.[key] === true }
+    function within(node, around) {
+        for (let up = node.parent; up; up = up.parent) if (up === around) return true
+        return false
+    }
+    // The open folder's node, or null for a mailbox of all accounts.
+    function selected() {
+        const s = sidebar, entry = accounts.find(a => a.id === s.selectedAccount)
+        return entry ? node(entry, s.selectedFolder >= 0 ? s.selectedFolder : s.selectedKey) : null
+    }
+    // The id of the open mailbox's line.
+    function choice() { return selected()?.id ?? "m:" + sidebar.selectedKey }
+    // Every folder that the panel can show, top to bottom, also in the closed ones.
+    function nodes() {
+        const inside = nodes => nodes.flatMap(node => [node].concat(inside(node.kids)))
+        return account ? tree(account).nodes : accounts.flatMap(entry => inside(groupTop(entry)))
+    }
+    function nodeCount() { return account ? tree(account).nodes.length : accounts.reduce((n, entry) => n + tree(entry).nodes.length, 4) }
+
+    // The folder that keeps its row among those that `test` takes: the open one, else one that stays.
+    function keptIn(test) {
+        const now = selected()
+        if (now && test(now)) return now
+        for (const { account, key } of staying) {
+            const entry = accounts.find(a => a.id === account)
+            const old = entry ? node(entry, key) : null
+            if (old && test(old)) return old
+        }
+        return null
+    }
+}

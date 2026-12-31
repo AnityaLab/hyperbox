@@ -991,6 +991,9 @@ AppFrame {
     // The account the list shows, or null for all accounts.
     readonly property var scopeAccount: nav.accounts.find(a => a.id === scope) ?? null
     property alias openAccounts: sidebarState.openAccounts
+    // The folders that are open in the panel; for tests and captures, with setBranches.
+    readonly property alias openFolders: sidebarState.openFolders
+    function setBranches(account, keys, open) { sidebarState.setBranches(account, keys, open) }
     readonly property alias sidebarAccounts: sidebarState.sidebarAccounts
     readonly property alias newTotal: sidebarState.newTotal
     readonly property alias unreadTotal: sidebarState.unreadTotal
@@ -1840,6 +1843,10 @@ AppFrame {
                     root.go(account, key, folder, false)
                     root.showPage(1)
                 }
+                openFolders: root.openFolders
+                panelLeaves: root.compact
+                folderError: inbox.folderError
+                onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
             }
         }
@@ -1934,6 +1941,8 @@ AppFrame {
         property int focusReason: Qt.TabFocusReason
         property bool requested: false
         property real slide: 0
+        // How far the panel was scrolled when it closed: the next one starts there.
+        property real scrolled: 0
         readonly property real progress: Theme.motionScale ? slide : requested ? 1 : 0
         onAboutToShow: requested = true
         onAboutToHide: requested = false
@@ -2008,6 +2017,12 @@ AppFrame {
                 outbox: root.sidebarOutbox
                 onComposeClicked: { overlay.finishChoice(); root.compose.newMessage("sidebar") }
                 onMailboxActivated: (account, key, folder) => { overlay.finishChoice(); root.go(account, key, folder, false) }
+                openFolders: root.openFolders
+                panelLeaves: true
+                folderError: inbox.folderError
+                startAt: overlay.scrolled
+                Component.onDestruction: overlay.scrolled = scrolled
+                onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
             }
         }
