@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Weak;
 
 use hyperbox_core::contract::model::{AccountId, Draft, DraftAttachment, MessageId};
 use hyperbox_core::contract::{Error, Result};
@@ -226,6 +227,8 @@ pub struct Queue {
     /// The changes that a server took and whose end this file could not save (a full disk), by
     /// job. In memory: in this run they never go out again.
     pub(crate) taken: HashMap<i64, Taken>,
+    /// The reads whose answers are not saved yet ([`Queue::asked`]).
+    pub(crate) reads: Vec<(AccountId, Weak<i64>)>,
 }
 
 impl Queue {
@@ -351,6 +354,7 @@ impl Queue {
             deletes_pending: true,
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
+            reads: Vec::new(),
         })
     }
 
@@ -1319,7 +1323,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(&format!(
-            "DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread; DROP TABLE actions;
              {}
              PRAGMA user_version=12;
@@ -1396,7 +1400,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
-            "DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread;
              PRAGMA user_version=11;
              INSERT INTO draft_mirrors(account,key,revision,deleted,pending,first_pending,due,attempted,location_revision,location) VALUES
@@ -1515,7 +1519,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; DROP TABLE imip_sent;
                  PRAGMA user_version=6;",
@@ -1549,7 +1553,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; PRAGMA user_version=7;",
             )

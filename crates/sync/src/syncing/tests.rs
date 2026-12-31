@@ -13,8 +13,10 @@ use super::*;
 use crate::jobs::{Job, Target};
 use crate::queue::{Queue, json};
 
+mod finished;
+
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     s: State,
     account: AccountId,
     folders: HashMap<String, FolderId>,
@@ -27,7 +29,7 @@ fn world() -> World {
     let account = store.add_account(&imap_account()).unwrap();
     let folders = store.set_folders(account, &imap_folders()).unwrap();
     World {
-        _dir: dir,
+        dir,
         s: State {
             store: Box::new(store),
             queue,
@@ -99,16 +101,8 @@ impl World {
 
     fn save(&mut self, changes: Vec<Change>) -> Saved {
         let page = parse_page(self.account, changes, &self.folders, Read::Changes, 0);
-        save(
-            &mut self.s,
-            self.account,
-            page,
-            Asked::after(0),
-            None,
-            false,
-            true,
-        )
-        .unwrap()
+        let asked = self.s.queue.asked(self.account).unwrap();
+        save(&mut self.s, self.account, page, asked, None, false, true).unwrap()
     }
 }
 
@@ -293,7 +287,11 @@ fn a_held_move_takes_its_new_id_from_the_page() {
     }
     w.save(vec![moved, inbox(2)]);
     assert_eq!(w.shown("m1"), None);
-    assert_eq!(w.shown("u9"), Some((false, vec!["Archive"])));
+    assert_eq!(
+        w.shown("u9"),
+        Some((true, vec!["Archive"])),
+        "the page puts the star that waits on top"
+    );
     assert!(before.is_some());
     assert_eq!(row(&w, "u9"), before);
 }

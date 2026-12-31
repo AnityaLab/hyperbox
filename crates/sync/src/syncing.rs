@@ -137,9 +137,9 @@ impl Worker {
         loop {
             let guard = self.signals.page_gate.lock().await;
             // A foreground IMAP page may have learned new UID aliases between background pages.
-            let (cursor, asked) = self
+            let (cursor, mut asked) = self
                 .db
-                .call(move |s| Ok((current_cursor(s, account)?, s.queue.last_finished()?)))
+                .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked(account)?)))
                 .await?;
             // An explicit open can interrupt a slow read. The checkpoint has not advanced.
             let page = tokio::select! {
@@ -185,10 +185,7 @@ impl Worker {
             .map_err(|e| Error::Storage(format!("a parse task stopped: {e}")))?;
             steps.unopened = unopened.clone();
             let next = page.cursor.clone();
-            let asked = Asked {
-                after: asked,
-                more: page.more,
-            };
+            asked.more = page.more;
             let mut saved = self
                 .db
                 .call(move |s| save(s, account, steps, asked, Some(&next), full, collect))
@@ -271,9 +268,8 @@ impl Worker {
         let account = self.account;
         let (rechecks, asked) = self
             .db
-            .call(move |s| Ok((s.queue.rechecks(account)?, s.queue.last_finished()?)))
+            .call(move |s| Ok((s.queue.rechecks(account)?, s.queue.asked(account)?)))
             .await?;
-        let asked = Asked::after(asked);
         for ids in rechecks.chunks(PAGE) {
             let changes = self.source.recheck_actions(ids).await?;
             if changes.is_empty() {
@@ -283,6 +279,7 @@ impl Worker {
             let now = self.clock.mail_now_ms();
             let mut steps = parse_page(account, changes, &map, Read::History, now);
             steps.unopened = unopened.to_vec();
+            let asked = asked.clone();
             let saved = self
                 .db
                 .call(move |s| save(s, account, steps, asked, None, false, false))
@@ -320,7 +317,7 @@ impl Worker {
                     .db
                     .call(move |s| {
                         let ids = leftovers::asked(s, account, ids)?;
-                        Ok((ids, Asked::after(s.queue.last_finished()?)))
+                        Ok((ids, s.queue.asked(account)?))
                     })
                     .await?;
                 if ids.is_empty() {
@@ -421,95 +418,7 @@ impl Worker {
         let unopened = unopened.to_vec();
         let (released, dropped) = self
             .db
-            .call(move |s| {
-                // A page of this run can have given a held Message its new id.
-                let run: HashSet<i64> = markers.iter().map(|m| m.id).collect();
-                let mut markers = s.queue.markers(account)?;
-                markers.retain(|m| run.contains(&m.id));
-                let places = delta::Places::new(&s.store.folders(account)?);
-                let alike = s.queue.alike(account, &markers)?;
-                let (mut released, mut dropped) = (false, 0);
-                for marker in &markers {
-                    let place = s.queue.place_of_delete(account, &marker.remote_id)?;
-                    let looked_in = place.as_ref().or(marker.folder.as_ref());
-                    let destination = looked_in.and_then(|f| places.ids.get(f));
-                    if destination.is_some_and(|d| unopened.contains(d)) {
-                        continue;
-                    }
-                    if marker.found {
-                        let others = match (&marker.header, &place) {
-                            (Some(header), Some(place)) => {
-                                !s.queue.candidates(&alike, header, place)?.is_empty()
-                            }
-                            _ => found.iter().any(|f| {
-                                marker.header.as_ref() == Some(&f.header)
-                                    && f.remote_id != marker.remote_id
-                                    && destination.is_some_and(|d| f.folders.contains(d))
-                            }),
-                        };
-                        let there = place.is_some()
-                            || (s.store.message_state(account, &marker.remote_id)?).is_some();
-                        if there && !others {
-                            // The store shows the changes already.
-                            s.queue.release(account, marker, &marker.remote_id)?;
-                            released = true;
-                        } else {
-                            dropped += drop_found(s, account, marker)?;
-                        }
-                        continue;
-                    }
-                    if let Some(place) = &place {
-                        let found = match &marker.header {
-                            Some(header) if destination.is_some() => {
-                                Some(s.queue.candidates(&alike, header, place)?)
-                            }
-                            _ => None,
-                        };
-                        if let Some([one]) = found.as_deref()
-                            && !s.queue.has_rival(&alike, marker)?
-                        {
-                            s.queue.release(account, marker, one)?;
-                            released = true;
-                            continue;
-                        }
-                        let jobs = s.queue.drop_held(account, marker)?;
-                        let gone = found.is_some_and(|found| found.is_empty());
-                        let after = jobs.iter().rev();
-                        dropped += after
-                            .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
-                            .count();
-                        continue;
-                    }
-                    let matches: Vec<&Found> = found
-                        .iter()
-                        .filter(|f| {
-                            marker.header.as_ref() == Some(&f.header)
-                                && destination.is_some_and(|d| f.folders.contains(d))
-                        })
-                        .collect();
-                    let [one] = matches[..] else {
-                        dropped += s.queue.drop_held(account, marker)?.len();
-                        continue;
-                    };
-                    let jobs = s.queue.release(account, marker, &one.remote_id)?;
-                    released |= !jobs.is_empty();
-                    s.queue.observe_flags(account, &one.remote_id, one.flags)?;
-                    s.queue
-                        .observe_folders(account, &one.remote_id, &one.folders)?;
-                    let flags = delta::flags_after(one.flags, &jobs);
-                    let on = delta::folders_after(one.folders.clone(), &jobs, &places);
-                    for done in [
-                        s.store.set_flags(account, &one.remote_id, flags),
-                        s.store.set_message_folders(account, &one.remote_id, &on),
-                    ] {
-                        match done {
-                            Ok(()) | Err(Error::NotFound(_)) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-                Ok((released, dropped))
-            })
+            .call(move |s| decide_held(s, account, &markers, &found, &unopened))
             .await?;
         if released {
             self.emit(Event::ThreadsChanged { account });
@@ -603,9 +512,8 @@ impl Worker {
         }
         let (current, asked) = self
             .db
-            .call(move |s| Ok((current_cursor(s, account)?, s.queue.last_finished()?)))
+            .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked(account)?)))
             .await?;
-        let asked = Asked::after(asked);
         let request = |from| {
             self.source
                 .folder_page_cached(folder, from, OLDER_PAGE, current.as_ref(), self)
@@ -723,7 +631,8 @@ impl Worker {
             .call(move |s| {
                 let syncing =
                     s.queue.full_sync(account)?.is_some() || s.store.cursor(account)?.is_none();
-                Ok((syncing, s.queue.older(account)?, s.queue.last_finished()?))
+                let asked = s.queue.asked(account)?;
+                Ok((syncing, s.queue.older(account)?, asked))
             })
             .await?;
         let from = match from {
@@ -749,7 +658,7 @@ impl Worker {
         let saved = self
             .db
             .call(move |s| {
-                let saved = save(s, account, steps, Asked::after(asked), None, false, false)?;
+                let saved = save(s, account, steps, asked, None, false, false)?;
                 s.queue.set_older(account, &cursor, !more)?;
                 Ok(saved)
             })
@@ -841,9 +750,8 @@ impl Worker {
         }
         let (current, since) = self
             .db
-            .call(move |s| Ok((current_cursor(s, account)?, s.queue.last_finished()?)))
+            .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked(account)?)))
             .await?;
-        let since = Asked::after(since);
         let page = self
             .source
             .search(&asked, limit, current.as_ref(), self)
@@ -1175,7 +1083,7 @@ fn save(
     let one_folder = matches!(account_record.mail.backend, MailBackend::Graph);
     let finished = {
         let (remotes, _) = named(&page.steps);
-        s.queue.finished(account, &remotes, asked, one_folder)?
+        s.queue.finished(account, &remotes, &asked, one_folder)?
     };
     // The store knows the Message under its new id, or the person deleted it.
     let mut gone: HashSet<String> = finished.gone().into_iter().collect();
@@ -1545,6 +1453,99 @@ fn rekey_held(
         (s.queue).found_held(s.store.as_mut(), account, &marker, new)?;
     }
     Ok(())
+}
+
+/// The decisions of `Worker::decide`. Returns whether a job goes on, and how many are dropped.
+fn decide_held(
+    s: &mut State,
+    account: AccountId,
+    markers: &[Marker],
+    found: &[Found],
+    unopened: &[FolderId],
+) -> Result<(bool, usize)> {
+    // A page of this run can have given a held Message its new id.
+    let run: HashSet<i64> = markers.iter().map(|m| m.id).collect();
+    let mut markers = s.queue.markers(account)?;
+    markers.retain(|m| run.contains(&m.id));
+    let places = delta::Places::new(&s.store.folders(account)?);
+    let alike = s.queue.alike(account, &markers)?;
+    let (mut released, mut dropped) = (false, 0);
+    for marker in &markers {
+        let place = s.queue.place_of_delete(account, &marker.remote_id)?;
+        let looked_in = place.as_ref().or(marker.folder.as_ref());
+        let destination = looked_in.and_then(|f| places.ids.get(f));
+        if destination.is_some_and(|d| unopened.contains(d)) {
+            continue;
+        }
+        if marker.found {
+            // A permanent delete of the found Message named its new id, so no other can be meant.
+            let sure = place.is_some()
+                || (s.store.message_state(account, &marker.remote_id)?.is_some()
+                    && !found.iter().any(|f| {
+                        marker.header.as_ref() == Some(&f.header)
+                            && f.remote_id != marker.remote_id
+                            && destination.is_some_and(|d| f.folders.contains(d))
+                    }));
+            if sure {
+                // The store shows the changes already.
+                s.queue.release(account, marker, &marker.remote_id)?;
+                released = true;
+            } else {
+                dropped += drop_found(s, account, marker)?;
+            }
+            continue;
+        }
+        if let Some(place) = &place {
+            let found = match &marker.header {
+                Some(header) if destination.is_some() => {
+                    Some(s.queue.candidates(&alike, header, place)?)
+                }
+                _ => None,
+            };
+            if let Some([one]) = found.as_deref()
+                && !s.queue.has_rival(&alike, marker)?
+            {
+                s.queue.release(account, marker, one)?;
+                released = true;
+                continue;
+            }
+            let jobs = s.queue.drop_held(account, marker)?;
+            let gone = found.is_some_and(|found| found.is_empty());
+            let after = jobs.iter().rev();
+            dropped += after
+                .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
+                .count();
+            continue;
+        }
+        let matches: Vec<&Found> = found
+            .iter()
+            .filter(|f| {
+                marker.header.as_ref() == Some(&f.header)
+                    && destination.is_some_and(|d| f.folders.contains(d))
+            })
+            .collect();
+        let [one] = matches[..] else {
+            dropped += s.queue.drop_held(account, marker)?.len();
+            continue;
+        };
+        let jobs = s.queue.release(account, marker, &one.remote_id)?;
+        released |= !jobs.is_empty();
+        s.queue.observe_flags(account, &one.remote_id, one.flags)?;
+        s.queue
+            .observe_folders(account, &one.remote_id, &one.folders)?;
+        let flags = delta::flags_after(one.flags, &jobs);
+        let on = delta::folders_after(one.folders.clone(), &jobs, &places);
+        for done in [
+            s.store.set_flags(account, &one.remote_id, flags),
+            s.store.set_message_folders(account, &one.remote_id, &on),
+        ] {
+            match done {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok((released, dropped))
 }
 
 /// Drops the held jobs of a Message that has its new id. The store shows them, so it goes back to

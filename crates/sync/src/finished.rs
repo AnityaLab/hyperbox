@@ -5,7 +5,7 @@
 //! the queue. So the end of a job writes a row here, in the transaction that removes the job.
 //!
 //! The id of a row is the moment of the end: a number that only grows, also when rows go. A read
-//! takes the newest number before its request ([`Queue::last_finished`]):
+//! takes the newest number before its request ([`Queue::asked`]):
 //! - the change ended after that ([`Asked::after`]): it goes on top of the answer;
 //! - it ended before: the server has it, and the server wins. Only the page of a sync that has
 //!   more pages can be older than its request (Gmail's history gives the labels as they were at
@@ -15,6 +15,7 @@
 //! asked for at the end of the next sync ([`Queue::rechecks`]).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use hyperbox_core::contract::Result;
 use hyperbox_core::contract::model::{AccountId, Flags, FolderId};
@@ -45,19 +46,14 @@ const MOST: i64 = 100_000;
 /// Rows that one step of [`Queue::forget_finished`] looks at: every Account waits for it.
 const FORGET_TOGETHER: usize = 1000;
 
-/// When an answer was asked for.
-#[derive(Clone, Copy)]
+/// When an answer was asked for ([`Queue::asked`]). While it lives, the changes that ended after it
+/// stay: a slow answer can come after a whole sync.
+#[derive(Clone)]
 pub(crate) struct Asked {
     /// The last finished change before the request.
-    pub after: i64,
+    pub after: Arc<i64>,
     /// More pages of the same sync follow.
     pub more: bool,
-}
-
-impl Asked {
-    pub fn after(after: i64) -> Self {
-        Self { after, more: false }
-    }
 }
 
 struct Change {
@@ -174,7 +170,15 @@ pub(crate) fn ask(
 }
 
 impl Queue {
-    /// The number of the last finished change of all Accounts: the start of a read.
+    /// The start of a read: call it before the request goes out.
+    pub(crate) fn asked(&mut self, account: AccountId) -> Result<Asked> {
+        let after = Arc::new(self.last_finished()?);
+        self.reads.retain(|(_, read)| read.strong_count() > 0);
+        self.reads.push((account, Arc::downgrade(&after)));
+        Ok(Asked { after, more: false })
+    }
+
+    /// The number of the last finished change of all Accounts.
     pub(crate) fn last_finished(&self) -> Result<i64> {
         self.conn
             .prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = 'finished'")
@@ -190,10 +194,10 @@ impl Queue {
         &self,
         account: AccountId,
         remotes: &[&str],
-        asked: Asked,
+        asked: &Asked,
         one_folder: bool,
     ) -> Result<Finished> {
-        let from = if asked.more { 0 } else { asked.after };
+        let from = if asked.more { 0 } else { *asked.after };
         let rows: Vec<(i64, String, String, bool)> = self
             .conn
             .prepare_cached(
@@ -209,7 +213,7 @@ impl Queue {
             .collect::<rusqlite::Result<_>>()
             .db()?;
         let mut finished = Finished {
-            after: asked.after,
+            after: *asked.after,
             one_folder,
             ..Finished::default()
         };
@@ -242,7 +246,8 @@ impl Queue {
 
     /// One step of the end of a good sync that began after the change `until`: removes finished
     /// changes from the one after `from`. The ones of a Folder that did not open stay, and so do
-    /// the ones of a Message that the server still has to be asked for. Returns where the next
+    /// the ones of a Message that the server still has to be asked for, and the ones that ended
+    /// after a read whose answer is not here yet. Returns where the next
     /// step begins, `None` at the end.
     pub(crate) fn forget_finished(
         &self,
@@ -251,6 +256,9 @@ impl Queue {
         until: i64,
         unopened: &[FolderId],
     ) -> Result<Option<i64>> {
+        let reads = self.reads.iter().filter(|(of, _)| *of == account);
+        let oldest = reads.filter_map(|(_, read)| read.upgrade()).min();
+        let until = oldest.map_or(until, |read| until.min(*read));
         let last: Option<i64> = self
             .conn
             .prepare_cached(
@@ -280,6 +288,3 @@ impl Queue {
         Ok(Some(last))
     }
 }
-
-#[cfg(test)]
-mod tests;
