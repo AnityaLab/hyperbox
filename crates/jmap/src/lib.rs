@@ -7,7 +7,7 @@
 //! - The read sync of [`MailSource`]: the first sync, `Email/changes`, older mail, a page of
 //!   the open folder and a recheck of single Emails (`sync.rs`, `email.rs`), and bodies and
 //!   attachments from the raw message (`body.rs`).
-//! - [`MailSource::apply`]: flags, moves and trash, each one `Email/set`, and
+//! - [`MailSource::apply_all`]: flags, moves and trash, many Emails in one `Email/set`, and
 //!   [`MailSource::append`] (`actions.rs`).
 //! - [`MailSubmission`]: upload, then `Email/import` and `EmailSubmission/set` in one request
 //!   (`submit.rs`).
@@ -231,12 +231,8 @@ impl MailSource for Jmap {
         priority: Priority,
         progress: &'a Progress,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
-        let lane = match priority {
-            Priority::Now => Lane::Now,
-            Priority::Bulk => Lane::Sync,
-            Priority::Background => Lane::Background,
-        };
         Box::pin(async move {
+            let lane = lane(priority);
             let bytes = body::part(&self.api, &self.last, remote_id, part, lane).await?;
             let n = bytes.len() as u64;
             progress(n, n);
@@ -248,6 +244,14 @@ impl MailSource for Jmap {
         Box::pin(actions::apply(&self.api, action))
     }
 
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<Result<Applied>>> {
+        Box::pin(actions::apply_all(&self.api, actions, lane(priority)))
+    }
+
     fn append<'a>(
         &'a self,
         folder: &'a str,
@@ -255,6 +259,14 @@ impl MailSource for Jmap {
         flags: Flags,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(actions::append(&self.api, folder, raw, flags))
+    }
+}
+
+fn lane(priority: Priority) -> Lane {
+    match priority {
+        Priority::Now => Lane::Now,
+        Priority::Bulk => Lane::Sync,
+        Priority::Background => Lane::Background,
     }
 }
 
