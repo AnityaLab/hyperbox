@@ -269,8 +269,19 @@ impl Queue {
         projection: Projection,
     ) -> Result<()> {
         let intent = Intent::new(meta, action, projection);
-        let edits = vec![(meta.remote_id.clone(), intent)];
-        let (_, refused) = self.write_edits(store, BTreeMap::from([(meta.account, edits)]))?;
+        self.edit_one(store, meta.account, meta.remote_id.clone(), intent)
+    }
+
+    /// [`Self::edit`] with its intent.
+    pub fn edit_one(
+        &mut self,
+        store: &mut dyn Store,
+        account: AccountId,
+        remote_id: String,
+        intent: Intent,
+    ) -> Result<()> {
+        let edits = BTreeMap::from([(account, vec![(remote_id, intent)])]);
+        let (_, refused) = self.write_edits(store, edits)?;
         self.publish_edits(usize::MAX)?;
         refused.map_or(Ok(()), Err)
     }

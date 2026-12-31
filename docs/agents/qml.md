@@ -80,3 +80,5 @@ Each lesson cost an agent time once. The rule comes first, then the reason.
 ## Screens and pixels
 - `Screen.devicePixelRatio` is not the ratio a window paints at: with a fractional desktop scale, Qt rounds the screen's ratio. Use `Window.window.devicePixelRatio`. QML tests run at ratio 1; test a scale with `// env: HYPERBOX_CAPTURE_SCALE=1.6`.
 - The app rail (AppRail) is in `Main.qml`, not in AppShell or CalendarWeekPage. A test that drives AppShell without Main uses `crates/app/tests/qml/RailedShell.qml`.
+- A loop over a selection must stay O(n): thousands of threads can be checked. One `rowOf` or one `includes` for each of them is n², and stopped the window for more than 20 s with 5,000 threads. Make a `Set` of the ids and look at each row once.
+- A Repeater whose model is a JS array makes all its delegates new when the array changes, also under the pointer (a new tooltip opens). Give it the length as the model, and read the entry by its index.

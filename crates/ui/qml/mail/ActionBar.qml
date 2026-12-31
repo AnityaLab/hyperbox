@@ -103,6 +103,8 @@ T.Popup {
           wide: qsTr("Unread"), tip: markLabel, kbd: Keymap.hint("mail.toggleRead") },
         { key: "delete", icon: "trash", label: forever ? qsTr("Delete forever") : qsTr("Delete"), kbd: Keymap.hint("mail.delete"), blocked: deleteBlocked }
     ].filter(a => place !== "drafts" || a.key === "delete")
+    // A button that goes reads its action once more.
+    function actionAt(i) { return actions[i] ?? { key: "", icon: "", label: "", kbd: "" } }
     function trigger(key) {
         ({ archive: archiveClicked, move: moveClicked, star: starClicked, mark: markClicked, delete: deleteClicked })[key]()
     }
@@ -179,10 +181,12 @@ T.Popup {
             }
 
             Repeater {
-                model: control.spread > 0 ? control.actions : []
+                // By number: a label that changes keeps the button under the pointer.
+                model: control.spread > 0 ? control.actions.length : 0
                 delegate: Item {
                     id: slot
-                    required property var modelData
+                    required property int index
+                    readonly property var modelData: control.actionAt(index)
                     // Folded, it has the size of an icon button, and the icon the same place in it.
                     Layout.preferredWidth: Theme.controlSm + (action.width - Theme.controlSm) * control.spread
                     implicitHeight: action.height
@@ -217,9 +221,10 @@ T.Popup {
                 }
             }
             Repeater {
-                model: control.spread > 0 ? [] : control.actions
+                model: control.spread > 0 ? 0 : control.actions.length
                 delegate: IconButton {
-                    required property var modelData
+                    required property int index
+                    readonly property var modelData: control.actionAt(index)
                     size: "sm"
                     onCard: true
                     tooltipAbove: true

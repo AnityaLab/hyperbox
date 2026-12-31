@@ -60,7 +60,6 @@ mod private;
 mod senders;
 mod sign_in;
 pub mod staged;
-mod trashed;
 mod undo_log;
 pub use fastmail::{FASTMAIL_BROWSER_TEXT, FASTMAIL_WAITING_TEXT, FastmailSummary};
 pub(crate) use file::Joined;
@@ -120,8 +119,6 @@ pub struct Service {
     pub engine: Engine,
     /// The person's changes on their way to the store.
     changes: Arc<changes::Changes>,
-    /// The undo of each delete, by its Thread, for the toast.
-    pub trashed: trashed::Trashed,
     /// The undo of the last actions, by number, for the toast.
     pub undo_log: undo_log::UndoLog,
     /// The app's read connections (real mode); `None` in the demo, whose store is in memory.
@@ -312,7 +309,6 @@ impl Service {
             runtime,
             engine: parts.engine,
             changes: Default::default(),
-            trashed: Default::default(),
             undo_log: Default::default(),
             reads: parts.reads,
             accounts: tokio::sync::watch::Sender::new(parts.accounts),
@@ -1646,7 +1642,6 @@ pub(crate) mod tests {
             runtime,
             engine: parts.engine,
             changes: Default::default(),
-            trashed: Default::default(),
             undo_log: Default::default(),
             reads: parts.reads,
             accounts: tokio::sync::watch::Sender::new(parts.accounts),
