@@ -45,6 +45,11 @@ pub mod qobject {
         /// A short message for a toast, such as an action the server refused.
         #[qsignal]
         fn notice(self: Pin<&mut MailService>, text: QString);
+        /// The server refused a `fileThreads` of `ThreadListModel`, and the Threads are where
+        /// they were: JSON `{ threads, account, folder, name, added, provider }`.
+        #[qsignal]
+        #[cxx_name = "filingRefused"]
+        fn filing_refused(self: Pin<&mut MailService>, filing: QString);
 
         /// Syncs every Account that is synced, offline or failed now, without the wait ("Check for
         /// new mail"): a person's refresh, with the IMAP full check (contract v14c).
@@ -414,11 +419,11 @@ pub mod qobject {
     impl cxx_qt::Threading for MailService {}
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -426,12 +431,12 @@ use hyperbox_core::contract::model::{Account, AccountId, FlagChanges, MessageId,
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_sync::{AccountState, Event, OutboxState};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::commands::{self, ThreadMark};
 use crate::menu_actions;
-use crate::service::{Service, SyncWindow, service};
+use crate::service::{Refused, Service, SyncWindow, service};
 use account_state::{Since, accounts_text, state_texts};
 
 pub struct MailServiceRust {
@@ -470,6 +475,55 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+type Qt = cxx_qt::CxxQtThread<qobject::MailService>;
+
+fn notice_failure(qt: &Qt, error: &Error) -> std::result::Result<(), cxx_qt::ThreadingQueueError> {
+    let text = format!("Could not apply a change: {error}");
+    qt.queue(move |service| service.notice(QString::from(text.as_str())))
+}
+
+/// How long a refused change has to give the Threads back their Folders.
+const GIVEN_BACK: Duration = Duration::from_secs(2);
+
+/// Says which filings in the Account the server refused. The engine says first that a change
+/// failed, and gives the Threads their Folders back after that. When no filing went back, another
+/// change failed with `error`.
+async fn tell_refused(qt: &Qt, account: AccountId, error: &Error) {
+    let s = service();
+    let mut events = s.engine.events();
+    let end = tokio::time::Instant::now() + GIVEN_BACK;
+    let mut told = false;
+    loop {
+        let refused = s.undo_log.refused(&s.engine, account).await;
+        for Refused { filing, threads } in refused.unwrap_or_default() {
+            told = true;
+            let provider = s.account(account);
+            let provider = provider.as_ref().map_or("", menu_actions::provider);
+            let text = json!({
+                "threads": threads, "account": account, "folder": filing.folder,
+                "name": filing.name, "added": filing.added, "provider": provider,
+            })
+            .to_string();
+            let _ = qt.queue(move |service| service.filing_refused(QString::from(text.as_str())));
+        }
+        let changed = async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::ThreadsChanged { account: a, .. }) if a == account => return,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => std::future::pending().await,
+                }
+            }
+        };
+        if tokio::time::timeout_at(end, changed).await.is_err() {
+            break;
+        }
+    }
+    if !told {
+        let _ = notice_failure(qt, error);
+    }
+}
+
 impl cxx_qt::Initialize for qobject::MailService {
     fn initialize(self: Pin<&mut Self>) {
         let qt = self.qt_thread();
@@ -481,6 +535,8 @@ impl cxx_qt::Initialize for qobject::MailService {
         s.spawn(async move {
             let mut since = Since::default();
             let mut syncing = false;
+            // The Accounts with a `tell_refused` on its way.
+            let telling: Arc<Mutex<HashSet<AccountId>>> = Arc::default();
             loop {
                 let event = tokio::select! {
                     changed = accounts.changed() => {
@@ -495,9 +551,19 @@ impl cxx_qt::Initialize for qobject::MailService {
                 };
                 let membership_changed = event.is_none();
                 let sent = match event {
-                    Some(Event::ActionFailed { error, .. }) => {
-                        let text = format!("Could not apply a change: {error}");
-                        qt.queue(move |service| service.notice(QString::from(text.as_str())))
+                    Some(Event::ActionFailed { account, error }) => {
+                        if !s.undo_log.files(account) {
+                            notice_failure(&qt, &error)
+                        } else {
+                            if telling.lock().is_ok_and(|mut on| on.insert(account)) {
+                                let (qt, telling) = (qt.clone(), telling.clone());
+                                s.spawn(async move {
+                                    tell_refused(&qt, account, &error).await;
+                                    let _ = telling.lock().map(|mut on| on.remove(&account));
+                                });
+                            }
+                            Ok(())
+                        }
                     }
                     Some(Event::DeleteRefused { error, .. }) => {
                         let text = delete_refused(&error);
@@ -708,7 +774,7 @@ impl qobject::MailService {
             let marked = commands::mark_threads(&s.engine, threads, mark).await?;
             // One Thread changes without a word, as with its own button.
             if marked.changed > 1 {
-                let undo = s.undo_log.keep(marked.undo);
+                let undo = s.undo_log.keep(marked.undo, None);
                 let changed = i32::try_from(marked.changed).unwrap_or(i32::MAX);
                 let _ = qt.queue(move |service| {
                     service.threads_marked(QString::from(name.as_str()), changed, undo);

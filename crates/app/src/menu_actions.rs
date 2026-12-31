@@ -26,7 +26,7 @@ const DESTINATIONS: &[(FolderRole, &str)] = &[
 
 /// The QML role of a folder that the picker of "Move to folder…" can name, empty for a folder
 /// without a role.
-fn destination(folder: &Folder, account: &Account) -> Option<&'static str> {
+pub(crate) fn destination(folder: &Folder, account: &Account) -> Option<&'static str> {
     match folder.role {
         Some(role) => {
             let known = DESTINATIONS.iter().find(|(r, _)| *r == role);
@@ -126,7 +126,7 @@ fn bins(
 
 /// Who holds the Account's mail, for people: the provider, or the Account's name when Hyperbox
 /// does not know the server.
-fn provider(account: &Account) -> &str {
+pub(crate) fn provider(account: &Account) -> &str {
     let name = match account.profile {
         ProfileId::Microsoft => hyperbox_backends::microsoft_profile(&account.address).name,
         _ => hyperbox_providers::of_account(account).name,
@@ -207,6 +207,8 @@ struct ThreadFacts {
     /// Where the messages that a move can take are: `first` when a move without a `from` takes
     /// them, and the Folders that they are `in`.
     mail: Vec<Value>,
+    /// The Folders that hold the whole thread already. `None` when it can get no more Folders.
+    filed: Option<Vec<FolderId>>,
 }
 
 impl ThreadFacts {
@@ -239,6 +241,9 @@ impl ThreadFacts {
             bins,
             only_in_bins,
             mail,
+            filed: (of.account.semantics.many_folders)
+                .then(|| hyperbox_sync::filed(metas(), &of.folders))
+                .flatten(),
         }
     }
 }
@@ -292,6 +297,7 @@ pub fn context(
         "inInbox": thread.in_inbox, "inTrash": of.holds(&thread.current, FolderRole::Trash), "inSpam": thread.in_spam,
         "canDelete": thread.can_delete, "bins": thread.bins, "onlyInBins": thread.only_in_bins,
         "folders": of.choices(), "in": of.inside(&thread.current), "mail": thread.mail,
+        "canAdd": thread.filed.is_some(), "filed": thread.filed.unwrap_or_default(),
     });
     Ok(with(of.json, facts))
 }
@@ -380,6 +386,10 @@ impl Selection {
                 all.in_spam &= thread.in_spam;
                 all.can_delete &= thread.can_delete;
                 all.only_in_bins &= thread.only_in_bins;
+                all.filed = all.filed.take().zip(thread.filed).map(|(mut all, held)| {
+                    all.retain(|id| held.contains(id));
+                    all
+                });
             }
         }
         Ok(())
@@ -421,6 +431,8 @@ impl Selection {
             "canDelete": all.can_delete, "bins": bins, "onlyInBins": all.only_in_bins,
             "inboxId": folder("inboxId"), "spamId": folder("spamId"),
             "folders": one.map_or(json!([]), AccountFacts::choices),
+            "canAdd": one.is_some() && all.filed.is_some(),
+            "filed": all.filed.unwrap_or_default(),
         });
         // An action on threads of more than one Account needs only the folders with a role.
         let folders = |a: &AccountFacts| -> Value {
@@ -985,6 +997,54 @@ mod tests {
                 selection.add(&self.store, id).unwrap();
             }
             selection.finish()
+        }
+    }
+
+    #[test]
+    fn threads_of_one_account_with_several_folders_can_get_one_more() {
+        let inbox = &["INBOX"][..];
+        let both = &["INBOX", "Travel"][..];
+        for (mail, labels, can_add, filed) in [
+            (vec![(0, both, true, true)], true, true, vec!["INBOX", "Travel"]),
+            (vec![(0, both, true, true)], false, false, vec![]),
+            (vec![(0, &["Trash"], true, true)], true, false, vec![]),
+            (vec![(0, &["Spam"], true, true)], true, false, vec![]),
+            // The folders that hold each of them.
+            (
+                vec![(0, both, true, true), (0, inbox, true, true)],
+                true,
+                true,
+                vec!["INBOX"],
+            ),
+            (
+                vec![(0, both, true, true), (0, &["Trash"], true, true)],
+                true,
+                false,
+                vec![],
+            ),
+            (
+                vec![(0, both, true, true), (1, both, true, true)],
+                true,
+                false,
+                vec![],
+            ),
+        ] {
+            let mut world = World::new(&mail);
+            for account in &mut world.accounts {
+                account.semantics.many_folders = labels;
+            }
+            let ids: Vec<_> = filed.iter().map(|name| world.folder(0, name)).collect();
+            let (facts, _) = world.selection();
+            assert_eq!(facts["canAdd"], can_add, "{mail:?}");
+            if can_add {
+                assert_eq!(facts["filed"], json!(ids), "{mail:?}");
+            }
+            if let [thread] = world.threads[..] {
+                let facts = context(&world.store, thread, &world.accounts, &HashSet::new());
+                let facts = facts.unwrap();
+                assert_eq!(facts["canAdd"], can_add, "{mail:?}");
+                assert_eq!(facts["filed"], json!(ids), "{mail:?}");
+            }
         }
     }
 

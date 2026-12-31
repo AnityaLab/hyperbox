@@ -36,6 +36,8 @@ pub const DRAFTS: &str = "DRAFT";
 pub const TRASH: &str = "TRASH";
 pub const STARRED: &str = "STARRED";
 pub const TRAVEL: &str = "Label_1";
+/// A thread of the third Account that is in the Inbox and in three nested Folders.
+const FILED: (&str, [&str; 3]) = ("Re: Hyperbox name", ["Label_3", "Label_5", "Label_6"]);
 
 /// One Message as the demo server keeps it.
 #[derive(Clone)]
@@ -717,6 +719,9 @@ fn build_thread(row: usize, summary: &ThreadSummary, letters: Vec<Letter>) -> Ve
         let mut folders = vec![if letter.mine { SENT } else { INBOX }.to_string()];
         if row == 0 {
             folders.push(TRAVEL.into());
+        }
+        if summary.subject == FILED.0 {
+            folders.extend(FILED.1.map(String::from));
         }
         out.push(DemoMessage {
             remote_id: remote_id(row, n),

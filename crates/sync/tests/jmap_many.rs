@@ -14,7 +14,7 @@ use hyperbox_core::contract::model::{
 use hyperbox_core::contract::query::{Query, parse_search};
 use hyperbox_core::contract::session::Session;
 use hyperbox_jmap::{Jmap, SignIn};
-use hyperbox_sync::DEFAULT_POLL;
+use hyperbox_sync::{Change, DEFAULT_POLL};
 use serde_json::json;
 
 const EMAILS: usize = 15;
@@ -146,4 +146,48 @@ async fn an_archive_that_is_gone_at_the_server_gives_the_emails_back() {
         failed && back > 0 && inbox(&t).await.len() == back
     })
     .await;
+}
+
+async fn in_travel(t: &Setup) -> Vec<ThreadRow> {
+    t.threads(parse_search("in:travel").unwrap()).await
+}
+
+/// Another device takes the email out of its other folder while this app takes it out of Travel.
+/// The server refuses to leave it in no folder, and the app shows Travel again.
+#[tokio::test]
+async fn the_last_folder_comes_back_when_the_server_refuses() {
+    let (mut t, server) = synced().await;
+    let travel = json!({ "mb-inbox": true, "mb-travel": true });
+    let set = |mailboxes: serde_json::Value| {
+        let change = |e: &mut serde_json::Value| e["mailboxIds"] = mailboxes;
+        server.state().update_email("e0", change);
+    };
+    set(travel);
+    t.engine.wake(t.account);
+    wait("the email is in Travel", async || {
+        in_travel(&t).await.len() == 1
+    })
+    .await;
+    let thread = in_travel(&t).await[0].id;
+    let folder = t.folder_id("mb-travel").await;
+
+    server.state().delay = Duration::from_millis(500);
+    set(json!({ "mb-travel": true }));
+    let change = Change::Folders {
+        thread,
+        add: Vec::new(),
+        remove: vec![folder],
+    };
+    let done = t.engine.change(vec![change]).await.unwrap();
+    assert!(matches!(&done[0], Ok(moved) if moved.len() == 1));
+    assert!(in_travel(&t).await.is_empty());
+    server.state().delay = Duration::ZERO;
+    let mut events = Vec::new();
+    wait("the email is in Travel again", async || {
+        events.extend(t.events());
+        action_failed(&events) && in_travel(&t).await.len() == 1
+    })
+    .await;
+    assert_eq!(inbox(&t).await.len(), EMAILS - 1);
+    assert_eq!(in_mailbox(&server, "mb-travel"), 1);
 }

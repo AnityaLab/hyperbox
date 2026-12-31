@@ -268,6 +268,7 @@ Window {
                     function trashThreads(ids) { win.shell.threads.trashThreads(ids) }
                     function deleteForever(threads) { win.shell.threads.deleteForever(threads) }
                     function moveThreads(moves, name) { win.shell.threads.moveThreads(moves, name) }
+                    function fileThreads(filing) { win.shell.threads.fileThreads(filing) }
                 }
                 readonly property QtObject compose: QtObject {
                     readonly property bool defaultReplyAll: win.shell.defaultReplyAll

@@ -61,6 +61,7 @@ mod senders;
 mod sign_in;
 pub mod staged;
 mod undo_log;
+pub use undo_log::Refused;
 pub use fastmail::{FASTMAIL_BROWSER_TEXT, FASTMAIL_WAITING_TEXT, FastmailSummary};
 pub(crate) use file::Joined;
 pub use gmail::{BROWSER_TEXT, WAITING_TEXT};

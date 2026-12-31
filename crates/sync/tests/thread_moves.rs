@@ -1,5 +1,5 @@
 //! A Thread that moves to a Folder, on each account type: which of its Messages move, what each
-//! one leaves, and the undo.
+//! one leaves, and the undo. Then the same for a Thread that gets one more Folder or leaves one.
 
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use hyperbox_core::contract::model::{
     Account, Flags, FolderId, FolderRole, MailBackend, MessageMeta, ThreadId,
 };
 use hyperbox_core::contract::source::{Action, Change};
-use hyperbox_sync::Moved;
+use hyperbox_sync::{Change as Local, Moved, filed};
 
 const OFFLINE: Error = Error::Offline(String::new());
 
@@ -111,6 +111,34 @@ impl Mail {
         };
         let moved = self.t.engine.move_thread(self.thread, to, from).await;
         moved.unwrap()
+    }
+
+    /// Adds the Thread to the Folder `add`, or takes it out of `remove`.
+    async fn file(&self, add: &[&str], remove: &[&str]) -> Result<Vec<Moved>, Error> {
+        let mut ids = [Vec::new(), Vec::new()];
+        for (ids, names) in ids.iter_mut().zip([add, remove]) {
+            for name in names {
+                ids.push(self.t.folder_id(name).await);
+            }
+        }
+        let [add, remove] = ids;
+        let thread = self.thread;
+        self.local(Local::Folders {
+            thread,
+            add,
+            remove,
+        })
+        .await
+    }
+
+    async fn local(&self, change: Local) -> Result<Vec<Moved>, Error> {
+        self.t.engine.change(vec![change]).await.unwrap().remove(0)
+    }
+
+    /// Undoes an archive or a change of Folders.
+    async fn take_back(&self, messages: Vec<Moved>) {
+        let back = Local::Back { to: None, messages };
+        self.local(back).await.unwrap();
     }
 
     async fn undo(&self, to: &str, moved: &[Moved]) -> Result<(), Error> {
@@ -776,5 +804,124 @@ async fn a_refused_move_puts_the_mail_back() {
         run_for(5).await;
         assert!(action_failed(&m.t.events()), "{kind:?}");
         assert_eq!(m.here().await, ["Work", "Sent"], "{kind:?}");
+    }
+}
+
+/// Adds the Thread `mail` to Travel or takes it out, and then undoes it: `changes` are what the
+/// call answers and what the server gets.
+async fn check_folders(
+    kind: Kind,
+    mail: &[&str],
+    way: (&[&str], &[&str]),
+    after: &[&str],
+    changes: &[&str],
+) {
+    let case = format!("{kind:?}: {mail:?} {way:?}");
+    let m = Mail::new(kind, mail).await;
+    let moved = m.file(way.0, way.1).await.unwrap();
+    assert_eq!(m.report(&moved).await, changes, "{case}");
+    assert_eq!(m.here().await, after, "{case}");
+    run_for(1).await;
+    assert_eq!(moves(&m.sent()), changes, "{case}");
+    assert_eq!(m.on_the_server(), after, "{case}, on the server");
+
+    m.take_back(moved).await;
+    let before: Vec<String> = mail.iter().map(|m| (*m).to_owned()).collect();
+    assert_eq!(m.here().await, before, "{case}, after the undo");
+    run_for(1).await;
+    assert_eq!(m.on_the_server(), before, "{case}, the undo on the server");
+}
+
+/// The answer in Sent gets the folder too, so the folder shows the whole conversation. A draft
+/// and a deleted email do not. The email that was in the folder before stays there.
+#[tokio::test(start_paused = true)]
+async fn one_more_folder_and_its_undo() {
+    for kind in MANY_FOLDERS {
+        check_folders(
+            kind,
+            &["INBOX", "Sent", "INBOX, Travel", "Drafts", "Trash"],
+            (&["Travel"], &[]),
+            &[
+                "INBOX, Travel",
+                "Sent, Travel",
+                "INBOX, Travel",
+                "Drafts",
+                "Trash",
+            ],
+            &["m1: +Travel", "m2: +Travel"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_folder_less_and_its_undo() {
+    for kind in MANY_FOLDERS {
+        check_folders(
+            kind,
+            &["INBOX, Travel", "Sent", "Travel, Work"],
+            (&[], &["Travel"]),
+            &["INBOX", "Sent", "Work"],
+            &["m1: -Travel", "m3: -Travel"],
+        )
+        .await;
+    }
+}
+
+/// On Gmail the last folder can go: the email is then only in All Mail. A server with folders
+/// refuses it before any change.
+#[tokio::test(start_paused = true)]
+async fn the_last_folder_of_an_email() {
+    for kind in MANY_FOLDERS {
+        let m = Mail::new(kind, &["Travel", "Travel, Work"]).await;
+        let removed = m.file(&[], &["Travel"]).await;
+        if kind == Fastmail {
+            assert!(matches!(removed, Err(Error::Rejected(_))));
+            assert_eq!(m.here().await, ["Travel", "Travel, Work"]);
+            continue;
+        }
+        assert_eq!(m.here().await, ["", "Work"], "{kind:?}");
+        m.take_back(removed.unwrap()).await;
+        assert_eq!(m.here().await, ["Travel", "Travel, Work"], "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_folders_that_hold_the_whole_thread() {
+    for (mail, whole) in [
+        (vec!["INBOX, Travel", "Sent, Travel"], Some("Travel")),
+        (vec!["INBOX, Travel", "Sent"], Some("")),
+        // A new folder is not for these two.
+        (vec!["INBOX, Travel", "Drafts", "Trash"], Some("INBOX, Travel")),
+        (vec!["Drafts"], None),
+        (vec!["Trash", "Sent"], None),
+        (vec!["Spam"], None),
+    ] {
+        for kind in MANY_FOLDERS {
+            let m = Mail::new(kind, &mail).await;
+            let account = m.t.account;
+            let folders = m.t.engine.read(move |s| s.folders(account)).await.unwrap();
+            let held = match filed(&m.messages().await, &folders) {
+                Some(ids) => Some(m.names(&ids).await),
+                None => None,
+            };
+            assert_eq!(held.as_deref(), whole, "{kind:?} {mail:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_folder_gives_the_folders_back() {
+    for kind in MANY_FOLDERS {
+        for (add, remove) in [(vec!["Travel"], vec![]), (vec![], vec!["Work"])] {
+            let mut m = Mail::new(kind, &["INBOX, Work"]).await;
+            m.t.events();
+            let refused = Error::Rejected("no".into());
+            m.t.fake.script().apply_errors = [("m1".to_owned(), refused)].into();
+            m.file(&add, &remove).await.unwrap();
+            run_for(5).await;
+            assert!(action_failed(&m.t.events()), "{kind:?}");
+            assert_eq!(m.here().await, ["INBOX, Work"], "{kind:?}");
+        }
     }
 }

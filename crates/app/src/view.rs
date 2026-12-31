@@ -10,6 +10,7 @@ use hyperbox_core::folder_path::Paths;
 use hyperbox_sync::{OutboxId, OutboxPreview};
 use serde::Serialize;
 
+use crate::menu_actions::{destination, provider};
 use crate::plain::Block;
 
 /// A thread opened in the reader.
@@ -19,12 +20,41 @@ pub struct Reader {
     pub account: AccountView,
     /// The Folders the thread is in, without system roles (Sent, Drafts, All, Starred,
     /// Important): what the header chips show.
-    pub folders: Vec<String>,
+    pub folders: Vec<Chip>,
+    /// Whether the thread can get one more Folder: its Account keeps a message in several ones.
+    #[serde(rename = "canAdd")]
+    pub can_add: bool,
+    /// Who holds the Account's mail, for people.
+    pub provider: String,
     /// Oldest first.
     pub messages: Vec<MessageView>,
     /// A "Remind me if no reply" reminder fired for the thread: the header says "No reply yet".
     #[serde(rename = "noReply")]
     pub no_reply: bool,
+}
+
+/// A Folder of the thread in the reader's header.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Chip {
+    pub id: i64,
+    /// The names in its path, its own as the last.
+    pub path: Vec<String>,
+    /// What a sentence calls it: its own name, or its path when another Folder has the same name.
+    pub name: String,
+    pub role: &'static str,
+    pub removal: Removal,
+}
+
+/// Whether the person can take the thread out of a Folder.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Removal {
+    Offered,
+    /// No: a message would be in no Folder, and the server keeps each one in a Folder.
+    Last,
+    /// The header offers none: the Account keeps a message in one Folder, the thread is in Trash
+    /// or Spam, or the person may only read the Folder.
+    None,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -105,6 +135,55 @@ const HIDDEN_ROLES: [FolderRole; 5] = [
     FolderRole::Important,
 ];
 
+/// The Folders of the thread that its header shows: the Inbox first, then the others with a role,
+/// then by path.
+fn chips(
+    thread: &[(MessageMeta, MessageBody)],
+    account: &Account,
+    folders: &[Folder],
+    can_change: bool,
+) -> Vec<Chip> {
+    let paths = Paths::new(folders);
+    let mut shown: Vec<&Folder> = folders
+        .iter()
+        .filter(|f| f.role.is_none_or(|r| !HIDDEN_ROLES.contains(&r)))
+        .filter(|f| thread.iter().any(|(m, _)| m.folders.contains(&f.id)))
+        .collect();
+    shown.sort_by_cached_key(|f| {
+        let inbox = f.role == Some(FolderRole::Inbox);
+        (!inbox, f.role.is_none(), paths.of(f).to_lowercase())
+    });
+    let alone = |f: &Folder| thread.iter().any(|(m, _)| m.folders == [f.id]);
+    let only = shown.len() == 1;
+    let removal = |f: &Folder| match f.role {
+        Some(FolderRole::Trash | FolderRole::Spam) => Removal::None,
+        _ if !can_change || !f.rights.remove_mail => Removal::None,
+        _ if account.semantics.no_folder => Removal::Offered,
+        // Out of the Inbox is an archive, which gives a message another Folder.
+        Some(FolderRole::Inbox) if !only => Removal::Offered,
+        Some(FolderRole::Inbox) => Removal::Last,
+        _ if alone(f) => Removal::Last,
+        _ => Removal::Offered,
+    };
+    let leaf = |f: &Folder| paths.names(f).last().map(|name| name.to_lowercase());
+    let chip = |f: &Folder| {
+        let path: Vec<String> = paths.names(f).into_iter().map(str::to_owned).collect();
+        let same = folders.iter().filter(|other| leaf(other) == leaf(f)).count();
+        let name = match path.last() {
+            Some(own) if same < 2 => own.clone(),
+            _ => path.join(" › "),
+        };
+        Chip {
+            id: f.id.0,
+            path,
+            name,
+            role: destination(f, account).unwrap_or_default(),
+            removal: removal(f),
+        }
+    };
+    shown.into_iter().map(chip).collect()
+}
+
 /// The reader of a thread in `account`, whose Folders are `folders`.
 pub fn reader(
     thread: &[(MessageMeta, MessageBody)],
@@ -118,15 +197,8 @@ pub fn reader(
     let discarded = |meta: &MessageMeta| {
         has_reply_target && is_draft(meta, folders) && has_role(meta, folders, FolderRole::Trash)
     };
-    let paths = Paths::new(folders);
-    let mut shown: Vec<(bool, String)> = folders
-        .iter()
-        .filter(|f| f.role.is_none_or(|r| !HIDDEN_ROLES.contains(&r)))
-        .filter(|f| thread.iter().any(|(m, _)| m.folders.contains(&f.id)))
-        .map(|f| (f.role != Some(FolderRole::Inbox), paths.of(f)))
-        .collect();
-    // The Inbox first, then by path.
-    shown.sort_by_cached_key(|(other, path)| (*other, path.to_lowercase()));
+    let can_add = account.semantics.many_folders
+        && hyperbox_sync::filed(thread.iter().map(|(m, _)| m), folders).is_some();
     Reader {
         subject: title(thread, folders).unwrap_or_default().to_owned(),
         account: AccountView {
@@ -135,7 +207,9 @@ pub fn reader(
             address: account.address.clone(),
             tone: account.tone,
         },
-        folders: shown.into_iter().map(|(_, path)| path).collect(),
+        folders: chips(thread, account, folders, can_add),
+        can_add,
+        provider: provider(account).to_owned(),
         messages: thread
             .iter()
             .filter(|(meta, _)| !discarded(meta))
@@ -413,10 +487,92 @@ mod tests {
                 MessageBody::default(),
             ),
         ];
-        assert_eq!(
-            reader(&thread, &account(), &folders, &[&account().address]).folders,
-            ["Inbox", "Travel"]
+        assert_eq!(chips_of(&thread, &account(), &folders), ["Inbox-", "Travel-"]);
+    }
+
+    /// Each chip as its path, with "!" when the server keeps the thread in it and "-" when the
+    /// header offers no removal.
+    fn chips_of(
+        thread: &[(MessageMeta, MessageBody)],
+        account: &Account,
+        folders: &[Folder],
+    ) -> Vec<String> {
+        let view = reader(thread, account, folders, &[&account.address]);
+        let sign = |chip: &Chip| match chip.removal {
+            Removal::Offered => "",
+            Removal::Last => "!",
+            Removal::None => "-",
+        };
+        let chip = |chip: &Chip| format!("{}{}", chip.path.join("/"), sign(chip));
+        view.folders.iter().map(chip).collect()
+    }
+
+    #[test]
+    fn a_chip_says_whether_the_thread_can_leave_its_folder() {
+        use FolderRole::{Archive, Inbox, Sent, Spam, Trash};
+        let folders = [
+            folder(1, "Legal", None),
+            folder(2, "Travel", None),
+            folder(3, "Inbox", Some(Inbox)),
+            folder(4, "Trash", Some(Trash)),
+            folder(5, "Sent", Some(Sent)),
+            folder(6, "Archive", Some(Archive)),
+            folder(7, "Spam", Some(Spam)),
+        ];
+        let semantics = |many_folders, no_folder| {
+            let mut account = account();
+            account.semantics.many_folders = many_folders;
+            account.semantics.no_folder = no_folder;
+            account
+        };
+        let (labels, jmap, one) = (
+            semantics(true, true),
+            semantics(true, false),
+            semantics(false, false),
         );
+        let cases: [(&[&[i64]], [&[&str]; 3]); 8] = [
+            (&[&[1]], [&["Legal"], &["Legal!"], &["Legal-"]]),
+            (&[&[3]], [&["Inbox"], &["Inbox!"], &["Inbox-"]]),
+            (
+                &[&[1, 2]],
+                [&["Legal", "Travel"], &["Legal", "Travel"], &["Legal-", "Travel-"]],
+            ),
+            // One email is only in Legal, the other one only in the Inbox: an archive moves it.
+            (
+                &[&[1, 6], &[1], &[3]],
+                [
+                    &["Inbox", "Archive", "Legal"],
+                    &["Inbox", "Archive", "Legal!"],
+                    &["Inbox-", "Archive-", "Legal-"],
+                ],
+            ),
+            (&[&[1, 5]], [&["Legal"], &["Legal"], &["Legal-"]]),
+            (
+                &[&[1, 4]],
+                [&["Trash-", "Legal-"], &["Trash-", "Legal-"], &["Trash-", "Legal-"]],
+            ),
+            (&[&[7], &[5]], [&["Spam-"], &["Spam-"], &["Spam-"]]),
+            // A new answer to a deleted email.
+            (
+                &[&[4], &[1, 3]],
+                [
+                    &["Inbox", "Trash-", "Legal"],
+                    &["Inbox", "Trash-", "Legal"],
+                    &["Inbox-", "Trash-", "Legal-"],
+                ],
+            ),
+        ];
+        for (mail, expected) in cases {
+            let lina = person(Some("Lina"), "lina@example.com");
+            let message = |ids: &&[i64]| {
+                let ids = ids.iter().copied().map(FolderId).collect();
+                (message(lina.clone(), vec![], ids), MessageBody::default())
+            };
+            let thread: Vec<_> = mail.iter().map(message).collect();
+            for (account, expected) in [&labels, &jmap, &one].into_iter().zip(expected) {
+                assert_eq!(chips_of(&thread, account, &folders), expected, "{mail:?}");
+            }
+        }
     }
 
     #[test]
@@ -434,7 +590,7 @@ mod tests {
             MessageBody::default(),
         )];
         let view = reader(&thread, &account(), &folders, &[&account().address]);
-        assert_eq!(view.folders, ["Travel/2026"]);
+        assert_eq!(view.folders[0].path, ["Travel", "2026"]);
         assert_eq!(view.messages[0].folders, ["Travel/2026"]);
     }
 
