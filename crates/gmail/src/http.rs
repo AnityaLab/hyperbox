@@ -424,7 +424,7 @@ impl Api {
 }
 
 /// The quota units of a request, and its lane. User actions (modify, trash, send, insert) go
-/// in [`Lane::Now`]: a person waits for them too. A change of many Messages goes in [`Lane::Sync`].
+/// in [`Lane::Now`]: a person waits for them too. A change of many Messages goes in [`Lane::Bulk`].
 #[derive(Clone, Copy)]
 struct Cost {
     units: u32,

@@ -70,7 +70,7 @@ impl Worker {
     ///
     /// The Messages to ask for (`recheck`) go first when no answer means a full sync, else last:
     /// the pages answer for most of them.
-    pub(crate) async fn sync(&self) -> Result<()> {
+    pub(crate) async fn sync(&self, batch: &mut Batch) -> Result<()> {
         let account = self.account;
         let setup = self.signals.page_gate.lock().await;
         if self
@@ -139,7 +139,11 @@ impl Worker {
             // An explicit open can interrupt a slow read. The checkpoint has not advanced.
             let page = tokio::select! {
                 biased;
-                () = self.signals.foreground_waiting.notified() => continue,
+                () = self.signals.foreground_waiting.notified() => {
+                    drop(guard);
+                    self.slice_between_pages(batch, &mut deferred).await?;
+                    continue;
+                }
                 page = self.source.sync(cursor.as_ref(), PAGE) => page,
             };
             let page = match page {
@@ -225,17 +229,11 @@ impl Worker {
                 }
                 return deferred.map_or(Ok(()), Err);
             }
-            drop(guard);
-            let due = self
-                .next_local_work()
-                .await?
-                .is_some_and(|ms| ms <= self.clock.now_ms());
-            if (self.signals.take_kick() || due)
-                && let Err(e) = self.slice(&mut Batch::default()).await
-            {
-                log::warn!("account {}: actions: {e}", account.0);
-                deferred.get_or_insert(e);
+            if !batch.failed {
+                self.report_answer();
             }
+            drop(guard);
+            self.slice_between_pages(batch, &mut deferred).await?;
         }
     }
 

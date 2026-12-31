@@ -848,7 +848,7 @@ impl MailSource for ImapSource {
         Box::pin(async move {
             let (mut slot, lane) = match priority {
                 Priority::Now => (self.connection.lock().await, Lane::Now),
-                Priority::Bulk => (self.connection.lock().await, Lane::Sync),
+                Priority::Bulk => (self.connection.lock().await, Lane::Bulk),
                 Priority::Background => match self.free_for_background() {
                     Some(slot) => (slot, Lane::Background),
                     None => return Ok(None),
@@ -873,7 +873,7 @@ impl MailSource for ImapSource {
         priority: Priority,
     ) -> BoxFuture<'a, Vec<Result<Applied>>> {
         let lane = match priority {
-            Priority::Bulk => Lane::Sync,
+            Priority::Bulk => Lane::Bulk,
             _ => Lane::Now,
         };
         Box::pin(self.apply_actions(actions, lane))
