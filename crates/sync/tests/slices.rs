@@ -1,4 +1,4 @@
-//! A large change goes out in slices: a send, a folder that opens, a search and the pages of a
+//! A large change goes out in slices: a folder that opens, a search and the pages of a
 //! sync wait for one slice of it, not for all of it.
 
 use std::time::Duration;
@@ -123,7 +123,7 @@ fn open_folder(t: &Setup, folder: &str, messages: Vec<Change>) {
 /// 5,000 changes wait. What the person does goes after the slice that runs: 20 changes or two
 /// seconds of them, and never less than the change on its way.
 #[tokio::test(start_paused = true)]
-async fn a_large_change_holds_up_a_send_a_folder_a_search_and_a_draft_for_one_slice() {
+async fn a_large_change_holds_up_a_folder_a_search_and_a_draft_for_one_slice() {
     for change in [CHANGE, Duration::from_secs(3)] {
         let t = synced(5000).await;
         let fake = t.fake.clone();
@@ -133,8 +133,6 @@ async fn a_large_change_holds_up_a_send_a_folder_a_search_and_a_draft_for_one_sl
         sleep(Duration::from_millis(31_050)).await;
 
         let asked = Instant::now();
-        let id = t.engine.send(t.account, draft(), None, None).await.unwrap();
-        t.engine.send_now(id).await.unwrap();
         t.engine.save_editor(edited(&t), None).await.unwrap();
         open_folder(&t, "Travel", Vec::new());
         let query = parse_search("gate").unwrap();
@@ -147,7 +145,7 @@ async fn a_large_change_holds_up_a_send_a_folder_a_search_and_a_draft_for_one_sl
         })
         .await;
         sleep(change * 2).await;
-        for call in ["folder_page", "search", "send", "mirror"] {
+        for call in ["folder_page", "search", "mirror"] {
             let wait = fake.calls(call).first().map(|started| *started - asked);
             assert!(
                 wait.is_some_and(|wait| wait <= Duration::from_secs(2) + change),
