@@ -492,18 +492,7 @@ impl Worker {
             }
         };
         let account = self.account;
-        match self.state() {
-            Some(crate::AccountState::Offline(e) | crate::AccountState::Failed(e)) => {
-                return Err(e);
-            }
-            Some(crate::AccountState::SignInNeeded) => {
-                return Err(Error::Auth("Sign in to refresh this folder.".into()));
-            }
-            Some(crate::AccountState::Blocked { reason, help }) => {
-                return Err(Error::Blocked { reason, help });
-            }
-            _ => {}
-        }
+        self.reachable("Sign in to refresh this folder.")?;
         let (current, asked) = self
             .db
             .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked()?)))
@@ -687,17 +676,7 @@ impl Worker {
         limit: usize,
     ) -> Result<(Vec<hyperbox_core::contract::model::ThreadId>, bool)> {
         let account = self.account;
-        // Join the foreground queue before asking a background network read to yield.
-        let acquire = self.signals.page_gate.clone().lock_owned();
-        tokio::pin!(acquire);
-        let guard = tokio::select! {
-            biased;
-            guard = &mut acquire => guard,
-            () = std::future::ready(()) => {
-                self.signals.foreground_waiting.notify_one();
-                acquire.await
-            }
-        };
+        let guard = self.foreground_gate().await;
         // Check after acquiring the gate. Two readers opening the same search share
         // the first successful download, even when both saw a miss before queuing.
         let key = query.clone();
@@ -730,18 +709,7 @@ impl Worker {
                 .await?;
             return Ok((hits, more));
         }
-        match self.state() {
-            Some(crate::AccountState::Offline(e) | crate::AccountState::Failed(e)) => {
-                return Err(e);
-            }
-            Some(crate::AccountState::SignInNeeded) => {
-                return Err(Error::Auth("Sign in to search this account.".into()));
-            }
-            Some(crate::AccountState::Blocked { reason, help }) => {
-                return Err(Error::Blocked { reason, help });
-            }
-            _ => {}
-        }
+        self.reachable("Sign in to search this account.")?;
         let (current, since) = self
             .db
             .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked()?)))
@@ -1210,13 +1178,17 @@ fn save(
                 let jobs = on_top(&meta.remote_id);
                 if !jobs.is_empty() {
                     s.queue
-                        .observe_flags(account, &meta.remote_id, meta.flags)?;
-                    s.queue
-                        .observe_folders(account, &meta.remote_id, &meta.folders)?;
+                        .observe(account, &meta.remote_id, meta.flags, &meta.folders)?;
+                    if let Some(header) = &meta.message_id {
+                        crate::jobs::name(&s.queue.conn, account, &meta.remote_id, header)?;
+                    }
                 }
-                let deleted = waiting.waits(&meta.remote_id);
+                let mut deleted = waiting.waits(&meta.remote_id);
                 if deleted {
                     waiting.refresh(&s.queue.conn, &meta, &body)?;
+                } else if jobs.iter().any(|j| matches!(j, Action::Delete { .. })) {
+                    waiting.choose(&s.queue.conn, &places, &meta, &body)?;
+                    deleted = true;
                 }
                 let flags = delta::flags_after(meta.flags, jobs);
                 let folders = delta::folders_after(meta.folders.clone(), jobs, &places);

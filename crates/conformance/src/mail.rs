@@ -149,6 +149,11 @@ pub struct Script {
     pub watched: Vec<Vec<String>>,
     /// How many times a person asked to refresh (`refresh`).
     pub refreshes: usize,
+    /// The Folder and `unread_only` of each `folder_ids` call.
+    pub lists: Vec<(String, bool)>,
+    /// `folder_ids` fails with these errors first, in order.
+    pub list_errors: VecDeque<Error>,
+    pub list_delay: Option<Duration>,
     pub rechecks: Vec<Vec<String>>,
     pub rechecked_changes: Vec<Change>,
     /// `recheck_members` fails with these errors first, in order.
@@ -755,15 +760,59 @@ impl MailSource for Fake {
         &'a self,
         folder: &'a str,
         from: Option<&'a SyncCursor>,
-        _limit: usize,
+        limit: usize,
     ) -> BoxFuture<'a, Result<Changes>> {
         Box::pin(async move {
             let mut script = self.call("folder_page")?;
             script.folder_reads.push((folder.to_owned(), from.cloned()));
-            script
-                .folder_pages
-                .pop_front()
-                .expect("unexpected folder request")
+            if let Some(page) = script.folder_pages.pop_front() {
+                return page;
+            }
+            let at: usize = from.map_or(0, |c| c.0.parse().expect("a cursor of this fake"));
+            let mail: Vec<(&String, &Remote)> = (script.server.iter())
+                .filter(|(_, m)| m.folders.iter().any(|f| f == folder))
+                .collect();
+            let page = mail.iter().skip(at).take(limit).map(|(id, m)| {
+                Change::New(RemoteMessage {
+                    remote_id: (*id).clone(),
+                    provider_thread: m.thread.clone(),
+                    folders: m.folders.clone(),
+                    flags: m.flags,
+                    received: None,
+                    raw: m.raw.clone(),
+                })
+            });
+            Ok(Changes {
+                changes: page.collect(),
+                cursor: SyncCursor((at + limit).to_string()),
+                more: at + limit < mail.len(),
+                unopened: Vec::new(),
+            })
+        })
+    }
+
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let (listed, delay) = {
+                let mut s = self.call("folder_ids")?;
+                s.lists.push((folder.to_owned(), unread_only));
+                if let Some(error) = s.list_errors.pop_front() {
+                    return Err(error);
+                }
+                let mail = s.server.iter().filter(|(_, m)| {
+                    m.folders.iter().any(|f| f == folder) && !(unread_only && m.flags.seen)
+                });
+                let ids: Vec<String> = mail.map(|(id, _)| id.clone()).collect();
+                (ids, s.list_delay)
+            };
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(listed)
         })
     }
 

@@ -767,6 +767,22 @@ impl Queue {
     }
 }
 
+/// The Message-ID of a Message that the store did not have when its jobs were queued.
+pub(crate) fn name(
+    conn: &Connection,
+    account: AccountId,
+    remote: &str,
+    header: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE actions SET header = ? WHERE account = ? AND remote_id = ? AND header IS NULL",
+    )
+    .db()?
+    .execute(params![header, account.0, remote])
+    .db()
+    .map(drop)
+}
+
 pub fn message_actions(
     conn: &Connection,
     account: AccountId,

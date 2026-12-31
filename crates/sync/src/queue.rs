@@ -19,7 +19,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -312,6 +312,9 @@ impl Queue {
             if version < 20 {
                 tx.execute_batch(crate::finished::SCHEMA).db()?;
             }
+            if version < 21 {
+                tx.execute_batch(crate::whole_folder::SCHEMA).db()?;
+            }
             if tx
                 .prepare("PRAGMA foreign_key_check")
                 .db()?
@@ -343,6 +346,9 @@ impl Queue {
              UPDATE actions SET state = 'queued' WHERE state = 'sending';",
         )
         .db()?;
+        // Nobody can undo a change of the last run. Its jobs go on.
+        tx.execute_batch("DELETE FROM folder_changes; DELETE FROM folder_change_items;")
+            .db()?;
         tx.commit().db()?;
         conn.pragma_update(None, "foreign_keys", true).db()?;
         // Every transaction on this file writes. A deferred one that has read cannot wait for
@@ -993,6 +999,8 @@ impl Queue {
             "reply_watch",
             "deletes",
             "finished",
+            "folder_changes",
+            "folder_change_items",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE account = ?"),

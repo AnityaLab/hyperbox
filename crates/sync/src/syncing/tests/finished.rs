@@ -122,7 +122,7 @@ impl World {
         let meta = crate::local::by_remote_id(self.s.store.as_ref(), self.account, id);
         let id = meta.unwrap().unwrap().id;
         let State { store, queue } = &mut self.s;
-        let deleted = queue.delete_forever(store.as_mut(), &[id]).unwrap();
+        let deleted = queue.delete_forever(store.as_mut(), &[id], &[]).unwrap();
         assert!(deleted.error.is_none());
     }
 

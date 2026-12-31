@@ -74,6 +74,8 @@ mod sent_bodies;
 mod sent_elsewhere;
 mod syncing;
 mod watching;
+mod whole_folder;
+pub use whole_folder::{FolderChange, FolderChangeId, FolderChanged};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1182,13 +1184,55 @@ impl Engine {
             .db
             .call(move |s| {
                 let db::State { store, queue } = s;
-                queue.delete_forever(store.as_mut(), &messages)
+                queue.delete_forever(store.as_mut(), &messages, &[])
             })
             .await?;
         for account in deleted.accounts {
             self.changed(account);
         }
         deleted.error.map_or(Ok(deleted.count), Err)
+    }
+
+    /// Changes every email of a Folder, also the ones that are not on this computer; with
+    /// `unread_only`, the unread ones ([`FolderChange`]). The server gives the list, so mail that
+    /// comes later is not in it, and a restart goes on with the same list. A Message changes alone,
+    /// without the rest of its Thread. When the list fails (offline), nothing changes.
+    ///
+    /// The Undo waits until the caller says that nobody can undo any more
+    /// ([`Engine::forget_folder_change`]) or Hyperbox stops.
+    pub async fn change_folder(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+        unread_only: bool,
+        change: FolderChange,
+    ) -> Result<FolderChanged> {
+        let worker = self.worker(account)?;
+        let (changed, ended) = worker.change_folder(folder, unread_only, change).await?;
+        self.changed(account);
+        self.dismiss_reminders(ended).await?;
+        Ok(changed)
+    }
+
+    /// Undoes [`Engine::change_folder`]: each email gets back what it had, and one that something
+    /// else changed since stays as it is. Returns how many change. `Error::NotFound` when the Undo
+    /// is gone. After another error (offline) nothing changed, and the Undo is still there.
+    pub async fn undo_folder_change(&self, id: FolderChangeId) -> Result<usize> {
+        let changed = self.worker(id.account)?.undo_folder_change(id).await?;
+        self.changed(id.account);
+        Ok(changed)
+    }
+
+    /// Nobody can undo the change any more: its list goes. The change itself goes on.
+    pub async fn forget_folder_change(&self, id: FolderChangeId) -> Result<()> {
+        let forget = move |s: &mut db::State| s.queue.forget_folder_change(id);
+        self.inner.db.call(forget).await
+    }
+
+    fn worker(&self, account: AccountId) -> Result<Arc<account::Worker>> {
+        let loops = self.loops();
+        let running = loops.running.get(&account).map(|r| Arc::clone(&r.worker));
+        running.ok_or_else(|| Error::Offline("This account is not connected.".into()))
     }
 
     /// Moves one server draft to the trash, and not the Thread it answers. Gives the Folders it

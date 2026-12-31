@@ -23,7 +23,7 @@ use hyperbox_core::contract::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::delta::{self, Places};
-use crate::edits::{self, AfterMove, Resolution};
+use crate::edits::{self, AfterMove, Intent, Journal, Resolution};
 use crate::finished;
 use crate::jobs::{self, Job, Marker, Queued, Target};
 use crate::queue::{Db, Queue, json, parse};
@@ -333,6 +333,30 @@ impl Waiting {
         .map(drop)
     }
 
+    /// A page brought a Message that the store did not have when the person deleted it: its copy
+    /// waits beside the job, as the ones of the other deletes.
+    pub fn choose(
+        &mut self,
+        conn: &Connection,
+        places: &Places,
+        meta: &MessageMeta,
+        body: &MessageBody,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT OR REPLACE INTO deletes VALUES (?, ?, 'wait', ?, ?, ?)",
+            params![
+                meta.account.0,
+                meta.remote_id,
+                meta.message_id,
+                places.bin_of(&meta.folders).unwrap_or_default(),
+                json(&(meta, body))?
+            ],
+        )
+        .db()?;
+        self.chosen.insert(meta.remote_id.clone());
+        Ok(())
+    }
+
     /// The server has no such Message any more.
     pub fn lose(&mut self, conn: &Connection, account: AccountId, remote: &str) -> Result<()> {
         if self.found.remove(remote) {
@@ -348,13 +372,16 @@ impl Waiting {
 }
 
 impl Queue {
-    /// Deletes these Messages for good: the ones that are in the trash or Spam now. The whole
-    /// list is saved before the first one leaves the store.
+    /// Deletes these Messages for good: the ones that are in the trash or Spam now, and `absent`
+    /// ones that the store does not have. The whole list is saved before the first one leaves the
+    /// store. The jobs of `absent` are in the journal until [`Self::publish_edits`].
     pub fn delete_forever(
         &mut self,
         store: &mut dyn Store,
         messages: &[MessageId],
+        absent: &[(AccountId, String, Intent)],
     ) -> Result<Deleted> {
+        self.recover_edit(store)?;
         let mut known: HashMap<AccountId, Facts> = HashMap::new();
         let mut chosen: Vec<(AccountId, String)> = Vec::new();
         let mut listed = HashSet::new();
@@ -399,7 +426,13 @@ impl Queue {
             .db()?;
             chosen.push((account, remote));
         }
+        for (account, remote, intent) in absent {
+            intent.prepare(&tx, *account, remote)?;
+        }
         tx.commit().db()?;
+        if !absent.is_empty() {
+            self.journal = Journal::Written;
+        }
         if chosen.is_empty() {
             return Ok(Deleted::default());
         }
@@ -671,6 +704,8 @@ impl Queue {
             )
             .optional()
             .db()?;
+        // The store did not have the Message, and no page brought it.
+        let absent = row.is_none();
         let (place, copy) = row.map_or((None, None), |(place, copy)| (Some(place), copy));
         let kept = copy.as_deref().and_then(read);
         let base: Option<(Option<String>, Option<String>)> = tx
@@ -767,7 +802,7 @@ impl Queue {
             .db()?;
         }
         let back = !waits(&tx, account, remote)?;
-        let lost = back && kept.is_none();
+        let lost = back && kept.is_none() && !absent;
         if back {
             if let Some((mut meta, body)) = kept {
                 let others = jobs::message_actions(&tx, account, &[remote])?;
@@ -823,7 +858,10 @@ mod tests {
             store.upsert_message(&meta, &body).unwrap()
         };
         let old = save(&mut store, "m1");
-        assert_eq!(queue.delete_forever(&mut store, &[old]).unwrap().count, 1);
+        assert_eq!(
+            queue.delete_forever(&mut store, &[old], &[]).unwrap().count,
+            1
+        );
         save(&mut store, "u1");
         assert!(queue.recover_deletes(&mut store).unwrap().is_empty());
         assert_eq!(store.remote_ids(account).unwrap(), ["u1"]);
