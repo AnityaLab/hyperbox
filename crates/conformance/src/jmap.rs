@@ -67,7 +67,7 @@ pub struct Fault {
 #[derive(Debug)]
 pub struct JmapState {
     pub session: Value,
-    /// Mailbox objects (`id`, `name`, `role`), in query order.
+    /// Mailbox objects (`id`, `name`, `role`, and what a test adds), in query order.
     pub mailboxes: Vec<Value>,
     pub query_state: String,
     /// After this many `Mailbox/query` calls, `query_state` changes (a folder was made).
@@ -572,6 +572,15 @@ fn method(
             let list: Vec<Value> = list
                 .iter()
                 .filter_map(|id| state.mailboxes.iter().find(|m| &m["id"] == *id).cloned())
+                .map(|mut mailbox| {
+                    // A server gives only the properties that the client asks for.
+                    if let (Some(asked), Some(mailbox)) =
+                        (args["properties"].as_array(), mailbox.as_object_mut())
+                    {
+                        mailbox.retain(|p, _| p == "id" || asked.iter().any(|a| a == p));
+                    }
+                    mailbox
+                })
                 .collect();
             Ok(json!({
                 "accountId": ACCOUNT,

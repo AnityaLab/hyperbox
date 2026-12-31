@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use hyperbox_core::contract::model::{FlagChanges, Flags, FolderRole};
 use hyperbox_core::contract::source::{
-    Action, Applied, CALENDAR_PUSH, Change, MailSource, MailSubmission, PasswordSource,
-    RemoteSummary, SentCopy, SyncCursor,
+    Action, Applied, CALENDAR_PUSH, Change, FolderRights, MailSource, MailSubmission,
+    PasswordSource, RemoteSummary, SentCopy, SyncCursor,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_jmap::{Jmap, SignIn};
@@ -156,6 +156,57 @@ async fn stalwart_signs_in_with_a_password_and_lists_the_folders() {
             .iter()
             .any(|f| f.name == "Travel" && f.role.is_none())
     );
+}
+
+#[tokio::test]
+async fn stalwart_gives_nested_folders_with_their_parent_and_their_order() {
+    let Some(server) = Server::from_env() else {
+        return;
+    };
+    let jmap = server.client(&server.password);
+    let account = jmap.connect().await.unwrap().account.clone();
+    let mut made: Vec<String> = Vec::new();
+    for (name, parent, order) in [
+        ("Clients", None, 2),
+        ("Acme", Some(0), 20),
+        ("2026", Some(1), 0),
+        ("Private", None, 1),
+        ("2026", Some(3), 0),
+    ] {
+        let create = json!({
+            "name": name, "sortOrder": order, "parentId": parent.map(|i: usize| &made[i]),
+        });
+        let args = json!({ "accountId": account, "create": { "f": create } });
+        let answer = server.call("Mailbox/set", args).await;
+        let id = answer["created"]["f"]["id"].as_str();
+        made.push(id.unwrap_or_else(|| panic!("{answer}")).to_owned());
+    }
+
+    let folders = jmap.folders().await.unwrap();
+    let of = |id: &String| folders.iter().find(|f| f.remote_id == *id).unwrap();
+    let got: Vec<_> = made
+        .iter()
+        .map(of)
+        .map(|f| (&*f.name, f.parent.as_ref(), f.order))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Clients", None, Some(2)),
+            ("Acme", Some(&made[0]), Some(20)),
+            ("2026", Some(&made[1]), Some(0)),
+            ("Private", None, Some(1)),
+            ("2026", Some(&made[3]), Some(0)),
+        ]
+    );
+    assert_eq!(of(&made[0]).rights, FolderRights::all());
+
+    // The other tests see the account as it was: the inner folders go first.
+    for id in made.iter().rev() {
+        let args = json!({ "accountId": account, "destroy": [id] });
+        let answer = server.call("Mailbox/set", args).await;
+        assert_eq!(answer["destroyed"], json!([id]), "{answer}");
+    }
 }
 
 #[tokio::test]

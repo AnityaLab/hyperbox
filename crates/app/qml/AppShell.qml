@@ -926,6 +926,13 @@ AppFrame {
         return rows.find(r => r.id === row.id) ?? rows.find(r => r.remoteId === row.remoteId) ?? row
     }
 
+    // The folder that an older version saved by its name: the one with this path, or the only one
+    // with this own name, because a nested folder of some providers had only its own name.
+    function rowNamed(rows, name) {
+        const named = rows.filter(r => r.key === "" && r.label === name)
+        return rows.find(r => r.key === "" && r.folder === name) ?? (named.length === 1 ? named[0] : undefined)
+    }
+
     function restoreMailbox() {
         if (!rememberMailbox || mailboxChosen || !nav.accounts.length) return
         const saved = windowSettings.lastMailbox
@@ -934,9 +941,8 @@ AppFrame {
         if (saved.account >= 0 && !owner) return setMailbox(-1, "inbox", null, false)
         const account = owner ? owner.id : -1
         const available = owner ?? nav.accounts[0]
-        // An older version saved only the name of a folder.
-        const row = available.rows.find(r => r.key === saved.key
-            && (saved.remoteId ? r.remoteId === saved.remoteId : r.folder === saved.folder))
+        const row = saved.key === "" && !saved.remoteId ? rowNamed(available.rows, saved.folder)
+            : available.rows.find(r => r.key === saved.key && (!saved.remoteId || r.remoteId === saved.remoteId))
         if (row) setMailbox(account, saved.key, row, false)
         else setMailbox(account, "inbox", null, false)
     }

@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 hyperbox-gmail = { path = "../gmail" }
+hyperbox-jmap = { path = "../jmap", features = ["fake"] }
 wiremock = "0.6"
 hyperbox-conformance = { path = "../conformance" }
 hyperbox-store = { path = "../store" }
