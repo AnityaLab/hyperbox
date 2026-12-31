@@ -15,7 +15,7 @@ QtObject {
     required property bool looking
 
     // Not read-only for tst_SameNameFolders.qml: every folder of the demo has its own name.
-    property var nav: JSON.parse(boxes.json)
+    property var nav: withProblems(JSON.parse(boxes.json))
     // Mail that comes while you look at its Inbox is not new (C2).
     onNavChanged: {
         markNow(lookedAt.filter(id => nav.accounts.find(a => a.id === id)?.new > 0))
@@ -43,6 +43,18 @@ QtObject {
     }
     // Text, so a new count in `nav` does not make `openFolders` again.
     readonly property string accountMarks: JSON.stringify(nav.accounts.map(a => [a.id, markKey(a)]))
+    // Gives each row whose folder did not open the words for its sign and for the note over its list.
+    function withProblems(nav) {
+        for (const a of nav.accounts)
+            for (const row of a.rows)
+                if (row.unopened) row.problem = qsTr("%1 did not open this folder").arg(a.provider)
+        return nav
+    }
+    // The words for the folder on screen, "" when it opens: `folder` is its row, or null for a mailbox.
+    function problemOf(account, mailbox, folder) {
+        const rows = nav.accounts.find(a => a.id === account)?.rows ?? []
+        return (folder ?? rows.find(row => row.folder === "" && row.key === mailbox))?.problem ?? ""
+    }
     function rowKey(row) { return row.folder !== "" ? String(row.id) : row.key }
     // Opens or closes the rows with these keys.
     function setBranches(account, keys, open) {

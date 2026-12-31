@@ -209,14 +209,20 @@ impl Worker {
         self.lock_reported().mail.clone()
     }
 
-    /// Keeps the Folders that a sync could not open.
+    /// Keeps the Folders that a sync could not open, and tells the app when they are other ones.
     pub(crate) fn note_unopened(&self, folders: &[FolderId]) {
-        let mut known = self.unopened.lock().unwrap_or_else(PoisonError::into_inner);
-        if *known != folders {
-            let (account, count) = (self.account.0, folders.len());
-            log::info!("account {account}: folders that did not open: {count}");
+        {
+            let mut known = self.unopened.lock().unwrap_or_else(PoisonError::into_inner);
+            if *known == folders {
+                return;
+            }
             *known = folders.to_vec();
         }
+        let (account, count) = (self.account.0, folders.len());
+        log::info!("account {account}: folders that did not open: {count}");
+        self.emit(Event::ThreadsChanged {
+            account: self.account,
+        });
     }
 
     fn lock_reported(&self) -> std::sync::MutexGuard<'_, Reported> {

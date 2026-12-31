@@ -134,6 +134,7 @@ AppFrame {
     readonly property alias readerPane: pane
     readonly property alias outboxReader: outboxReader
     readonly property alias banner: offline
+    readonly property alias closedFolderNote: closedFolder
     readonly property alias pickPane: addedPane
     readonly property alias sidebarOverlay: overlay
     // For tst_Sidebar.qml: the marks of notifications.md C2, by markKey().
@@ -1022,6 +1023,10 @@ AppFrame {
     readonly property alias openFolders: sidebarState.openFolders
     function setBranches(account, keys, open) { sidebarState.setBranches(account, keys, open) }
     readonly property alias sidebarAccounts: sidebarState.sidebarAccounts
+    // The folder on screen did not open in the last sync.
+    readonly property string folderProblem: sidebarState.problemOf(scope, mailbox, folderRow)
+    // It opens again: the page that the server refused comes now.
+    onFolderProblemChanged: if (folderProblem === "" && inbox.folderError !== "") inbox.retryFolder(scope)
     readonly property alias newTotal: sidebarState.newTotal
     readonly property alias unreadTotal: sidebarState.unreadTotal
     // The Unified Inbox's number in the sidebar and on the rail's Mail button.
@@ -2349,7 +2354,7 @@ AppFrame {
         // A filter that matches nothing shows only its end line, never the mailbox's empty state.
         // While the rows on screen leave and older ones take their place, the mailbox is not empty.
         emptyState: root.outboxView || (!root.draftsView && (listOptions.filtering || inbox.threadCount > 0)) ? null : inbox.searching ? (inbox.queryError || inbox.folderLoading || root.searchState.busy
-            || (root.searchState.eligible && !root.searchState.started && !root.searchState.settled) ? null : noMatches) : root.problem !== null || inbox.folderError ? noMailYet
+            || (root.searchState.eligible && !root.searchState.started && !root.searchState.settled) ? null : noMatches) : root.problem !== null || inbox.folderError || root.folderProblem !== "" ? noMailYet
             : mailboxEmpty
         loading: root.firstLoad
         skeletonDelay: root.localRead ? 0 : Theme.timing.delaySkeleton
@@ -2362,7 +2367,8 @@ AppFrame {
                 // A server wait is not a failure (triage.md H8): the footer and the reader say it.
                 // "Do not trust" on Bridge's new certificate removes it (FixBridgeCert declinedMail);
                 // the footer and the rail badge stay.
-                shown: !inbox.searching && (root.problem ? root.problem.state !== "busy" && !root.problem.declined : inbox.folderError.length > 0)
+                shown: !inbox.searching && (root.problem ? root.problem.state !== "busy" && !root.problem.declined
+                    : inbox.folderError.length > 0 && root.folderProblem === "")
                 Layout.fillWidth: true
                 Layout.leftMargin: 12
                 Layout.rightMargin: 12
@@ -2385,6 +2391,31 @@ AppFrame {
                     repeat: true
                     triggeredOnStart: true
                     onTriggered: now = Date.now()
+                }
+            },
+            // The provider did not open this folder: its mail that is on this computer stays in the
+            // list (artboard Folders, state error).
+            Banner {
+                id: closedFolder
+                shown: root.folderProblem !== "" && !inbox.searching
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
+                Layout.bottomMargin: 10
+                tone: "warning"
+                icon: "alert"
+                // The words stay while it fades out.
+                property string words
+                Binding on words { when: root.folderProblem !== ""; value: root.folderProblem; restoreMode: Binding.RestoreNone }
+                text: words
+                detail: inbox.threadCount > 0 ? qsTr("Its mail is still here.") : ""
+                action: qsTr("Try again")
+                busy: status.refreshing
+                busyLabel: qsTr("Asking…")
+                actionOff: status.scopeState?.state === "offline" ? qsTr("Connect to the internet to try again.") : ""
+                onActionClicked: {
+                    status.askRefresh()
+                    MailService.retryAccount(root.scope)
                 }
             },
             // Ctrl A (artboard Selection, state all): every loaded thread is checked. The offer

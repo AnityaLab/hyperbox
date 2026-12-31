@@ -641,7 +641,8 @@ impl View {
             let folder = folders
                 .iter()
                 .find(|f| match &self.mailbox {
-                    Mailbox::Folder(id) => f.id == *id,
+                    // The server has no mailbox behind a Folder that only holds Folders.
+                    Mailbox::Folder(id) => f.id == *id && f.holds_mail,
                     _ => f.role == role,
                 })
                 .map(|f| f.remote_id.clone());
@@ -2071,6 +2072,25 @@ mod tests {
             let remote = (account, Some(folder.remote_id));
             assert_eq!(view.folders(&store).unwrap(), [remote]);
         }
+    }
+
+    #[test]
+    fn a_folder_that_only_holds_folders_is_never_asked_for() {
+        use hyperbox_core::contract::source::RemoteFolder;
+        let mut store = hyperbox_store::SqliteStore::in_memory().unwrap();
+        let account = crate::service::google_account("omar@example.org".into(), "Work".into(), 1);
+        let account = store.add_account(&account).unwrap();
+        let bare = RemoteFolder {
+            holds_mail: false,
+            ..RemoteFolder::new("Work", "Work", None)
+        };
+        let folders = store.set_folders(account, &[bare]).unwrap();
+        let view = View {
+            mailbox: Mailbox::Folder(folders[0].id),
+            scope: Some(account),
+            ..Default::default()
+        };
+        assert_eq!(view.folders(&store).unwrap(), []);
     }
 
     /// The Thread of a send can be far down the mailbox, outside the loaded page: the read finds

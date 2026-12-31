@@ -69,6 +69,8 @@ Item {
             const folders = [{id: "folder:-1:inbox", label: qsTr("Unified Inbox"), icon: "inbox", run: () => shell.go(-1, "inbox")}]
             for (const a of shell.nav.accounts) {
                 for (const row of a.rows) {
+                    // It has no list to show.
+                    if (row.holdsMail === false) continue
                     folders.push({id: "folder:" + a.id + ":" + (row.key || row.id), label: row.folder || row.label, hint: a.name,
                                   account: a.tone, icon: row.icon, run: () => shell.go(a.id, row.key, row)})
                 }
