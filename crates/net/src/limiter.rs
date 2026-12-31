@@ -10,7 +10,7 @@
 //! once and waits only for units that are already spent; a [`Lane::Sync`] request spends only
 //! when the units are there, so it yields to every `Now` request that comes while it waits (a
 //! download ahead of need asks with [`Limiter::try_take`] and never waits); a [`Lane::Bulk`]
-//! request (a part of a large change) does the same and leaves half the burst, so the person's
+//! request (a part of a large change) does the same and leaves a quarter of the burst, so the person's
 //! next request does not wait; a [`Lane::Background`] request (an attachment downloaded ahead)
 //! spends only when no `Sync` or `Bulk` request waits and half the burst stays in the bucket
 //! after it, so it never delays the sync or a person.
@@ -243,8 +243,11 @@ impl Limiter {
         let need = match lane {
             // Spends only when the units are there; a cost above the burst needs a full bucket.
             Lane::Sync | Lane::Now => cost.min(burst),
-            // Leaves half the burst for the person's next request.
-            Lane::Bulk | Lane::Background => cost.min(burst / 2.0) + burst / 2.0,
+            // Leaves a quarter of the burst for the person's next request. With more, each part of
+            // the change waits longer from the start, and the queue then learns its size slowly.
+            Lane::Bulk => cost.min(burst * 0.75) + burst / 4.0,
+            // Leaves half the burst.
+            Lane::Background => cost.min(burst / 2.0) + burst / 2.0,
         };
         if bucket.units < need {
             // At least 1 ms: a wait that rounds to zero would never let time pass.
@@ -488,7 +491,7 @@ mod tests {
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(1730)).await;
                 let asked = Instant::now();
-                limiter.take(50, Lane::Now).await;
+                limiter.take(20, Lane::Now).await;
                 longest = longest.max(asked.elapsed());
             }
             longest

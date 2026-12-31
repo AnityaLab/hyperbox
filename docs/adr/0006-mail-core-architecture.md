@@ -339,7 +339,7 @@ The queue can give many equal changes to a provider in one call. Before v26 each
 - **The round** (`crates/sync/src/account.rs`) is one slice of the queue (20 groups or 2 seconds), then the sync when it is due. When more jobs can go, the next round starts at once. A slice also goes between two pages of a sync, and after a folder page that interrupted it. So new mail comes at its normal interval, also when the queue never gets empty. One worker does both, so no job ends while a page is on its way.
 - **A server reports the changes of Hyperbox too.** While jobs wait, a report starts the next sync only when the jobs had as much time as the last sync took. A job that ends and needs a sync gets it when no more job can go, or at the next interval.
 - **A failure ends with the first page that works**, not with the last job. It stays while the jobs of the same round fail, so the state does not go to and fro.
-- **The limiter** (`crates/net/src/limiter.rs`) has a lane for `Priority::Bulk`. When the sync and a large change both wait, the lane that spent fewer units goes first, so each one gets half of the rate. A lane that waits alone gets all of it. A large change leaves half of the burst for the next request of the person.
+- **The limiter** (`crates/net/src/limiter.rs`) has a lane for `Priority::Bulk`. When the sync and a large change both wait, the lane that spent fewer units goes first, so each one gets half of the rate. A lane that waits alone gets all of it. A large change leaves a quarter of the burst for the next request of the person.
 
 ## Optimistic edits and recovery (HB-118)
 
