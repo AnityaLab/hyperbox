@@ -17,7 +17,7 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hyperbox_core::contract::model::Flags;
-use hyperbox_core::contract::source::{DeltaKind, MailCapabilities, PushKind};
+use hyperbox_core::contract::source::{DeltaKind, FolderRights, MailCapabilities, PushKind};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_net::Lane;
 use imap_proto::rfc4315::UidSetMember;
@@ -27,9 +27,11 @@ use imap_proto::{
 };
 use rustls::ClientConfig;
 
+use crate::folders::{Tree, is_no_mailbox};
 use crate::limits::{Limits, SearchForm, THROTTLE_SECS};
 use crate::namespace::Namespaces;
 use crate::net::Conn;
+use crate::rights::folder_rights;
 use crate::settings::{Secret, Security, Server, bearer_failure, plain};
 use crate::uidset::{self, UidSet};
 
@@ -44,6 +46,10 @@ pub(crate) enum Budget {
     /// FETCH of whole messages and body parts.
     Bodies = 512 << 20,
 }
+
+/// How many commands go together before their answers are read, so that neither side waits with
+/// a full buffer for the other one to read.
+const TOGETHER: usize = 100;
 
 /// A command line built from atoms and strings. Strings that cannot be quoted go as literals.
 pub(crate) struct Command {
@@ -97,6 +103,18 @@ impl Command {
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
         self.text(" \"").text(&escaped).text("\"");
         self
+    }
+
+    /// Adds the name of a mailbox. Every command that names one takes it from here, so none is
+    /// ever sent for a row without mail.
+    pub(crate) fn mailbox(self, id: &str) -> Result<Self> {
+        if is_no_mailbox(id) {
+            return Err(Error::Rejected(format!(
+                "{}: this folder holds no mail",
+                self.name
+            )));
+        }
+        Ok(self.string(id))
     }
 
     /// Adds bytes as a literal (`{n}`, then the bytes after the server's go-ahead).
@@ -526,9 +544,15 @@ impl Session {
         }
     }
 
+    /// The mailboxes of the account. A row without mail is not one (`folders::Tree`).
     pub(crate) async fn list(
         &mut self,
     ) -> Result<Vec<hyperbox_core::contract::source::RemoteFolder>> {
+        Ok(self.tree().await?.mailboxes)
+    }
+
+    /// The mailboxes of the account, and the rows without mail above them.
+    pub(crate) async fn tree(&mut self) -> Result<Tree> {
         let list = Command::new("LIST")
             .string("")
             .string("*")
@@ -550,12 +574,55 @@ impl Session {
             })
             .collect();
         if self.gmail() {
-            let folders = crate::folders::gmail_folders(listed);
-            self.gmail_folders = Some(folders.clone());
-            Ok(folders)
+            let tree = crate::folders::gmail_folders(listed);
+            self.gmail_folders = Some(tree.mailboxes.clone());
+            Ok(tree)
         } else {
             Ok(crate::folders::folders(listed))
         }
+    }
+
+    /// The server tells what the user may do in a mailbox.
+    pub(crate) fn tells_rights(&self) -> bool {
+        self.has("ACL") || self.has("LIST-MYRIGHTS")
+    }
+
+    /// What the user may do in these mailboxes. One that the server refuses to answer for, or
+    /// answers for in a form that cannot be read, is left out.
+    pub(crate) async fn rights(&mut self, ids: &[String]) -> Result<HashMap<String, FolderRights>> {
+        let mine = |r: &Response<'_>| matches!(r, Response::MyRights(_));
+        let mut answers = Vec::new();
+        let mut ask_each = !self.has("LIST-MYRIGHTS");
+        if !ask_each {
+            // One command for all of them. Its LIST lines are not read: with a RETURN option a
+            // server can leave out the roles (RFC 6154 §2).
+            let list = Command::new("LIST")
+                .string("")
+                .string("*")
+                .raw("RETURN (MYRIGHTS)")
+                .budget(Budget::Listing);
+            match self.run(list, mine).await {
+                Ok(lines) => answers = lines,
+                Err(e) if self.refusal.is_none() || !self.usable() => return Err(e),
+                Err(_) => ask_each = true,
+            }
+        }
+        if ask_each {
+            for part in ids.chunks(TOGETHER) {
+                let ask = |id: &String| Command::new("MYRIGHTS").mailbox(id);
+                let commands = part.iter().map(ask).collect::<Result<_>>()?;
+                answers.extend(self.together(commands, mine).await?);
+            }
+        }
+        let rights = answers.into_iter().filter_map(|r| match r {
+            Response::MyRights(mine) => {
+                let name = unquote(&mine.mailbox);
+                let id = ids.iter().find(|id| same_mailbox(id, &name))?;
+                Some((id.clone(), folder_rights(&mine.rights)?))
+            }
+            _ => None,
+        });
+        Ok(rights.collect())
     }
 
     pub(crate) async fn gmail_folders(
@@ -718,7 +785,7 @@ impl Session {
             return Ok(None);
         }
         let command = Command::new("STATUS")
-            .string(path)
+            .mailbox(path)?
             .raw("(MESSAGES UIDNEXT UIDVALIDITY)");
         let answer = match self
             .run_checked(command, |r| {
@@ -774,7 +841,7 @@ impl Session {
         // A failed SELECT or EXAMINE leaves no mailbox selected (RFC 3501 §6.3.1).
         self.selected = None;
         self.writable = None;
-        let mut command = Command::new(verb).string(path);
+        let mut command = Command::new(verb).mailbox(path)?;
         if self.condstore() {
             command = command.raw("(CONDSTORE)");
         }
@@ -1105,7 +1172,7 @@ impl Session {
         set: &UidSet,
         to: &str,
     ) -> Result<Option<Landed>> {
-        let command = Command::new(verb).raw(set.to_string()).string(to);
+        let command = Command::new(verb).raw(set.to_string()).mailbox(to)?;
         let answer = self.run(command, is_copyuid).await?;
         Ok(copyuid(&answer, set))
     }
@@ -1151,7 +1218,7 @@ impl Session {
             .map(|(_, n)| *n)
             .collect();
         let command = Command::new("APPEND")
-            .string(path)
+            .mailbox(path)?
             .raw(format!("({})", list.join(" ")))
             .literal(raw);
         fn location(response: &Response<'_>) -> Option<(u32, u32)> {
@@ -1440,6 +1507,67 @@ impl Session {
                 Err(_) => return Err(unexpected(&line).into()),
             }
         }
+    }
+
+    /// Sends the commands together and reads all the answers. A command that the server refuses
+    /// has no lines in them.
+    async fn together(
+        &mut self,
+        commands: Vec<Command>,
+        keep: impl Fn(&Response<'_>) -> bool,
+    ) -> Result<Vec<Response<'static>>> {
+        let mut answers = Vec::new();
+        let mut open = Vec::new();
+        let mut text = Vec::new();
+        let mut last_pass = None;
+        self.conn.set_budget(Budget::Listing as usize);
+        for command in commands {
+            let [Part::Text(line)] = command.parts.as_slice() else {
+                // A literal waits for the go-ahead of the server, so it goes alone.
+                match self.run(command, &keep).await {
+                    Ok(lines) => answers.extend(lines),
+                    Err(_) if self.refusal.is_some() && self.usable() => {}
+                    Err(e) => return Err(e),
+                }
+                continue;
+            };
+            last_pass = Some(self.limits.admit(self.lane).await);
+            let tag = self.tag();
+            text.extend_from_slice(format!("{tag} {line}\r\n").as_bytes());
+            open.push(tag);
+        }
+        self.conn.write(&text).await?;
+        while !open.is_empty() {
+            let line = self.read().await?;
+            match Response::parse(&line) {
+                Ok((_, Response::Done { tag, outcome, .. })) if open.contains(&tag.0) => {
+                    open.retain(|open| *open != tag.0);
+                    if is_throttled(info(&outcome))
+                        && let Some(pass) = last_pass.take()
+                    {
+                        self.limits.throttled(pass).await;
+                    }
+                }
+                Ok((
+                    _,
+                    Response::Data {
+                        status: Status::Bye,
+                        outcome,
+                    },
+                )) => {
+                    return Err(Error::Offline(format!(
+                        "the server closed the connection: {}",
+                        info(&outcome)
+                    )));
+                }
+                Ok((_, response)) if keep(&response) => answers.push(response.into_owned()),
+                Ok(_) => {}
+                Err(_) if line.starts_with(b"* ") => {}
+                Err(_) => return Err(unexpected(&line)),
+            }
+        }
+        self.last_used = Instant::now();
+        Ok(answers)
     }
 
     async fn send(&mut self, tag: &str, command: Command) -> std::result::Result<(), ReplyError> {

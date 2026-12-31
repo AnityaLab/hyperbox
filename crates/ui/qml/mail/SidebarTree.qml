@@ -232,8 +232,11 @@ Item {
             && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail)
     }
     function withNumbers(shown, fresh) {
-        const counts = new Map(fresh.map(row => [row.key + row.id, row.count]))
-        return shown.map(row => Object.assign({}, row, { count: counts.get(row.key + row.id) ?? row.count }))
+        const now = new Map(fresh.map(row => [row.key + row.id, row]))
+        return shown.map(row => {
+            const { count, problem } = now.get(row.key + row.id) ?? row
+            return Object.assign({}, row, { count, problem })
+        })
     }
 
     // ---- The items. One for each line on screen, used again for other lines as the panel scrolls.
@@ -800,7 +803,8 @@ Item {
                 lead: slot.was ? slot.was.lead : line?.lead ?? []
                 leadTo: line?.lead ?? []
                 leadMix: slot.was ? tree.mix : 1
-                problem: current ? tree.problem : ""
+                // The row's own words, also when another row is open.
+                problem: line?.problem || (current ? tree.problem : "")
                 mark: slot.lineId === tree.found && tree.found !== "" ? tree.mark : []
                 spoken: line ? line.path.join(", ") : ""
                 tip: line && line.path.length > 1 ? line.path.join(" › ") : nameCut ? text : ""

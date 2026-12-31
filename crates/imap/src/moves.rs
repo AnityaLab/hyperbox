@@ -15,6 +15,7 @@ use hyperbox_mime::headers;
 
 use crate::actions::{not_found, open_mailbox};
 use crate::cursor::{parse_remote_id, remote_id_of};
+use crate::folders::is_no_mailbox;
 use crate::gmail;
 use crate::limits::SearchForm;
 use crate::marks::{CopyMarks, Members, entry, of_server};
@@ -313,6 +314,13 @@ async fn run(
             Action::Trash { remote_id } => (remote_id, Ask::Trash),
             Action::SetFlags { .. } | Action::Delete { .. } => unreachable!("no move"),
         };
+        if let Ask::Move { add, .. } = ask
+            && add.iter().any(|to| is_no_mailbox(to))
+        {
+            let error = Error::Rejected("a folder that holds no mail takes none".into());
+            results[at] = Some(Err(error));
+            continue;
+        }
         if session.gmail()
             && let Some(id) = gmail::id(remote_id)
         {

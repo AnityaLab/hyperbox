@@ -93,7 +93,7 @@ pub(crate) fn subject(m: &RemoteSummary) -> String {
 }
 
 #[tokio::test]
-async fn folders_have_roles_and_skip_noselect() {
+async fn folders_have_roles_and_noselect_holds_no_mail() {
     let tls = localhost();
     let imap = FakeImap::start(Mode::Tls, &tls, PLAIN).await;
     {
@@ -110,7 +110,10 @@ async fn folders_have_roles_and_skip_noselect() {
         .folders()
         .await
         .unwrap();
-    let seen: Vec<(&str, &str, Option<FolderRole>)> = folders
+    let (seen, no_mail): (Vec<_>, Vec<_>) = folders.iter().partition(|f| f.holds_mail);
+    let no_mail: Vec<&str> = no_mail.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(no_mail, ["Parent"]);
+    let seen: Vec<(&str, &str, Option<FolderRole>)> = seen
         .iter()
         .map(|f| (f.remote_id.as_str(), f.name.as_str(), f.role))
         .collect();

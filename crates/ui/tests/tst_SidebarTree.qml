@@ -21,6 +21,8 @@ Item {
     // The folders' ids; changed in place, so no binding runs again.
     readonly property var ids: ({})
     property bool listed: true
+    // The folder that the provider did not open.
+    property string shut
     function idOf(way) { return ids[way] ?? (ids[way] = 100 + Object.keys(ids).length) }
     function rowsOf(ways) {
         const boxes = [["inbox", "Inbox"], ["trash", "Trash"]].map(([key, label]) =>
@@ -30,7 +32,8 @@ Item {
             const around = path.slice(0, -1)
             const box = around.length === 1 ? { Inbox: "inbox", Trash: "trash" }[around[0]] : undefined
             return { key: "", id: idOf(way), folder: way, path, label: path[path.length - 1], icon: "folder", depth: around.length,
-                count, parent: box ?? (around.length ? String(idOf(around.join("/"))) : ""), holdsMail: !bare }
+                count, parent: box ?? (around.length ? String(idOf(around.join("/"))) : ""), holdsMail: !bare,
+                problem: way === test.shut ? "Example did not open this folder" : "" }
         })
         const inside = box => own.filter(row => row.folder.startsWith(box + "/"))
         return [boxes[0], ...inside("Inbox"), boxes[1], ...inside("Trash"),
@@ -396,6 +399,17 @@ Item {
                 is(folder("Taxes").problem, "", "and no other")
                 panel.folderError = ""
                 panel.selectedKey = "inbox"
+                panel.selectedFolder = -1
+            } },
+            { what: "a folder that the provider did not open", then: () => {
+                shut = "Taxes"
+            } },
+            { what: "its row has the sign, also when it is not on screen", until: () => folder("Taxes")?.problem === "Example did not open this folder", then: () => {
+                is(folder("Customers").problem, "", "and no other")
+                is(folder("Taxes").Accessible.name.includes("Example did not open this folder"), true, "a screen reader hears it")
+                shut = ""
+            } },
+            { what: "it opens again", until: () => folder("Taxes")?.problem === "", then: () => {
                 panel.selectedFolder = -1
                 listed = false
             } },

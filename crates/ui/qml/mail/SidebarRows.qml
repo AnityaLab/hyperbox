@@ -209,6 +209,8 @@ QtObject {
             pad: base + step * Math.min(level, deepest), base, lead: [], branch: false, open: false, kept: false,
             // It holds only folders: a click opens and closes it.
             bare: node.folder && row.holdsMail === false,
+            // The provider did not open it.
+            problem: row.problem ?? "",
             count, sum: inside > 0 && s.countUnread, unread: s.countUnread || node.folder,
             strong: !node.calm && own > 0 || inside > 0 && (!node.calm || row.key === "trash"),
             words: words.join(", ")
@@ -219,7 +221,7 @@ QtObject {
         lines.push(Object.assign({
             id: "m:" + key, kind: "row", size: rowSize, account, key, row: null, node: null, mailbox: key, folder: -1,
             icon, name, path: [name], up: "", level: 0, pad: edge, base: edge, lead: [], branch: false, open: false, kept: false,
-            bare: false, count: 0, sum: false, unread: sidebar.countUnread && key === "inbox", strong: false, words: ""
+            bare: false, problem: "", count: 0, sum: false, unread: sidebar.countUnread && key === "inbox", strong: false, words: ""
         }, more))
     }
     // The Outbox while it has mail, Scheduled while mail waits for its time.

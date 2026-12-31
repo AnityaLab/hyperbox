@@ -106,7 +106,7 @@ T.Button {
     Accessible.role: Accessible.Button
     Accessible.name: spoken + (countWords !== "" ? ", " + countWords : count > 0 ? ", " + (countDanger ? qsTr("%n waiting", "", count)
             : countUnread ? qsTr("%n unread", "", count) : qsTr("%n new", "", count)) : "")
-        + (health !== "" ? ", " + healthText : "") + (current ? ", " + qsTr("current") : "")
+        + (health !== "" ? ", " + healthText : "") + (problem !== "" ? ", " + problem : "") + (current ? ", " + qsTr("current") : "")
     Accessible.description: tipKbd
 
     // This handler sees the press before the button and keeps its modifiers.

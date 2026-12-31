@@ -3,16 +3,18 @@
 //! and again after the engine changes the store (at most a few times a second during a sync).
 //!
 //! `json`: `{ unified, drafts, outbox: { count, failed, scheduled }, accounts: [{ id, name, tone,
-//! address, unread, new, unified, listed, rows: [{ key, id, folder, remoteId, label, icon, depth,
-//! count, parent, path, holdsMail, category }] }] }`. The top `unified` is the Unified Inbox's
+//! address, provider, unread, new, unified, listed, rows: [{ key, id, folder, remoteId, label, icon,
+//! depth, count, parent, path, holdsMail, unopened, category }] }] }`. The top `unified` is the Unified Inbox's
 //! unread count, `drafts` its local and distinct server drafts, both without the Accounts that are
-//! out of the unified mailboxes (an Account's `unified` is false). `unread` is an Account's Inbox
+//! out of the unified mailboxes (an Account's `unified` is false). `provider` is the name of who
+//! answers for the mail: the provider's, or the Account's for a server without one. `unread` is an Account's Inbox
 //! unread count, and `listed` says that the store has its list of Folders. A row of a Folder has
 //! its `id`, its name (`folder`) and the server's own ID for it (`remoteId`, the same on every
 //! computer); a mailbox has a `key`, and its `id` is -1. `parent` is the row that a row is inside
 //! of: the `key` of a mailbox or the `id` of a Folder, "" at the top level. `path` has the names
-//! from the top level to the row. A Folder that only has Folders inside has no `holdsMail`, and a
-//! `category` is one of Gmail's. A row's `count` is -1 when the row shows no count
+//! from the top level to the row. A Folder that only has Folders inside has no `holdsMail`, one
+//! that the last sync could not open is `unopened` (also on its mailbox), and a `category` is one
+//! of Gmail's. A row's `count` is -1 when the row shows no count
 //! (`mailbox::Counted::None`).
 //!
 //! `new` is the sidebar's count (notifications.md "Counts", C1 and C3): Inbox threads with an
@@ -42,13 +44,13 @@ pub mod qobject {
     impl cxx_qt::Threading for Mailboxes {}
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use hyperbox_core::contract::Result;
-use hyperbox_core::contract::model::{Account, AccountId, Timestamp};
+use hyperbox_core::contract::model::{Account, AccountId, FolderId, Timestamp};
 use hyperbox_core::contract::query::{Clause, Query, State, Term};
 use hyperbox_core::contract::source::DraftMirror;
 use hyperbox_core::contract::store::Store;
@@ -116,6 +118,7 @@ fn read(
     marks: &Marks,
     mut drafts: HashMap<AccountId, u32>,
     copies: &[(AccountId, String, String)],
+    unopened: &HashSet<FolderId>,
 ) -> Result<Value> {
     for (account, count) in store.draft_counts(copies)? {
         *drafts.entry(account).or_default() += count;
@@ -153,6 +156,7 @@ fn read(
                 "parent": row.parent.map_or_else(String::new, mailbox::Parent::row),
                 "path": row.path,
                 "holdsMail": row.folder.is_none_or(|f| f.holds_mail),
+                "unopened": mailbox::folder_of(&row, &folders).is_some_and(|f| unopened.contains(&f.id)),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
             }));
@@ -162,6 +166,10 @@ fn read(
             None => 0,
         };
         let (icon, icon_path, letter) = crate::account_icons::mark(account);
+        let provider = match hyperbox_providers::of_account(account).name {
+            "" => &account.name,
+            name => name,
+        };
         let (avatar, _) = crate::account_avatar::urls(account, avatar_dir.as_deref());
         list.push(json!({
             "id": account.id.0,
@@ -172,6 +180,7 @@ fn read(
             "letter": letter,
             "avatar": avatar,
             "address": account.address,
+            "provider": provider,
             "unread": inbox,
             "new": new,
             "unified": mailbox::in_unified(account),
@@ -259,7 +268,8 @@ async fn load(s: &'static Service, marks: Marks) -> String {
                 )
             })
             .collect();
-        s.read(move |store| read(store, &accounts, &marks, local, &copies))
+        let unopened = s.engine.unopened();
+        s.read(move |store| read(store, &accounts, &marks, local, &copies, &unopened))
             .await
     }
     .await
@@ -402,7 +412,15 @@ mod tests {
         let work = RemoteFolder::new("Label_1", "Work", None);
         store.set_folders(account, &[clients, work]).unwrap();
         let accounts = store.accounts().unwrap();
-        let read = read(&store, &accounts, &Marks::new(), HashMap::new(), &[]).unwrap();
+        let read = read(
+            &store,
+            &accounts,
+            &Marks::new(),
+            HashMap::new(),
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
         let rows = read["accounts"][0]["rows"].as_array().unwrap();
         let own: Vec<_> = rows[mailbox::MAILBOXES.len()..]
             .iter()
@@ -449,7 +467,15 @@ mod tests {
             }
         }
         let accounts = store.accounts().unwrap();
-        let read = read(&store, &accounts, &Marks::new(), HashMap::new(), &[]).unwrap();
+        let read = read(
+            &store,
+            &accounts,
+            &Marks::new(),
+            HashMap::new(),
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
         let mut shown = Vec::new();
         for account in read["accounts"].as_array().unwrap() {
             let folders = store
@@ -471,5 +497,28 @@ mod tests {
         shown.sort();
         let expected = [("2026", 3), ("Home/2026", 1), ("Work/2026", 2)];
         assert_eq!(shown, expected.map(|(path, n)| (path.to_owned(), n)));
+    }
+
+    #[test]
+    fn a_folder_that_did_not_open_says_so_on_its_row() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let account = store.add_account(&account).unwrap();
+        let remote = [
+            RemoteFolder::new("Sent", "Sent", Some(FolderRole::Sent)),
+            RemoteFolder::new("Travel", "Travel", None),
+            RemoteFolder::new("Legal", "Legal", None),
+        ];
+        let saved = store.set_folders(account, &remote).unwrap();
+        let closed = saved.iter().filter(|f| f.name != "Legal").map(|f| f.id);
+        let accounts = store.accounts().unwrap();
+        let (marks, closed) = (Marks::new(), closed.collect());
+        let read = read(&store, &accounts, &marks, HashMap::new(), &[], &closed).unwrap();
+        let entry = &read["accounts"][0];
+        assert_eq!(entry["provider"], "Gmail");
+        let rows = entry["rows"].as_array().unwrap();
+        let unopened: Vec<_> = rows.iter().filter(|r| r["unopened"] == true).collect();
+        let labels: Vec<_> = unopened.iter().map(|r| &r["label"]).collect();
+        assert_eq!(labels, ["Sent", "Travel"]);
     }
 }

@@ -303,7 +303,12 @@ fn add_inside<'a>(
     };
     open(&mut next, parent, path);
     while let Some((f, parent, path)) = next.pop() {
-        let row = folder_row(f, Counted::Unread, parent, &path);
+        let counted = if f.holds_mail {
+            Counted::Unread
+        } else {
+            Counted::None
+        };
+        let row = folder_row(f, counted, parent, &path);
         open(&mut next, Some(Parent::Folder(f.id)), &row.path);
         rows.push(row);
     }
@@ -347,6 +352,15 @@ fn folder_row<'a>(
         parent,
         path: [above, std::slice::from_ref(&f.name)].concat(),
     }
+}
+
+/// The Folder whose mail a row shows: its own, or the one with the role of its mailbox.
+pub fn folder_of<'a>(row: &Row<'a>, folders: &'a [Folder]) -> Option<&'a Folder> {
+    row.folder.or_else(|| {
+        folders
+            .iter()
+            .find(|f| f.role.and_then(mailbox_of) == Some(row.key))
+    })
 }
 
 /// The query that counts a row of `account`.
@@ -462,6 +476,19 @@ mod tests {
                 clause(false, Term::In(FolderRef::Id(folder.id)))
             );
         }
+    }
+
+    #[test]
+    fn a_folder_that_only_holds_folders_has_no_number() {
+        let mut folders = [
+            folder(1, "Work", "Work", None),
+            inside(1, folder(2, "Work/Clients", "Clients", None)),
+        ];
+        folders[0].holds_mail = false;
+        let rows = rows(&folders);
+        let own = &rows[MAILBOXES.len()..];
+        assert_eq!(own[0].counted, Counted::None);
+        assert_ne!(own[1].counted, Counted::None);
     }
 
     #[test]

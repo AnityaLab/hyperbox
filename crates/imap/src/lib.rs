@@ -54,6 +54,7 @@ mod namespace;
 mod net;
 mod pin;
 mod rekey;
+mod rights;
 mod session;
 mod settings;
 pub mod setup;
@@ -92,6 +93,7 @@ pub use smtp::SmtpSubmission;
 use actions::Content;
 use limits::Limits;
 use marks::CopyMarks;
+use rights::KnownRights;
 use session::Session;
 use sync::ClosedCopies;
 
@@ -149,6 +151,8 @@ pub struct ImapSource {
     closed_copies: std::sync::Mutex<ClosedCopies>,
     /// Locked only by the holder of `connection`.
     copy_marks: Mutex<CopyMarks>,
+    /// Locked only by the holder of `connection`.
+    rights: Mutex<KnownRights>,
     window_days: Option<u32>,
     gmail: bool,
     /// Told when a server of an account without Gmail's ids has them.
@@ -184,6 +188,7 @@ impl ImapSource {
             readers_share: AtomicBool::new(false),
             refresh: RefreshCount::default(),
             closed_copies: Default::default(),
+            rights: Default::default(),
             copy_marks: Default::default(),
             window_days: None,
             gmail: false,
@@ -351,8 +356,34 @@ impl ImapSource {
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
         let mut slot = self.connection.lock().await;
         let mut c = self.connection(&mut slot).await?;
-        let result = c.list().await;
-        Self::settle(&mut slot, c, result)
+        let mut tree = match c.tree().await {
+            Ok(tree) => tree,
+            Err(e) => return Self::settle(&mut slot, c, Err(e)),
+        };
+        let mut known = self.rights.lock().await;
+        let now = self.clock.now();
+        let due = if !c.gmail() && c.tells_rights() {
+            known.due(&tree.mailboxes, now)
+        } else {
+            Vec::new()
+        };
+        let asked = if due.is_empty() {
+            Ok(())
+        } else {
+            // A server that hangs or hangs up here must not stop the sync each time.
+            let (answers, asked) = match c.rights(&due).await {
+                Ok(answers) => (Some(answers), Ok(())),
+                Err(e) => (None, Err(e)),
+            };
+            known.learn(due, answers, &tree.mailboxes, now);
+            asked
+        };
+        known.apply(&mut tree.mailboxes);
+        if let Err(e) = Self::settle(&mut slot, c, asked) {
+            log::warn!("IMAP: the rights of the folders are not known: {e}");
+        }
+        tree.mailboxes.append(&mut tree.no_mail);
+        Ok(tree.mailboxes)
     }
 
     async fn sync_changes(&self, since: Option<&SyncCursor>, limit: usize) -> Result<Changes> {

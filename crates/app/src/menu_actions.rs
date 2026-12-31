@@ -60,7 +60,13 @@ fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) 
     let with_role = DESTINATIONS
         .iter()
         .flat_map(|(role, _)| folders.iter().filter(|f| f.role == Some(*role)));
-    let own = mailbox::rows(folders).into_iter().filter_map(|r| r.folder);
+    let rows = mailbox::rows(folders);
+    // A folder with a role is a top row of the sidebar, wherever the server has it.
+    let levels: HashMap<FolderId, usize> = rows
+        .iter()
+        .filter_map(|r| Some((r.folder?.id, r.path.len())))
+        .collect();
+    let own = rows.iter().filter_map(|r| r.folder);
     with_role
         .chain(own)
         .filter_map(|f| {
@@ -74,7 +80,9 @@ fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) 
             } else {
                 ""
             };
-            let path = paths.names(f).into_iter().map(str::to_owned).collect();
+            let names = paths.names(f);
+            let above = names.len() - levels.get(&f.id).copied().unwrap_or(1);
+            let path = names[above..].iter().map(|n| (*n).to_owned()).collect();
             let id = f.id;
             Some(Choice {
                 id,
@@ -578,6 +586,31 @@ mod tests {
                 "Folder 2::",
                 "Folder 2 > a/b::",
                 "Folder 10::",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_path_of_a_folder_of_a_move_starts_at_its_top_row_in_the_sidebar() {
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let inside = |parent, folder| Folder {
+            parent: Some(FolderId(parent)),
+            ..folder
+        };
+        // A server that keeps all folders in the Inbox.
+        let folders = [
+            folder(1, "Inbox", Some(FolderRole::Inbox)),
+            inside(1, folder(2, "Archive", Some(FolderRole::Archive))),
+            inside(2, folder(3, "2026", None)),
+            inside(1, folder(4, "Clients", None)),
+        ];
+        assert_eq!(
+            named(&folders, &account, &[]),
+            [
+                "Inbox:inbox:",
+                "Archive:archive:",
+                "Inbox > Clients::",
+                "Archive > 2026::",
             ]
         );
     }
