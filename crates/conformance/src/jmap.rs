@@ -24,20 +24,24 @@
 //!   /jmap/upload/{accountId}/` adds one (`u1`, `u2`, …).
 //! - The session's limits hold: a request with more calls than `maxCallsInRequest` or more bytes
 //!   than `maxSizeRequest` is a 400 `limit` problem; a `/get` with more ids than
-//!   `maxObjectsInGet` is a `requestTooLarge` method error.
+//!   `maxObjectsInGet`, or an `Email/set` with more objects than `maxObjectsInSet`, is a
+//!   `requestTooLarge` method error.
 //! - Faults: queued HTTP answers ([`JmapState::faults`]: a 429 with `Retry-After`, a 503, a
 //!   401), a method error by method name ([`JmapState::method_errors`]), a raw body for the
 //!   session or the API ([`JmapState::raw_session`], [`JmapState::raw_api`]), and a new
 //!   `queryState` after some queries ([`JmapState::query_state_after`]), changes that the
 //!   server forgot ([`JmapState::forgot_before`]), a clamped query limit
 //!   ([`JmapState::max_query`]), a download that redirects ([`JmapState::download_redirect`]),
-//!   another client's change right after an `Email/get` ([`JmapState::after_email_get`]).
+//!   another client's change right after an `Email/get` ([`JmapState::after_email_get`]), an
+//!   `Email/set` limit that the session does not tell ([`JmapState::max_set`]), what goes wrong
+//!   in one `Email/set` ([`JmapState::set_faults`]), and slow answers ([`JmapState::delay`]).
 //!
 //! A request without `Authorization: Bearer` [`TOKEN`] or Basic [`USER`] and [`PASSWORD`] gets
 //! a 401. Every address is example.com and the secrets are test values.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -62,6 +66,17 @@ pub struct Fault {
     pub status: u16,
     pub retry_after: Option<u64>,
     pub body: Value,
+}
+
+/// What goes wrong in one `Email/set`.
+#[derive(Debug, Clone)]
+pub enum SetFault {
+    /// This answer, and no change.
+    Refused(Fault),
+    /// The connection ends after the change, in the middle of the answer.
+    Cut,
+    /// The change is made, but the answer does not name this Email.
+    Unnamed(&'static str),
 }
 
 #[derive(Debug)]
@@ -93,6 +108,13 @@ pub struct JmapState {
     pub after_email_get: Option<fn(&mut JmapState)>,
     /// `Email/set` refuses every update and destroy with this SetError type.
     pub refuse_set: Option<String>,
+    /// An `Email/set` with more objects is `requestTooLarge`, whatever the session says.
+    pub max_set: Option<usize>,
+    /// By the number of the `Email/set` request, from 1.
+    pub set_faults: HashMap<usize, SetFault>,
+    /// The time before each API answer.
+    pub delay: Duration,
+    sets: usize,
     /// The highest `limit` of an `Email/query`.
     pub max_query: Option<usize>,
     /// Raw messages by blob id.
@@ -251,6 +273,10 @@ impl FakeJmap {
             forgot_before: 0,
             after_email_get: None,
             refuse_set: None,
+            max_set: None,
+            set_faults: HashMap::new(),
+            delay: Duration::ZERO,
+            sets: 0,
             max_query: None,
             blobs: HashMap::new(),
             download_redirect: None,
@@ -327,6 +353,10 @@ impl FakeJmap {
 }
 
 impl JmapState {
+    fn mailbox_ids(&self) -> Vec<Value> {
+        self.mailboxes.iter().map(|m| m["id"].clone()).collect()
+    }
+
     /// A new Email (see [`email`]) and its raw message: one change.
     pub fn add_email(&mut self, email: Value) {
         let id = email["id"].as_str().unwrap().to_owned();
@@ -369,11 +399,7 @@ impl Respond for Responder {
             return ResponseTemplate::new(401);
         }
         if let Some(fault) = state.faults.pop_front() {
-            let mut answer = ResponseTemplate::new(fault.status).set_body_json(fault.body);
-            if let Some(seconds) = fault.retry_after {
-                answer = answer.insert_header("Retry-After", seconds.to_string().as_str());
-            }
-            return answer;
+            return refused(&fault);
         }
         match (request.method.as_str(), request.url.path()) {
             ("GET", "/jmap/session") => {
@@ -428,6 +454,14 @@ fn download(state: &JmapState, path: &str) -> ResponseTemplate {
     }
 }
 
+fn refused(fault: &Fault) -> ResponseTemplate {
+    let answer = ResponseTemplate::new(fault.status).set_body_json(&fault.body);
+    match fault.retry_after {
+        Some(seconds) => answer.insert_header("Retry-After", seconds.to_string().as_str()),
+        None => answer,
+    }
+}
+
 fn problem(limit: &str) -> ResponseTemplate {
     ResponseTemplate::new(400).set_body_json(json!({
         "type": "urn:ietf:params:jmap:error:limit",
@@ -455,6 +489,14 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
         return problem("maxCallsInRequest");
     }
     state.requests.push(request);
+    let mut fault = None;
+    if calls.iter().any(|call| call[0] == "Email/set") {
+        state.sets += 1;
+        fault = state.set_faults.get(&state.sets).cloned();
+    }
+    if let Some(SetFault::Refused(fault)) = fault {
+        return refused(&fault);
+    }
     if let Some(raw) = &state.raw_api {
         return ResponseTemplate::new(200).set_body_raw(raw.clone(), "application/json");
     }
@@ -484,11 +526,25 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
     if let Some(status) = state.submit_status.filter(|_| submits) {
         return ResponseTemplate::new(status);
     }
+    if let Some(SetFault::Unnamed(id)) = fault {
+        for response in &mut responses {
+            if let Some(updated) = response[1]["updated"].as_object_mut() {
+                updated.remove(id);
+            }
+        }
+    }
     let session_state = state.session["state"].clone();
-    ResponseTemplate::new(200).set_body_json(json!({
-        "methodResponses": responses,
-        "sessionState": session_state,
-    }))
+    let answer = ResponseTemplate::new(200)
+        .set_delay(state.delay)
+        .set_body_json(json!({
+            "methodResponses": responses,
+            "sessionState": session_state,
+        }));
+    match fault {
+        // More bytes than the body has: the server closes the connection when they are missing.
+        Some(SetFault::Cut) => answer.insert_header("content-length", "1000000"),
+        _ => answer,
+    }
 }
 
 /// `args` with each result reference (`"#ids": {resultOf, name, path}`, RFC 8620 §3.7)
@@ -805,13 +861,14 @@ fn method(
                 }
                 made.insert(creation, json!({ "id": id }));
             }
+            let mailboxes = state.mailbox_ids();
             for (email_id, patch) in updates {
                 let email = state
                     .emails
                     .iter_mut()
                     .find(|e| e["id"] == email_id.as_str());
                 if let Some(email) = email {
-                    *email = patched(email, &patch)?;
+                    *email = patched(email, &patch, &mailboxes)?;
                     state.log(EmailKind::Updated, &email_id);
                 }
             }
@@ -827,6 +884,22 @@ fn method(
             if known.is_some_and(|known| known != format!("e{}", state.email_state)) {
                 return Err("stateMismatch".into());
             }
+            let objects: usize = ["create", "update", "destroy"]
+                .iter()
+                .map(|kind| match &args[*kind] {
+                    Value::Object(map) => map.len(),
+                    Value::Array(ids) => ids.len(),
+                    _ => 0,
+                })
+                .sum();
+            let told =
+                state.session["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInSet"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map_or(usize::MAX, |n| n as usize);
+            if objects > told.min(state.max_set.unwrap_or(usize::MAX)) {
+                return Err("requestTooLarge".into());
+            }
             let refuse_set = state.refuse_set.clone();
             let mut destroyed = Vec::new();
             let mut not_destroyed = serde_json::Map::new();
@@ -841,6 +914,7 @@ fn method(
                 state.log(EmailKind::Destroyed, &id);
                 destroyed.push(id);
             }
+            let mailboxes = state.mailbox_ids();
             let mut updated = serde_json::Map::new();
             let mut not_updated = serde_json::Map::new();
             let updates = args["update"].as_object().cloned().unwrap_or_default();
@@ -851,7 +925,7 @@ fn method(
                 };
                 let next = match &refuse_set {
                     Some(kind) => Err(kind.clone()),
-                    None => patched(email, &patch),
+                    None => patched(email, &patch, &mailboxes),
                 };
                 match next {
                     Ok(next) => {
@@ -879,8 +953,9 @@ fn method(
 
 /// `email` after an `Email/set` patch (RFC 8620 §5.3): whole `keywords` or `mailboxIds`, or one
 /// path in them (`keywords/$seen`), set to `true` or removed with `null`. As a strict server
-/// does, `false` and an Email in no mailbox are `invalidProperties`.
-fn patched(email: &Value, patch: &Value) -> Result<Value, String> {
+/// does, `false`, a mailbox that does not exist and an Email in no mailbox are
+/// `invalidProperties`.
+fn patched(email: &Value, patch: &Value, mailboxes: &[Value]) -> Result<Value, String> {
     let invalid = || "invalidProperties".to_owned();
     let mut next = email.clone();
     for (path, value) in patch.as_object().ok_or_else(invalid)? {
@@ -907,8 +982,9 @@ fn patched(email: &Value, patch: &Value) -> Result<Value, String> {
             _ => return Err(invalid()),
         }
     }
-    if next["mailboxIds"].as_object().is_none_or(|m| m.is_empty()) {
-        return Err(invalid());
+    let known = |id: &String| mailboxes.iter().any(|known| known == id);
+    match next["mailboxIds"].as_object() {
+        Some(ids) if !ids.is_empty() && ids.keys().all(known) => Ok(next),
+        _ => Err(invalid()),
     }
-    Ok(next)
 }
