@@ -64,7 +64,7 @@ T.ToolTip {
                 Label {
                     id: label
                     visible: control.keyText === ""
-                    width: Math.min(implicitWidth, 360, (T.Overlay.overlay?.width ?? 360) - 2 * Theme.space5)
+                    width: Math.min(implicitWidth, 360, (T.Overlay.overlay?.width ?? 360) - 2 * Theme.space6)
                     wrapMode: Text.Wrap
                     maximumLineCount: 8
                     elide: Text.ElideRight

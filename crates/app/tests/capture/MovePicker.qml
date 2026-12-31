@@ -1,5 +1,6 @@
 import QtCore
 import QtQuick
+import QtTest
 import Hyperbox
 import Hyperbox.Ui
 import "../../../ui/tests/support"
@@ -9,7 +10,8 @@ import "../../../ui/tests/support"
 //   hb capture crates/app/tests/capture/MovePicker.qml dark-filter-1440x900.png 1440 900
 // The still is <name>-app.png beside it, because the app has a window of its own.
 // The states: idle, filter, here, readonly, sent, none, many (2,000 folders), names (any text of a
-// server) and done (the toast). `many` prints the time to open the picker and for each letter.
+// server), done (the toast), search (the
+// suggestions of in:), mixed (a selection of two accounts) and mixedmenu (its menu). `many` prints the time to open the picker and for each letter.
 Item {
     id: test
     readonly property bool busy: driver.busy || saving
@@ -41,6 +43,9 @@ Item {
         for (const child of item.children) { const hit = find(child, match); if (hit) return hit }
         return null
     }
+
+    readonly property bool mixed: state_.startsWith("mixed")
+    TestEvent { id: events }
 
     property int next: 0
     function folder(path, role = "", off = "") { return { id: ++next, path: path.split("/"), role, off } }
@@ -98,17 +103,27 @@ Item {
                   // The app keeps its first size inside the screen of the offscreen platform.
                   test.main.width = test.size[0]
                   test.main.height = test.size[1]
-                  test.shell.go(test.shell.nav.accounts.find(a => a.name === "Work").id, "inbox")
+                  test.shell.go(test.mixed ? -1 : test.shell.nav.accounts.find(a => a.name === "Work").id, "inbox")
               } },
-            { what: "the Inbox of Work", until: () => test.shell.mailbox === "inbox" && !test.shell.threads.folderLoading && test.shell.localRead && test.shell.threads.threadCount === 3, then: () => {
-                if (test.state_ === "done") {
+            { what: "the Inbox of Work", until: () => test.shell.mailbox === "inbox" && !test.shell.threads.folderLoading && test.shell.localRead && (test.mixed || test.shell.threads.threadCount === 3), then: () => {
+                if (test.mixed) {
+                    for (let i = 0; i < 8; ++i) test.shell.threads.toggleChecked(i)
+                } else if (test.state_ === "search") {
+                    test.shell.listPane.search.input.forceActiveFocus(Qt.ShortcutFocusReason)
+                    test.shell.listPane.search.input.insert(0, "in:2026")
+                } else if (test.state_ === "done") {
                     for (const i of [1, 2]) test.shell.threads.toggleChecked(i)
                     test.shell.readerActions.request(test.shell.threads.threadId(1), "action", null, 0, 0, false, "move", true)
                 } else {
                     test.open()
                 }
             } },
-            { what: "the picker", until: () => test.picker.opened, then: () => {
+            { what: "the picker", until: () => test.mixed ? test.shell.actionBar.opened : test.state_ === "search" ? test.shell.searchAssistant.popover.opened : test.picker.opened, then: () => {
+                if (test.mixed) {
+                    const button = test.find(test.shell.actionBar.contentItem, i => i.clicked !== undefined && i.icon?.name === (test.state_ === "mixed" ? "move" : "more"))
+                    if (test.state_ === "mixed") events.mouseMove(button, button.width / 2, button.height / 2, -1, Qt.NoButton, Qt.NoModifier)
+                    else button.clicked()
+                }
                 if (test.state_ === "done") {
                     test.picker.query = "north 2026"
                     test.picker.activated(test.picker.items[0])
