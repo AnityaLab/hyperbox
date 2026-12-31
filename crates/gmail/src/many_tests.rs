@@ -1,12 +1,13 @@
 //! `apply_all` of many Messages on a mailbox that keeps the changes, under paused tokio time: the
 //! time that goes by is the wait for Gmail's quota.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyperbox_conformance::gmail::{BatchTrash, FakeMailbox, FakeToken, TOKEN, Trouble, UnknownIds};
-use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::FlagChanges;
-use hyperbox_core::contract::source::{Action, Applied, MailSource, Priority};
+use hyperbox_core::contract::source::{Action, Applied, MailSource, Priority, TokenSource};
+use hyperbox_core::contract::{BoxFuture, Error};
 use tokio::time::Instant;
 
 use crate::GmailSource;
@@ -367,21 +368,38 @@ async fn a_mixed_list_does_the_same_as_one_by_one() {
     }
 }
 
-/// The changes of many Messages wait behind a body that a person opens.
+/// Notes when each request got its quota: right after it, the request asks for its token.
+struct Times(Mutex<Vec<Instant>>);
+
+impl TokenSource for Times {
+    fn access_token(&self) -> BoxFuture<'_, Result<String, Error>> {
+        self.0.lock().unwrap().push(Instant::now());
+        Box::pin(async { Ok(TOKEN.to_owned()) })
+    }
+
+    fn invalidate(&self, _: &str) {}
+}
+
+/// The changes of many Messages wait behind a body that a person opens after them.
 #[tokio::test(start_paused = true)]
 async fn a_person_does_not_wait_for_a_large_change() {
-    let (server, gmail) = mailbox(20_000);
-    let actions = all(20_000, star);
+    let (server, _) = mailbox(1000);
+    let times = Arc::new(Times(Mutex::default()));
+    let gmail = GmailSource::new(times.clone(), server.uri()).unwrap();
+    // More than the burst of the quota: the next request waits.
+    for n in 0..2 {
+        gmail.body(&id(n)).await.unwrap();
+    }
+    times.0.lock().unwrap().clear();
+    let start = Instant::now();
+    let actions = all(1000, star);
     let open = async {
-        // The burst of the quota is spent.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let start = Instant::now();
-        gmail.body(&id(1)).await.unwrap();
-        start.elapsed()
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        gmail.body(&id(2)).await.unwrap();
     };
-    let (results, waited) = tokio::join!(gmail.apply_all(&actions, Priority::Bulk), open);
-    assert!(results.iter().all(Result::is_ok));
-    // The 60 units of the body at 80 a second, and nothing of the change.
-    assert!(waited <= Duration::from_millis(760), "{waited:?}");
-    assert_eq!(server.mailbox().count(BATCH), 20);
+    tokio::join!(gmail.apply_all(&actions, Priority::Bulk), open);
+    // At 80 units a second: the 60 of the body, and then the 50 of the changes.
+    let first = times.0.lock().unwrap()[0] - start;
+    assert!(first >= Duration::from_millis(740), "{first:?}");
+    assert_eq!(server.mailbox().requests.len(), 4);
 }
