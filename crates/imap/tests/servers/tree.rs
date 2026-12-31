@@ -163,9 +163,10 @@ async fn a_server_that_refuses_the_one_command_for_all_gets_a_question_for_each(
     let (world, source, _) = with_rights(&["ACL", "LIST-MYRIGHTS"]).await;
     set(&world, "Plans", "lrs");
     // The first LIST is the one for the folders.
-    let mut s = world.imap.lock();
-    s.fail_after("LIST", 1, "BAD unknown option");
-    drop(s);
+    world
+        .imap
+        .lock()
+        .fail_after("LIST", 1, "BAD unknown option");
     assert!(!named(&folders(&source).await, "Plans").rights.add_mail);
     assert_eq!(asked(&world), 6);
 }
