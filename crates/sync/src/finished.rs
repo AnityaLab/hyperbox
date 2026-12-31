@@ -81,6 +81,12 @@ impl Finished {
         self.changes.contains_key(remote)
     }
 
+    /// All its changes ended before the request, so an answer that they do not alter is the
+    /// state of the server.
+    pub fn before(&self, remote: &str) -> bool {
+        self.of(remote).iter().all(|c| c.id <= self.after)
+    }
+
     /// The Messages whose id went after the request.
     pub fn gone(&self) -> Vec<String> {
         let gone = |c: &Change| c.gone && c.id > self.after;

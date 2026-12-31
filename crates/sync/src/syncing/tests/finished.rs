@@ -505,9 +505,92 @@ fn only_the_email_in_the_list_takes_the_new_id() {
     ]);
     w.change(mv("u1", &["Archive"], &["Travel"]));
     hold(&mut w, "Archive");
-    w.save_now(vec![copy("u2", 1, &["Archive"], Flags::default())]);
+    let markers = w.s.queue.markers(w.account).unwrap();
+    let page = vec![copy("u2", 1, &["Archive"], Flags::default())];
+    let found = w.save(page).found;
     assert_eq!(w.shown("u1"), None);
     assert_eq!(w.shown("u2"), Some((false, vec!["Archive"])));
+    let decided = decide_held(&mut w.s, w.account, &markers, &found, &[]).unwrap();
+    assert_eq!(decided, (true, 1), "the person hears of the first one");
+    assert_eq!(w.shown("u2"), Some((false, vec!["Archive"])));
+}
+
+/// The first page reads the Folder of the other copy, the second one the Archive. The person takes
+/// the archive back between them.
+#[test]
+fn an_undo_between_two_pages_keeps_an_email_with_a_copy_in_the_inbox() {
+    let mut w = world();
+    w.save(vec![copy("m1", 1, &["INBOX", "Travel"], Flags::default())]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    hold(&mut w, "Archive");
+    w.change(star("m1", true));
+    let markers = w.s.queue.markers(w.account).unwrap();
+    let mut asked = w.asked();
+    asked.more = true;
+    let gone = Change::Deleted {
+        remote_id: "m1".into(),
+    };
+    let first = vec![gone, copy("t1", 1, &["Travel"], Flags::default())];
+    w.save_asked(first, asked);
+    assert_eq!(w.shown("m1"), None);
+    assert_eq!(w.shown("t1"), Some((true, vec!["Archive", "Travel"])));
+
+    w.change(mv("t1", &["INBOX"], &["Archive"]));
+    let second = || Change::Folders {
+        remote_id: "t1".into(),
+        folders: vec!["Archive".into(), "Travel".into()],
+    };
+    w.save_now(vec![second()]);
+    assert!(w.asks().is_empty(), "the second page told");
+    let back = Some((true, vec!["INBOX", "Travel"]));
+    assert_eq!(w.shown("t1"), back);
+    let decided = decide_held(&mut w.s, w.account, &markers, &[], &[]).unwrap();
+    assert_eq!(decided, (true, 0));
+    let star = w.claim().unwrap();
+    assert_eq!(star.job, Job::Apply(self::star("t1", true)));
+    w.settle(&star, Resolution::Accepted(None));
+    let job = w.claim().unwrap();
+    assert_eq!(job.job, Job::Apply(mv("t1", &["INBOX"], &["Archive"])));
+    w.settle(&job, Resolution::Accepted(None));
+    w.forget(w.start(), &[]);
+    w.save_now(Vec::new());
+    assert_eq!(w.shown("t1"), back);
+}
+
+/// The person changed the email after the page that names it, and the change is done. The end of
+/// the sync does not put the state of the page back.
+#[test]
+fn the_end_of_the_sync_keeps_what_changed_after_the_page() {
+    for finished in [false, true] {
+        let mut w = world();
+        w.save(vec![copy("m1", 1, &["INBOX", "Travel"], Flags::default())]);
+        w.change(mv("m1", &["Archive"], &["INBOX"]));
+        hold(&mut w, "Archive");
+        w.change(star("m1", true));
+        let markers = w.s.queue.markers(w.account).unwrap();
+        // The row goes one page before its other copy comes.
+        w.save_now(vec![Change::Deleted {
+            remote_id: "m1".into(),
+        }]);
+        w.save_now(vec![copy("t1", 1, &["Travel"], Flags::default())]);
+        let page = vec![copy("t1", 1, &["Archive", "Travel"], Flags::default())];
+        let found = w.save(page).found;
+        w.change(mv("t1", &["INBOX"], &["Archive"]));
+        if finished {
+            w.done();
+        }
+        let decided = decide_held(&mut w.s, w.account, &markers, &found, &[]).unwrap();
+        assert_eq!(decided, (true, 0));
+        let back = Some((true, vec!["INBOX", "Travel"]));
+        assert_eq!(w.shown("t1"), back, "finished {finished}");
+        // The stored state under the changes is right too.
+        while let Some(job) = w.claim() {
+            w.settle(&job, Resolution::Accepted(None));
+        }
+        w.forget(w.start(), &[]);
+        w.save_now(Vec::new());
+        assert_eq!(w.shown("t1"), back, "finished {finished}");
+    }
 }
 
 /// With a second new copy nobody knows which one moved: the star goes, also in the list.
@@ -639,6 +722,9 @@ enum Kind {
     /// IMAP with COPYUID, and without.
     Copyuid,
     Unknown,
+    /// No COPYUID, and each email has a copy in another Folder. The page that names its new id
+    /// first does not know the Folder of the move yet.
+    Copies,
 }
 
 /// One state of a Message on the server.
@@ -660,6 +746,8 @@ struct Run {
     known: HashSet<String>,
     found: Vec<Found>,
     page: Option<Reading>,
+    /// The ids that a page named without all their Folders.
+    half: HashSet<String>,
 }
 
 /// The person, another device, the server and one Account of Hyperbox, in a random order.
@@ -698,7 +786,7 @@ impl Model {
         server.folders = folders;
         server.ids = match kind {
             Kind::Copyuid => Ids::Copyuid,
-            Kind::Unknown => Ids::Unknown,
+            Kind::Unknown | Kind::Copies => Ids::Unknown,
             _ => Ids::Stable,
         };
         for n in 1..=EMAILS {
@@ -707,7 +795,10 @@ impl Model {
                 hyperbox_conformance::mail::Remote {
                     raw: hyperbox_conformance::mail::raw(n),
                     flags: Flags::default(),
-                    folders: vec!["INBOX".into()],
+                    folders: match kind {
+                        Kind::Copies => vec!["INBOX".into(), "Travel".into()],
+                        _ => vec!["INBOX".into()],
+                    },
                     thread: None,
                 },
             );
@@ -727,7 +818,13 @@ impl Model {
             elsewhere: HashSet::new(),
             trace: Vec::new(),
         };
-        model.w.save((1..=EMAILS).map(inbox).collect());
+        let all = model.server.server.iter();
+        let all = all.map(|(id, m)| {
+            let state = (m.flags, m.folders.clone());
+            Self::given(id, Self::email(&m.raw), &state)
+        });
+        let all = all.collect();
+        model.w.save(all);
         model
     }
 
@@ -747,7 +844,9 @@ impl Model {
     /// Every email in the store: its id, its number, and its attributes.
     fn stored(&self) -> Vec<(String, u32, HashMap<String, bool>)> {
         let store = self.w.s.store.as_ref();
-        let ids = store.remote_ids(self.w.account).unwrap();
+        // In one order, so a seed gives the same run again.
+        let mut ids = store.remote_ids(self.w.account).unwrap();
+        ids.sort_unstable();
         ids.into_iter()
             .map(|id| {
                 let meta = crate::local::by_remote_id(store, self.w.account, &id)
@@ -804,8 +903,15 @@ impl Model {
                     .copied()
                     .filter(|p| !on.iter().any(|f| f == p))
                     .collect();
+                if others.is_empty() {
+                    return star(id, !flags.starred);
+                }
                 let to = others[self.rng.usize(..others.len())];
-                let from: Vec<&str> = on.iter().map(String::as_str).collect();
+                let mut from: Vec<&str> = on.iter().map(String::as_str).collect();
+                if self.kind == Kind::Copies {
+                    // The other copy stays.
+                    from = vec![from[self.rng.usize(..from.len())]];
+                }
                 mv(id, &[to], &from)
             }
         }
@@ -861,13 +967,27 @@ impl Model {
         Self::header(job)
     }
 
+    /// The server has the Message in a Folder that no page gave yet. When the person moves it now,
+    /// nothing links its next id to the row.
+    fn unknown_copy(&self, id: &str) -> bool {
+        let Some(m) = self.server.server.get(id) else {
+            return false;
+        };
+        let base = self.w.s.queue.base_folders(self.w.account, id).unwrap();
+        let known = base.unwrap_or_else(|| {
+            let row = self.w.s.store.message_state(self.w.account, id);
+            row.unwrap().unwrap().1
+        });
+        self.kind == Kind::Copies && !m.folders.iter().all(|f| known.contains(&self.w.folders[f]))
+    }
+
     fn header(job: &Queued) -> Option<u32> {
         job.header.as_ref()?[4..].split('@').next()?.parse().ok()
     }
 
     /// The server makes the answer of a sync page or of an open Folder.
     fn look(&mut self, folder: bool) {
-        if self.kind == Kind::Unknown && self.unlinked().is_some() {
+        if matches!(self.kind, Kind::Unknown | Kind::Copies) && self.unlinked().is_some() {
             // Without the new id, an answer from before the end of the job would show the email
             // twice. The page gate prevents it.
             self.trace.push("job ends".into());
@@ -927,9 +1047,23 @@ impl Model {
                 },
             });
         }
-        read.changes = Some(changes);
         read.until = end;
         read.more = end < self.log.len();
+        if self.kind == Kind::Copies {
+            // This page names the new ids by their first copies, and the next one has the rest.
+            let known = self.w.s.store.remote_ids(self.w.account).unwrap();
+            for change in &mut changes {
+                if let Change::New(m) = change
+                    && m.folders.len() > 1
+                    && !known.contains(&m.remote_id)
+                    && run.half.insert(m.remote_id.clone())
+                {
+                    m.folders.pop();
+                    (read.until, read.more) = (self.cursor, true);
+                }
+            }
+        }
+        read.changes = Some(changes);
     }
 
     fn asked(&self) -> Option<Reading> {
@@ -960,6 +1094,7 @@ impl Model {
             known: known.into_iter().collect(),
             found: Vec::new(),
             page: None,
+            half: HashSet::new(),
         });
     }
 
@@ -1063,7 +1198,7 @@ impl Model {
             unreachable!()
         };
         if self.server.server.contains_key(target(&action))
-            || (matches!(self.kind, Kind::Copyuid | Kind::Unknown)
+            || (matches!(self.kind, Kind::Copyuid | Kind::Unknown | Kind::Copies)
                 && matches!(action, Action::Move { .. }))
         {
             let applied = self.act(&action);
@@ -1087,10 +1222,11 @@ impl Model {
                     .unwrap()
                     .unwrap();
                 let on = self.w.folders.iter();
-                let on = on
+                let mut on: Vec<String> = on
                     .filter(|(_, f)| state.1.contains(f))
                     .map(|(name, _)| name.clone())
                     .collect();
+                on.sort_unstable();
                 let action = self.action(id, &(state.0, on));
                 // Two opposite moves that wait cancel out, although another device made the first
                 // one too: the queue does not know that the server needs the second one.
@@ -1113,7 +1249,10 @@ impl Model {
                 // An older answer can still bring the lost id back.
                 let page = self.run.as_ref().and_then(|run| run.page.as_ref());
                 let quiet = self.opened.is_none() && page.is_none();
-                if rows == 1 && quiet && self.server.server.contains_key(id) {
+                if self.unknown_copy(id) {
+                    self.elsewhere.insert(*n);
+                    self.wanted.retain(|(email, _), _| email != n);
+                } else if rows == 1 && quiet && self.server.server.contains_key(id) {
                     self.elsewhere.remove(n);
                 }
                 if self.unlinked() == Some(*n) {
@@ -1285,6 +1424,8 @@ impl Model {
                 .is_none()
                 && self.w.s.queue.markers(self.w.account).unwrap().is_empty()
                 && !(self.w.s.queue.needs_reconciliation(self.w.account)).unwrap()
+                // A page that gave a new id can have noted the move again.
+                && (lost || self.w.kept() == 0)
             {
                 if std::mem::take(&mut lost) {
                     self.full = true;
@@ -1322,7 +1463,13 @@ impl Model {
 #[test]
 fn a_random_run_never_shows_a_state_that_nobody_made() {
     let seeds: u64 = std::env::var("HYPERBOX_SEEDS").map_or(60, |n| n.parse().unwrap());
-    for kind in [Kind::Labels, Kind::Stable, Kind::Copyuid, Kind::Unknown] {
+    for kind in [
+        Kind::Labels,
+        Kind::Stable,
+        Kind::Copyuid,
+        Kind::Unknown,
+        Kind::Copies,
+    ] {
         for seed in 0..seeds {
             let mut model = Model::new(kind, seed);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

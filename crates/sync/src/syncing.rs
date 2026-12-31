@@ -1040,7 +1040,6 @@ struct Found {
     header: String,
     remote_id: String,
     folders: Vec<FolderId>,
-    flags: Flags,
 }
 
 #[derive(Default)]
@@ -1078,7 +1077,7 @@ fn save(
 ) -> Result<Saved> {
     let account_record = crate::local::account(s.store.as_ref(), account)?;
     let one_folder = matches!(account_record.mail.backend, MailBackend::Graph);
-    let finished = {
+    let mut finished = {
         let (remotes, _) = named(&page.steps);
         s.queue.finished(account, &remotes, asked, one_folder)?
     };
@@ -1105,7 +1104,10 @@ fn save(
                 _ => None,
             })
             .collect();
-        rekey_held(s, account, &messages)?;
+        if rekey_held(s, account, &messages)? {
+            let (remotes, _) = named(&page.steps);
+            finished = s.queue.finished(account, &remotes, asked, one_folder)?;
+        }
         crate::moving::rekey_left(s, account, &messages)?
     };
     keep_unopened(s, account, &mut page)?;
@@ -1190,14 +1192,20 @@ fn save(
             Step::Save(m) => {
                 let (mut meta, body) = *m;
                 if finished.has(&meta.remote_id) {
+                    let asks =
+                        rechecks.contains(&meta.remote_id) && finished.before(&meta.remote_id);
                     let flags = finished.flags(&meta.remote_id, meta.flags);
                     if std::mem::replace(&mut meta.flags, flags) != flags {
                         covered.push((meta.remote_id.clone(), "flags", true));
+                    } else if asks {
+                        observed.push((meta.remote_id.clone(), Some("flags")));
                     }
                     let server = meta.folders.clone();
                     meta.folders = finished.folders(&meta.remote_id, server.clone(), &places);
                     if !same_folders(&server, &meta.folders) {
                         covered.push((meta.remote_id.clone(), "folders", true));
+                    } else if asks {
+                        observed.push((meta.remote_id.clone(), Some("folders")));
                     }
                 } else if rechecks.contains(&meta.remote_id) {
                     observed.push((meta.remote_id.clone(), None));
@@ -1256,7 +1264,6 @@ fn save(
                         header: header.clone(),
                         remote_id: meta.remote_id.clone(),
                         folders: meta.folders.clone(),
-                        flags: meta.flags,
                     });
                 }
                 let body = crate::sent_bodies::fill(&s.queue.conn, account, sent, &mut meta, body)?;
@@ -1297,7 +1304,9 @@ fn save(
                 if !on_top(&remote_id).is_empty() || rechecks.contains(&remote_id) {
                     s.queue.observe_flags(account, &remote_id, flags)?;
                 }
-                if rechecks.contains(&remote_id) && !finished.has(&remote_id) {
+                let told =
+                    !finished.has(&remote_id) || (flags == server && finished.before(&remote_id));
+                if rechecks.contains(&remote_id) && told {
                     observed.push((remote_id.clone(), Some("flags")));
                 }
                 let shown = delta::flags_after(flags, on_top(&remote_id));
@@ -1312,7 +1321,9 @@ fn save(
                 if !on_top(&remote_id).is_empty() || rechecks.contains(&remote_id) {
                     s.queue.observe_folders(account, &remote_id, &known)?;
                 }
-                if rechecks.contains(&remote_id) && !finished.has(&remote_id) {
+                let told = !finished.has(&remote_id)
+                    || (same_folders(&server, &known) && finished.before(&remote_id));
+                if rechecks.contains(&remote_id) && told {
                     observed.push((remote_id.clone(), Some("folders")));
                 }
                 let folders = delta::folders_after(known.clone(), on_top(&remote_id), &places);
@@ -1433,16 +1444,20 @@ fn named(steps: &[Step]) -> (Vec<&str>, Vec<&str>) {
 /// Message-ID in the move's destination. The row keeps its [`MessageId`], so an Undo still finds
 /// it. The held jobs take the id too and are on top of the page, but they wait for the end of the
 /// run (`Worker::decide`), which sees every page.
+///
+/// The page can name the Message by its copy in another Folder first, before the sync read the
+/// destination. Then the move goes on top of the page. Returns whether it did.
 fn rekey_held(
     s: &mut State,
     account: AccountId,
     messages: &[(&str, &str, &[FolderId])],
-) -> Result<()> {
+) -> Result<bool> {
     let headers: Vec<&str> = messages.iter().map(|m| m.1).collect();
     let markers = s.queue.markers_of(account, &headers)?;
     if markers.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut on_top = false;
     let ids: Vec<String> = messages.iter().map(|m| m.0.to_owned()).collect();
     let stored = s.store.existing_remote_ids(account, &ids)?;
     // Another device moved a held Message, and the person moved it again under that id: two
@@ -1471,21 +1486,64 @@ fn rekey_held(
         let destination = folders
             .iter()
             .find(|f| marker.folder.as_ref() == Some(&f.remote_id));
-        let mut moved = messages.iter().filter(|(id, header, on)| {
-            marker.header.as_deref() == Some(header)
-                && destination.is_some_and(|f| on.contains(&f.id))
-                && !stored.iter().any(|known| known == id)
-        });
-        let Some((new, ..)) = moved.next() else {
-            continue;
+        let new = |there: &dyn Fn(&[FolderId]) -> bool| {
+            let mut ids = messages
+                .iter()
+                .filter(|(id, header, on)| {
+                    marker.header.as_deref() == Some(header)
+                        && there(on)
+                        && !stored.iter().any(|known| known == id)
+                })
+                .map(|m| m.0);
+            let first = ids.next();
+            // A page can name one Message more than once.
+            (first, ids.any(|id| Some(id) != first))
         };
-        // A page can name one Message more than once.
-        if moved.any(|(id, ..)| id != new) {
-            continue;
-        }
+        let new = match new(&|on| destination.is_some_and(|f| on.contains(&f.id))) {
+            (Some(new), false) => new,
+            (Some(_), true) => continue,
+            (None, _) => {
+                let row = server_state(s, account, &marker.remote_id)?;
+                let (Some(destination), Some((_, row))) = (destination, row) else {
+                    continue;
+                };
+                let copy = |on: &[FolderId]| !on.is_empty() && on.iter().all(|f| row.contains(f));
+                let (Some(new), false) = new(&copy) else {
+                    continue;
+                };
+                let action = Action::Move {
+                    remote_id: new.to_owned(),
+                    add: vec![destination.remote_id.clone()],
+                    remove: Vec::new(),
+                };
+                let touched = [destination.id];
+                finished::note(&s.queue.conn, account, new, &action, false, &touched)?;
+                on_top = true;
+                new
+            }
+        };
         (s.queue).found_held(s.store.as_mut(), account, &marker, new)?;
     }
-    Ok(())
+    Ok(on_top)
+}
+
+/// What the server has for a stored Message as far as Hyperbox knows: without the changes that
+/// wait.
+fn server_state(
+    s: &State,
+    account: AccountId,
+    remote: &str,
+) -> Result<Option<(Flags, Vec<FolderId>)>> {
+    let Some((flags, folders)) = s.store.message_state(account, remote)? else {
+        return Ok(None);
+    };
+    if s.queue.pending_actions(account, &[remote])?.is_empty() {
+        return Ok(Some((flags, folders)));
+    }
+    Ok(Some((
+        s.queue.base_flags(account, remote)?.unwrap_or(flags),
+        s.queue.base_folders(account, remote)?.unwrap_or(folders),
+    )))
 }
 
 /// The decisions of `Worker::decide`. Returns whether a job goes on, and how many are dropped.
@@ -1502,6 +1560,12 @@ fn decide_held(
     markers.retain(|m| run.contains(&m.id));
     let places = delta::Places::new(&s.store.folders(account)?);
     let alike = s.queue.alike(account, &markers)?;
+    // The changes of an earlier marker with the same Message-ID are not for these.
+    let taken: HashSet<&str> = markers
+        .iter()
+        .filter(|m| m.found)
+        .map(|m| m.remote_id.as_str())
+        .collect();
     let (mut released, mut dropped) = (false, 0);
     for marker in &markers {
         let place = s.queue.place_of_delete(account, &marker.remote_id)?;
@@ -1550,27 +1614,35 @@ fn decide_held(
                 .count();
             continue;
         }
-        let matches: Vec<&Found> = found
+        let matches: HashSet<&str> = found
             .iter()
             .filter(|f| {
                 marker.header.as_ref() == Some(&f.header)
                     && destination.is_some_and(|d| f.folders.contains(d))
+                    && !taken.contains(f.remote_id.as_str())
             })
+            .map(|f| f.remote_id.as_str())
             .collect();
-        let [one] = matches[..] else {
+        let mut matches = matches.into_iter();
+        let (Some(one), None) = (matches.next(), matches.next()) else {
             dropped += s.queue.drop_held(account, marker)?.len();
             continue;
         };
-        let jobs = s.queue.release(account, marker, &one.remote_id)?;
-        released |= !jobs.is_empty();
-        s.queue.observe_flags(account, &one.remote_id, one.flags)?;
-        s.queue
-            .observe_folders(account, &one.remote_id, &one.folders)?;
-        let flags = delta::flags_after(one.flags, &jobs);
-        let on = delta::folders_after(one.folders.clone(), &jobs, &places);
+        // Not the state of the page that named it: the person can have changed the Message since.
+        let server = server_state(s, account, one)?;
+        released |= !s.queue.release(account, marker, one)?.is_empty();
+        let Some((flags, folders)) = server else {
+            continue;
+        };
+        s.queue.observe_flags(account, one, flags)?;
+        s.queue.observe_folders(account, one, &folders)?;
+        let pending = s.queue.pending_actions(account, &[one])?;
+        let jobs = pending.get(one).map_or(&[][..], Vec::as_slice);
+        let flags = delta::flags_after(flags, jobs);
+        let on = delta::folders_after(folders, jobs, &places);
         for done in [
-            s.store.set_flags(account, &one.remote_id, flags),
-            s.store.set_message_folders(account, &one.remote_id, &on),
+            s.store.set_flags(account, one, flags),
+            s.store.set_message_folders(account, one, &on),
         ] {
             match done {
                 Ok(()) | Err(Error::NotFound(_)) => {}
@@ -1588,6 +1660,9 @@ fn drop_found(s: &mut State, account: AccountId, marker: &Marker) -> Result<usiz
     let flags = s.queue.base_flags(account, remote)?;
     let folders = s.queue.base_folders(account, remote)?;
     let dropped = s.queue.drop_held(account, marker)?.len();
+    if dropped == 0 {
+        return Ok(0);
+    }
     let edit = Edit {
         remote_id: remote.clone(),
         flags,
