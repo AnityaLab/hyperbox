@@ -36,6 +36,7 @@ mod codes;
 mod db;
 mod deletes;
 mod delta;
+mod departed;
 mod draft_mirror;
 mod drafts;
 pub use bodies::READER_BUDGET;

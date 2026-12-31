@@ -58,8 +58,8 @@ pub(crate) enum Asked {
     Read,
     /// A delta page: as `Read`, and also `CursorExpired`.
     Delta,
-    /// The delta page of a mail folder that is not the Inbox: as `Delta`, but `ErrorAccessDenied`
-    /// is about that folder only.
+    /// The delta page of a mail folder that is not the Inbox, or the list of the folders in one:
+    /// as `Delta`, but `ErrorAccessDenied` is about that folder only.
     Folder,
     /// One event (a series master): a 403 is about that event only.
     Item,
@@ -316,6 +316,12 @@ pub(crate) fn upload_failed(status: StatusCode, busy: Option<u64>) -> Error {
 /// A success answer whose body is not the JSON Graph documents.
 pub(crate) fn unreadable() -> Error {
     server("Microsoft Graph sent an answer this app cannot read")
+}
+
+/// Every mailbox has an Inbox. A list without it is a wrong answer, and the engine would remove
+/// the folder and its mail.
+pub(crate) fn no_inbox() -> Error {
+    server("Microsoft Graph sent a folder list without the Inbox")
 }
 
 /// An answer longer than this crate reads for its kind of request.

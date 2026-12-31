@@ -16,6 +16,7 @@ use crate::{Event, OutboxId, SyncedCopy};
 use crate::codes;
 use crate::db::State;
 use crate::delta;
+use crate::departed;
 use crate::jobs::Marker;
 use crate::leftovers;
 use crate::outcomes::Landed;
@@ -27,7 +28,7 @@ const PAGE: usize = 50;
 const OLDER_PAGE: usize = 50;
 const DAY: i64 = 24 * 60 * 60;
 /// Messages deleted per store call at the end of a full sync.
-const SWEEP_CHUNK: usize = 500;
+pub(crate) const SWEEP_CHUNK: usize = 500;
 
 impl hyperbox_core::contract::source::StoredMessages for Worker {
     fn existing<'a>(
@@ -218,6 +219,9 @@ impl Worker {
                 }
                 if let Err(e) = self.leftovers(&unopened).await {
                     log::warn!("account {}: old mail in Trash and Spam: {e}", account.0);
+                }
+                if let Err(e) = self.remove_departed(&unopened).await {
+                    log::warn!("account {}: mail of folders that are gone: {e}", account.0);
                 }
                 return deferred.map_or(Ok(()), Err);
             }
@@ -840,6 +844,7 @@ impl Worker {
             .db
             .call(move |s| {
                 let before = s.store.folders(account)?;
+                departed::note(s, account, &before, &remote)?;
                 let saved = s.store.set_folders(account, &remote)?;
                 let mut by_id = saved.clone();
                 by_id.sort_by_key(|f| f.id.0);
@@ -1542,7 +1547,7 @@ fn own_addresses(store: &dyn Store, account: AccountId) -> HashSet<String> {
 
 /// Deletes these stored Messages, except the ones that got a job since the list was made. A
 /// Message in one of the `unopened` Folders stays there. Returns whether it removed any.
-fn sweep_chunk(
+pub(crate) fn sweep_chunk(
     s: &mut State,
     account: AccountId,
     remote_ids: &[String],
