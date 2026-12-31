@@ -461,7 +461,7 @@ async fn each_right_of_a_folder_is_read_on_its_own() {
 /// An account that syncs must not stop for a value that only says how a folder shows.
 #[tokio::test]
 async fn a_wrong_value_of_a_folder_counts_as_a_missing_one() {
-    let plain = RemoteFolder::new("mb-1", "Work", None);
+    let plain = [RemoteFolder::new("mb-1", "Work", None)];
     for wrong in [
         json!({ "parentId": 7 }),
         json!({ "parentId": ["mb-1"] }),
@@ -478,7 +478,7 @@ async fn a_wrong_value_of_a_folder_counts_as_a_missing_one() {
         json!({ "myRights": { "mayAddItems": null, "mayDelete": "false" } }),
     ] {
         let folders = folders_of(vec![mailbox_with("mb-1", "Work", wrong.clone())]).await;
-        assert_eq!(folders, [plain.clone()], "{wrong}");
+        assert_eq!(folders, plain, "{wrong}");
     }
 }
 
