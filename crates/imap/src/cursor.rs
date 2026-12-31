@@ -392,6 +392,11 @@ impl State {
         {
             return id.clone();
         }
+        self.place_id(loc)
+    }
+
+    /// The id of the place itself, also when the store has another one for its Message.
+    pub(crate) fn place_id(&self, loc: Loc) -> String {
         let (path, uidvalidity) = self
             .folder(loc.folder)
             .map_or(("", 0), |f| (f.path.as_str(), f.uidvalidity));

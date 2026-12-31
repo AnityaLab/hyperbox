@@ -328,7 +328,7 @@ The queue can give many equal changes to a provider in one call. Before v26 each
 - **A cut** leaves emails of which nobody knows the place. The source keeps the identity and the target of each in memory. The next try finds the emails that left and gives them their new id, and moves the others. Without `MOVE`, the next try looks for the first copy in the target before it sends a second `UID COPY`, also after a restart.
 - **A refused set** goes again in two halves, only with the emails that are still there. A target that does not exist or takes no email, a source that is read-only and a full mailbox end the group after a few commands.
 - **The state of the last sync names the other copies**, as for the marks. A copy that came to another folder after that sync stays there, and the next sync shows it. Before the first sync the source looks in each folder: with one read of a small folder, or with searches of 16 Message-IDs in a large one.
-- **An email with another copy** gets the id of that copy after its move. The source remembers where the moved copy went, and the sync page that takes the old id away reads that copy too, also above the limit of the page. The email then comes with its new folder at once, so the store keeps its Message and an Undo works.
+- **An email with another copy** gets the id of that copy after its move. The source remembers where each moved copy went, and the sync page that takes the old place away reads the copy at its new place too, also above the limit of the page. The email then comes with its new folder at once, so the store keeps its Message and an Undo works.
 - **Gmail** changes the labels of 50 emails with one `X-GM-LABELS` command.
 
 ### Many changes over the Gmail API

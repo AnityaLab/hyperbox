@@ -8,7 +8,7 @@ use hyperbox_conformance::gmail_imap::{self, ALL, INBOX, SPAM, WORK};
 use hyperbox_conformance::imap::{FakeImap, PASSWORD, Server};
 use hyperbox_conformance::servers::{Mode, closed_port, message, password, settings, source};
 use hyperbox_conformance::tls::localhost;
-use hyperbox_core::contract::source::{Action, Applied, MailSource};
+use hyperbox_core::contract::source::{Action, Applied, Change, MailSource};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_imap::ImapSource;
 
@@ -782,6 +782,64 @@ async fn the_page_without_the_old_id_names_the_new_mailbox() {
         assert_eq!(shown.len(), 201);
         let (calls, _) = sync_all(&source, Some(cursor), 50).await;
         assert_eq!(calls.concat(), []);
+    }
+}
+
+/// The same for an email that another copy names: that one stays, and its copy in the archive goes
+/// back to the inbox.
+#[tokio::test]
+async fn the_first_page_after_a_move_of_the_other_copies_names_the_new_mailbox() {
+    let world = inbox(QRESYNC, 200).await;
+    {
+        let mut s = world.imap.lock();
+        s.add_mailbox("Copies", &[], 201);
+        for uid in 1..=70 {
+            s.copy("INBOX", uid, "Copies");
+        }
+    }
+    let source = world.source();
+    let (_, cursor) = sync_all(&source, None, 500).await;
+    let actions: Vec<Action> = (1..=200).map(|uid| move_to("Archive", uid)).collect();
+    bulk(&source, &actions).await;
+    let (calls, cursor) = sync_all(&source, Some(cursor), 500).await;
+    let ids: BTreeMap<_, _> = (calls.iter().flat_map(|changes| new_messages(changes)))
+        .map(|mail| (name(&mail.headers), mail.remote_id.clone()))
+        .collect();
+    let back = |add: &str, remove: &str| -> Vec<Action> {
+        let ids = (1..=200).map(|uid| ids[&original(uid)].clone());
+        ids.map(|remote_id| Action::Move {
+            remote_id,
+            add: vec![add.into()],
+            remove: vec![remove.into()],
+        })
+        .collect()
+    };
+    assert_eq!(
+        ids.values().filter(|id| id.starts_with("Copies")).count(),
+        70
+    );
+    // The person changes their mind twice before the sync.
+    for (add, remove) in [
+        ("INBOX", "Archive"),
+        ("Archive", "INBOX"),
+        ("INBOX", "Archive"),
+    ] {
+        bulk(&source, &back(add, remove)).await;
+    }
+    let (calls, _) = sync_all(&source, Some(cursor), 50).await;
+    assert!(calls.len() > 2, "{} pages", calls.len());
+    let told: BTreeMap<_, _> = (calls[0].iter())
+        .filter_map(|change| match change {
+            Change::Folders { remote_id, folders } => Some((
+                remote_id,
+                BTreeSet::from_iter(folders.iter().map(String::as_str)),
+            )),
+            _ => None,
+        })
+        .collect();
+    for uid in 1..=70 {
+        let folders = &told[&ids[&original(uid)]];
+        assert_eq!(folders, &BTreeSet::from(["Copies", "INBOX"]), "{uid}");
     }
 }
 

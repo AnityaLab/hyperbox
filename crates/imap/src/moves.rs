@@ -18,7 +18,7 @@ use crate::cursor::{parse_remote_id, remote_id_of};
 use crate::gmail;
 use crate::limits::SearchForm;
 use crate::marks::{CopyMarks, Members, entry, of_server};
-use crate::session::{Budget, Fetched, Landed, Session, has_code, same_mailbox};
+use crate::session::{Budget, Fetched, Landed, Mailbox, Session, has_code, same_mailbox};
 use crate::sync::{Copies, copies_in, copies_opened};
 use crate::uidset::{UidSet, chunks};
 
@@ -48,8 +48,8 @@ pub(crate) struct Recent {
     alone: HashSet<String>,
     /// Messages that got a copy.
     copied: HashSet<String>,
-    /// Where the own copy of a Message with other copies went, by the id that it had.
-    landed: HashMap<String, String>,
+    /// Where the copies of a Message with several ones went, by the id that each had.
+    landed: Arc<HashMap<String, String>>,
     /// Messages of a move without an end, by the id that they had: the email, and where it went.
     cut: HashMap<String, (Identity, String)>,
 }
@@ -61,13 +61,13 @@ impl Recent {
         if complete {
             self.alone.clear();
             self.copied.clear();
-            self.landed.clear();
+            self.landed = Arc::default();
         }
     }
 
     /// The new ids of the copies that moved since the last complete sync, by the id before.
-    pub(crate) fn landed(&self) -> HashMap<String, String> {
-        self.landed.clone()
+    pub(crate) fn landed(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&self.landed)
     }
 
     pub(crate) fn is_alone(&self, remote_id: &str) -> bool {
@@ -113,6 +113,12 @@ struct Place {
     uid: u32,
 }
 
+impl Place {
+    fn id(&self) -> Option<String> {
+        Some(remote_id_of(&self.path, self.uidvalidity?, self.uid))
+    }
+}
+
 /// A Message of the moves.
 struct Mail<'a> {
     /// Its place in the results.
@@ -141,6 +147,8 @@ struct Mail<'a> {
     unknown: bool,
     /// Where the own copy is after the move.
     moved: Option<Place>,
+    /// The other copies that moved: the id before and after.
+    others: Vec<(String, String)>,
 }
 
 impl Mail<'_> {
@@ -181,7 +189,7 @@ impl Mail<'_> {
             false if self.landed => &self.own,
             false => return None,
         };
-        Some(remote_id_of(&place.path, place.uidvalidity?, place.uid))
+        place.id()
     }
 }
 
@@ -381,11 +389,14 @@ async fn run(
 /// What a later move needs of this one.
 fn remember(copies: &mut CopyMarks, mail: &Mail, result: &Option<Result<Applied>>, ended: bool) {
     let recent = &mut copies.recent;
+    if !mail.others.is_empty() {
+        Arc::make_mut(&mut recent.landed).extend(mail.others.iter().cloned());
+    }
     match result {
         Some(Ok(applied)) => {
             recent.cut.remove(mail.remote_id);
             if let (Applied::Unknown, Some(new)) = (applied, mail.new_id()) {
-                recent.landed.insert(mail.remote_id.to_owned(), new);
+                Arc::make_mut(&mut recent.landed).insert(mail.remote_id.to_owned(), new);
             }
             if let Applied::Renamed(new) = applied {
                 recent.alone.insert(new.clone());
@@ -495,6 +506,7 @@ async fn look<'a>(
             twin: cut.is_some(),
             unknown: false,
             moved: None,
+            others: Vec::new(),
         });
     }
     for (target, lost) in lost {
@@ -521,6 +533,7 @@ async fn look<'a>(
                 twin: true,
                 unknown: false,
                 moved: None,
+                others: Vec::new(),
             });
         }
     }
@@ -955,8 +968,8 @@ impl<'a> Group<'a> {
                 // The own copy is the only one that must be there.
                 let own = step < 3;
                 let mailbox = open_copies(session, &path, uidvalidity).await;
-                let read_only = match mailbox {
-                    Ok(read_only) => read_only,
+                let mailbox = match mailbox {
+                    Ok(mailbox) => mailbox,
                     Err(e) => {
                         let error = match e {
                             e @ Error::NotFound(_) => e,
@@ -975,7 +988,7 @@ impl<'a> Group<'a> {
                 };
                 let source = Source {
                     path: &path,
-                    read_only,
+                    read_only: mailbox.read_only,
                 };
                 let mut done = Done::default();
                 let ended = match what {
@@ -993,6 +1006,10 @@ impl<'a> Group<'a> {
                     let mail = &mut mails[*i];
                     match done.0.remove(uid) {
                         Some(End::Done(place)) if step == 2 => mail.moved = place,
+                        Some(End::Done(Some(place))) if what == Do::Move => {
+                            let old = remote_id_of(&path, mailbox.uidvalidity, *uid);
+                            mail.others.extend(place.id().map(|new| (old, new)));
+                        }
                         Some(End::Done(_)) => {}
                         Some(End::Gone) if own => results[mail.at] = Some(Ok(Applied::Unknown)),
                         Some(End::Gone) => {}
@@ -1131,12 +1148,16 @@ async fn empty_first(
 }
 
 /// Opens the mailbox of copies for a change, and says if the server lets nobody change it.
-async fn open_copies(session: &mut Session, path: &str, uidvalidity: Option<u32>) -> Result<bool> {
+async fn open_copies(
+    session: &mut Session,
+    path: &str,
+    uidvalidity: Option<u32>,
+) -> Result<Mailbox> {
     let mailbox = session.select(path).await.map_err(of_server)?;
     if uidvalidity.is_some_and(|known| known != mailbox.uidvalidity) {
         return Err(not_found());
     }
-    Ok(mailbox.read_only)
+    Ok(mailbox)
 }
 
 /// After a move without a complete COPYUID: the new place of the emails that need one.

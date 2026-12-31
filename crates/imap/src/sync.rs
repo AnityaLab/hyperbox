@@ -1263,9 +1263,13 @@ async fn dated(session: &mut Session, uids: &UidSet) -> Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
+/// More moves of one copy between two syncs are not followed.
+const MOST_HOPS: usize = 8;
+
 /// Where Hyperbox moved the gone copies whose Message has another copy. The page takes them all:
 /// else the other copy names the Message without the new mailbox, and the moved copy comes pages
-/// later as new mail, so the store could not tell that it is the same Message.
+/// later as new mail. Until then the email is in no list of that mailbox, and when the gone copy
+/// named the Message, the store could not tell that it is the same one.
 fn moved_copies(
     state: &State,
     vanished: &BTreeSet<Loc>,
@@ -1274,18 +1278,23 @@ fn moved_copies(
     if landed.is_empty() {
         return HashSet::new();
     }
-    let own = vanished.iter().filter(|&&loc| !state.is_alias(loc));
-    own.filter_map(|&loc| {
-        let (path, uidvalidity, uid) = parse_remote_id(landed.get(&state.remote_id(loc))?)?;
+    let new_place = |&loc: &Loc| {
+        let first = landed
+            .get(&state.remote_id(loc))
+            .or_else(|| landed.get(&state.place_id(loc)))?;
+        // It can have moved again before this sync.
+        let ids = std::iter::successors(Some(first), |id| landed.get(*id));
+        let (path, uidvalidity, uid) = parse_remote_id(ids.take(MOST_HOPS).last()?)?;
         let folder = state.by_path(path)?;
-        let copies = state.aliases_of(loc);
+        let mut copies = state.aliases_of(loc);
+        copies.push(state.canonical(loc));
         let stays = copies.iter().any(|copy| !vanished.contains(copy));
         (stays && folder.uidvalidity == uidvalidity).then_some(Loc {
             folder: folder.id,
             uid,
         })
-    })
-    .collect()
+    };
+    vanished.iter().filter_map(new_place).collect()
 }
 
 /// The candidates among `locs`, as (scan, candidate) pairs, without the mailboxes in `unread`.
