@@ -370,15 +370,18 @@ pub(crate) async fn recheck(
     ])
 }
 
-/// All Mail is implicit. Gmail archives by removing the inbox label.
+/// Puts many messages in the `add` mailboxes and takes them out of the `remove` ones. All Mail is
+/// implicit: Gmail archives by removing the inbox label. Each of `ids` comes with its place in
+/// `results`. An error ends it for every message without a result.
 pub(crate) async fn move_labels(
     session: &mut Session,
-    id: u64,
+    ids: Vec<(u64, usize)>,
     add: &[String],
     remove: &[String],
+    results: &mut [Option<Result<Applied>>],
 ) -> Result<()> {
     let folders = session.gmail_folders().await?;
-    let labels = |paths: &[String], skip: &[String]| -> Result<Vec<String>> {
+    let labels = |change, paths: &[String], skip: &[String]| -> Result<Option<Stores>> {
         let mut labels = Vec::new();
         for path in paths.iter().filter(|p| !skip.contains(p)) {
             let folder = folders
@@ -393,19 +396,39 @@ pub(crate) async fn move_labels(
                 labels.push(label.to_owned());
             }
         }
-        Ok(labels)
-    };
-    let adding = labels(add, remove)?;
-    let removing = labels(remove, add)?;
-    for (change, names) in [("+X-GM-LABELS", adding), ("-X-GM-LABELS", removing)] {
-        if names.is_empty() {
-            continue;
+        if labels.is_empty() {
+            return Ok(None);
         }
-        // Moving to Trash or Spam can remove the UID from the selected mailbox.
-        let (_, uid) = locate(session, id, true)
-            .await?
-            .ok_or_else(|| Error::NotFound("The Gmail message is gone".into()))?;
-        session.store_labels(uid, change, &names).await?;
+        let stores = Stores::of_labels(change, &labels);
+        let stores = stores.ok_or_else(|| Error::Rejected("Invalid Gmail label name".into()))?;
+        Ok(Some(stores))
+    };
+    let changes = labels("+X-GM-LABELS", add, remove)
+        .and_then(|adding| Ok([adding, labels("-X-GM-LABELS", remove, add)?]));
+    let fill = |result: Result<Applied>, results: &mut [Option<Result<Applied>>]| {
+        for (_, at) in &ids {
+            results[*at] = Some(result.clone());
+        }
+    };
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err(e) => {
+            fill(Err(e), results);
+            return Ok(());
+        }
+    };
+    fill(Ok(Applied::Unchanged), results);
+    for stores in changes.iter().flatten() {
+        // Each change finds the messages again: moving to Trash or Spam can remove the UID from
+        // the selected mailbox.
+        let left = ids.iter().copied();
+        let left: Vec<_> = left
+            .filter(|(_, at)| results[*at] == Some(Ok(Applied::Unchanged)))
+            .collect();
+        for (_, at) in &left {
+            results[*at] = None;
+        }
+        mark(session, left, stores, results).await?;
     }
     Ok(())
 }

@@ -2177,11 +2177,13 @@ pub(crate) async fn copies_selected(
     session: &mut Session,
     ids: &[&str],
 ) -> Result<Option<Vec<Copy>>> {
-    let ids: Vec<&str> = ids
+    let mut ids: Vec<&str> = ids
         .iter()
         .copied()
         .filter(|id| is_searchable_message_id(id))
         .collect();
+    ids.sort_unstable();
+    ids.dedup();
     if ids.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -2232,7 +2234,8 @@ pub(crate) async fn copies_selected(
         .filter_map(|fetched| {
             // The search matches substrings; the header must match exactly.
             let message_id = fetched.header.as_deref().and_then(headers::message_id)?;
-            ids.contains(&message_id.as_str()).then_some(Copy {
+            ids.binary_search(&message_id.as_str()).ok()?;
+            Some(Copy {
                 uid: fetched.uid,
                 message_id,
                 marked: fetched.marked,

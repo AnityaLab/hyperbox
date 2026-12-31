@@ -130,8 +130,15 @@ pub struct Server {
     /// Mailboxes that open and refuse each command that has the text in it, with the answer
     /// (the mail files cannot be read).
     pub refused_mail: Vec<(String, String, String)>,
-    /// UIDs, and the answer to each UID STORE with one of them in its set.
+    /// UIDs, and the answer to each UID STORE, UID COPY and UID MOVE with one of them in its set.
     pub refused_uids: Vec<(u32, String)>,
+    /// A refused UID MOVE moves the emails before the refused one first (RFC 6851 allows it).
+    pub partial_moves: bool,
+    /// What UID COPY and UID MOVE answer in place of their COPYUID code.
+    pub copyuid: Option<String>,
+    /// `(command, bytes)`: the next command that starts with `command` runs, and the connection
+    /// closes after so many bytes of its answer.
+    pub cuts: Vec<(String, usize)>,
     /// Mailboxes that SELECT opens only to read.
     pub read_only: Vec<String>,
 }
@@ -242,6 +249,10 @@ impl Server {
         self.failures.push((command.into(), skip, answer.into()));
     }
 
+    pub fn cut_next(&mut self, command: &str, bytes: usize) {
+        self.cuts.push((command.into(), bytes));
+    }
+
     /// The mailbox stays in the list and does not open, until [`Server::open_again`].
     pub fn refuse(&mut self, path: &str, answer: &str) {
         self.refused.push((path.into(), answer.into()));
@@ -326,6 +337,9 @@ impl FakeImap {
             refused: Vec::new(),
             refused_mail: Vec::new(),
             refused_uids: Vec::new(),
+            partial_moves: false,
+            copyuid: None,
+            cuts: Vec::new(),
             read_only: Vec::new(),
             stale_status: Vec::new(),
             alpn: Vec::new(),
@@ -571,7 +585,16 @@ where
             (Next::StartTls, Some(injected)) => format!("{out}{injected}"),
             _ => out,
         };
-        server.lock().unwrap().sent += out.len();
+        let cut = {
+            let mut server = server.lock().unwrap();
+            server.sent += out.len();
+            let cut = (server.cuts.iter()).position(|(command, _)| logged.starts_with(command));
+            cut.map(|i| server.cuts.remove(i).1)
+        };
+        if let Some(bytes) = cut {
+            write(&mut io, &out[..bytes.min(out.len())]).await;
+            return None;
+        }
         write(&mut io, &out).await;
         match next {
             Next::Continue => {}
@@ -916,6 +939,19 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                     .filter(|m| holds(&set, m.uid))
                     .map(|m| m.uid)
                     .collect();
+                let refused = server.refused_uids.iter();
+                let refused = refused.filter(|(uid, _)| holds(&set, *uid));
+                if let Some((first, answer)) = refused.min_by_key(|(uid, _)| *uid).cloned() {
+                    if command == "UID MOVE" && server.partial_moves {
+                        let before: Vec<u32> = uids.into_iter().filter(|&u| u < first).collect();
+                        for &uid in &before {
+                            server.copy(&path, uid, &target);
+                        }
+                        out += &expunge(server, conn, &path, &before);
+                    }
+                    out += &format!("{tag} {answer}\r\n");
+                    return (out, Next::Continue);
+                }
                 let mut new = Vec::new();
                 for &uid in &uids {
                     let copy = server.copy(&path, uid, &target);
@@ -934,6 +970,7 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                     let validity = server.mailbox(&target).uidvalidity;
                     format!("[COPYUID {validity} {} {}]", list(&uids), list(&new))
                 });
+                let copyuid = server.copyuid.clone().or(copyuid);
                 if command == "UID MOVE" {
                     if let Some(code) = &copyuid {
                         out += &format!("* OK {code} moved\r\n");
