@@ -1056,7 +1056,7 @@ impl<'a> Group<'a> {
 }
 
 /// The items that pass, in their first order, without repeats.
-fn unique<'a>(items: &'a [String], pass: impl Fn(&String) -> bool) -> Vec<&'a str> {
+fn unique(items: &[String], pass: impl Fn(&String) -> bool) -> Vec<&str> {
     let mut seen = HashSet::new();
     let items = items.iter().filter(|item| pass(item) && seen.insert(*item));
     items.map(String::as_str).collect()
@@ -1215,8 +1215,11 @@ enum Do {
     Delete,
 }
 
-/// The emails of each command of a step: what, the target, and the mailbox of the copies.
-struct Steps(Vec<((Do, String, String, Option<u32>), Members)>);
+/// What to do, the target, and the mailbox of the copies with its UIDVALIDITY.
+type Step = (Do, String, String, Option<u32>);
+
+/// The emails of each command of a step.
+struct Steps(Vec<(Step, Members)>);
 
 impl Steps {
     const fn new() -> Self {
