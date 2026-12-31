@@ -1,5 +1,6 @@
 import QtQml
 import Hyperbox
+import Hyperbox.Ui
 
 // The toasts of a thread that got a folder or left one (board Folders, states add-done and
 // remove-done).

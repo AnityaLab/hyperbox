@@ -487,7 +487,7 @@ mod tests {
                 MessageBody::default(),
             ),
         ];
-        assert_eq!(chips_of(&thread, &account(), &folders), ["Inbox-", "Travel-"]);
+        assert_eq!(chips_of(&thread, &account(), &folders), ["Inbox", "Travel"]);
     }
 
     /// Each chip as its path, with "!" when the server keeps the thread in it and "-" when the

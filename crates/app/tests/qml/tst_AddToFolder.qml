@@ -41,6 +41,12 @@ Item {
         check(!!item, "a control to click")
         if (item) events.mouseClick(item, item.width / 2, item.height / 2, button, Qt.NoModifier, -1)
     }
+    // With the keys: a second click at one place is not for the folder that moved there.
+    function press(button) {
+        check(!!button, "a button to press")
+        button?.forceActiveFocus(Qt.TabFocusReason)
+        events.keyClick(Qt.Key_Space, Qt.NoModifier, -1)
+    }
     function key(k) {
         view.forceActiveFocus()
         events.keyClick(k, Qt.NoModifier, -1)
@@ -97,7 +103,7 @@ Item {
         steps: [
             { what: "the Unified Inbox with three accounts", until: () => shell.nav.accounts.length === 3 && shell.threads.threadCount === 16, then: () => {
                 // The first thread of two accounts.
-                const other = test.listed().find(t => test.row(t)?.model.tone !== test.row(test.listed()[0])?.model.tone)
+                const other = test.listed().find(t => test.row(t).account !== test.row(test.listed()[0]).account)
                 shell.threads.toggleChecked(0)
                 shell.threads.toggleChecked(shell.threads.rowOf(other))
             } },
@@ -144,7 +150,7 @@ Item {
             { what: "three threads", until: () => shell.threads.checkedCount === 3, then: () => test.click(test.row(test.all[0]), Qt.RightButton) },
             { what: "the menu of a selection", until: () => test.item("add") !== null, then: () => test.click(test.item("add")) },
             { what: "Add to for three", until: () => test.picking(), then: () => {
-                same(actions.picker.items.filter(i => i.current).map(i => i.label), ["Inbox"], "only the folder that has all three")
+                same(actions.picker.items.filter(i => i.current).map(i => i.label), [], "Legal has one of them, and a sent answer is not in the Inbox")
                 test.pick("legal")
             } },
             { what: "two of three changed", until: () => test.said("Added 2 threads to Legal"), then: () => {
@@ -173,7 +179,7 @@ Item {
                 test.trips = test.listed()
                 test.click(test.row(test.trips[1]))
             } },
-            { what: "the second trip", until: () => test.current(test.trips[1]) && test.remover("Travel") !== null, then: () => test.click(test.remover("Travel")) },
+            { what: "the second trip", until: () => test.current(test.trips[1]) && test.remover("Travel") !== null, then: () => test.press(test.remover("Travel")) },
             { what: "it left", until: () => test.said("Removed 1 thread from Travel") && shell.threads.threadCount === 2, then: () => {
                 check(test.current(test.trips[1]), "and is open")
                 shell.next()
@@ -182,11 +188,15 @@ Item {
             { what: "Undo", until: () => test.only(test.trips), then: () => shell.go(test.gmail.id, "inbox") },
 
             // The Inbox: as an archive.
-            { what: "the Inbox", until: () => test.inbox(test.gmail) && test.only(test.all), then: () => test.click(test.row(test.plain)) },
-            { what: "a thread of the Inbox", until: () => test.current(test.plain) && test.has(["Inbox", "Legal"]), then: () => test.click(test.remover("Inbox")) },
+            { what: "the Inbox", until: () => test.inbox(test.gmail) && test.only(test.all) && test.current(shell.threads.threadId(shell.listPane.currentIndex)), then: () => {
+                // Not a click: it would be a double click, at the place of the last one.
+                shell.listPane.currentIndex = shell.threads.rowOf(test.plain)
+            } },
+            { what: "a thread of the Inbox", until: () => test.current(test.plain) && test.has(["Inbox", "Legal"]), then: () => test.press(test.remover("Inbox")) },
             { what: "it left the Inbox", until: () => test.said("Removed 1 thread from Inbox") && shell.threads.rowOf(test.plain) < 0 && test.has(["Legal"]), then: () => {
                 check(test.current(test.plain), "and is open")
-                test.click(test.remover("Legal"))
+                check(test.remover("Legal").activeFocus, "the next button has the focus")
+                events.keyClick(Qt.Key_Space, Qt.NoModifier, -1)
             } },
             { what: "and Legal", until: () => test.said("Removed 1 thread from Inbox and Legal") && test.has([]), then: () => {
                 check(test.named("addFolder").length === 1, "+ stays")
@@ -194,8 +204,24 @@ Item {
             } },
             { what: "one Undo brings both back", until: () => test.only(test.all) && test.has(["Inbox", "Legal"]), then: () => {
                 shell.toast.dismiss()
-                shell.go(test.work.id, "inbox")
+                shell.openCommandPalette("sidebar")
             } },
+
+            // The command palette, and a server that refuses.
+            { what: "the palette", until: () => shell.commandCenter.commandPalette.opened, then: () => test.pick("add to folder") },
+            { what: "it opens the picker", until: () => test.picking(), then: () => test.pick("receipts") },
+            { what: "it is in Receipts", until: () => !shell.commandCenter.commandPalette.visible && test.said("Added 1 thread to Receipts") && test.has(["Inbox", "Legal", "Receipts"]), then: () => test.pressZ() },
+            { what: "Undo", until: () => test.has(["Inbox", "Legal"]), then: () => {
+                shell.toast.dismiss()
+                MailService.filingRefused(JSON.stringify({ threads: [test.plain], account: test.gmail.id,
+                    folder: test.idOf(test.gmail, "Label_3"), name: "Receipts", added: true, provider: "Gmail" }))
+            } },
+            { what: "it says who refused", until: () => test.said("Gmail did not add 1 thread to Receipts"), then: () => {
+                check(shell.toast.action === "Try again" && shell.toast.error, "an error, with the next step: " + shell.toast.action)
+                test.click(test.every(shell.toast.contentItem, c => c.text === "Try again")[0])
+            } },
+            { what: "Try again", until: () => test.said("Added 1 thread to Receipts"), then: () => test.pressZ() },
+            { what: "and Undo", until: () => test.has(["Inbox", "Legal"]), then: () => shell.go(test.work.id, "inbox") },
 
             // A thread in nested folders, and the list of +N.
             { what: "Work's Inbox", until: () => test.inbox(test.work), then: () => {

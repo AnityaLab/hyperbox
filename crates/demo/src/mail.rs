@@ -36,8 +36,6 @@ pub const DRAFTS: &str = "DRAFT";
 pub const TRASH: &str = "TRASH";
 pub const STARRED: &str = "STARRED";
 pub const TRAVEL: &str = "Label_1";
-/// A thread of the third Account that is in the Inbox and in three nested Folders.
-const FILED: (&str, [&str; 3]) = ("Re: Hyperbox name", ["Label_3", "Label_5", "Label_6"]);
 
 /// One Message as the demo server keeps it.
 #[derive(Clone)]
@@ -666,6 +664,9 @@ fn approved_reader(demo: &Demo, owner: &str, date: Timestamp) -> Vec<Letter> {
         },
     ]
 }
+
+/// A thread of the third Account that is in the Inbox and in three nested Folders.
+const FILED: (&str, [&str; 3]) = ("Re: Hyperbox name", ["Label_3", "Label_5", "Label_6"]);
 
 /// Builds a thread's Messages, oldest first: replies name the earlier ones, the newest of an
 /// unread row is not seen, and thread 1 is in Travel too.
