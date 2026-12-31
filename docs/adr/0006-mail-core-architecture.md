@@ -346,7 +346,7 @@ The worker records that it is about to submit a message before calling the provi
 
 Each account has an Outbox lane, a task beside the mail loop (`crates/sync/src/outbox_lane.rs`). It sends one message at a time, the oldest first, and it is the only sender. It takes no lock of the mail loop, so a send waits for no sync page, no queued change and no draft. Each of the two has its own back-off:
 
-- A send that fails does not change the state of the account. When the network is down, the lane asks the mail loop to look once, and that loop shows the account offline. When the mail works again after a failure, the lane tries at once.
+- A send that fails shows the account as offline until a send works, also while the mail still syncs: the person sees that the message waits. The lane also asks the mail loop to look once, because the network can be down for both. When the mail works again after a failure, the lane tries at once.
 - A refused sign-in of a send shows the account as "sign in needed", also while the mail still syncs. The message stays queued, and only the person's next step (a new sign-in, "check now", a change in the Outbox) or a mail server that answers again starts a new try.
 - The Sent copy, the answered flag and the end of the draft are jobs of the mail loop. The send queues them in one transaction and wakes that loop.
 - A scheduled message that waits for a sync asks the mail loop for one. The end of that sync wakes the lane.

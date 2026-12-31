@@ -939,7 +939,7 @@ impl Engine {
     pub fn wake(&self, account: AccountId) {
         if let Some(r) = self.loops().running.get(&account) {
             r.worker.source.refresh();
-            r.worker.report_send_refused(false);
+            r.worker.forget_refused_send();
             r.worker.signals.wake.notify_one();
             r.worker.signals.outbox.notify_one();
             r.worker.signals.calendar_wake.notify_one();

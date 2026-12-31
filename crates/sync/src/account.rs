@@ -128,9 +128,9 @@ impl Signals {
 #[derive(Default)]
 pub(crate) struct Reported {
     mail: Option<AccountState>,
-    /// The server refused the sign-in of a send: the person must sign in, also while the mail
+    /// Why the Outbox does not leave: `Offline`, `SignInNeeded` or `Failed`, also while the mail
     /// still syncs.
-    send_refused: bool,
+    send: Option<AccountState>,
     shown: Option<AccountState>,
 }
 
@@ -502,20 +502,31 @@ impl Worker {
         self.show(&mut reported);
     }
 
-    /// Whether the server refuses the sign-in of the sends.
-    pub(crate) fn report_send_refused(&self, refused: bool) {
+    /// Why the Outbox does not leave; `None` when it does.
+    pub(crate) fn report_send(&self, stopped: Option<AccountState>) {
         let mut reported = self.lock_reported();
-        reported.send_refused = refused;
+        reported.send = stopped;
+        self.show(&mut reported);
+    }
+
+    /// The person may have signed in: a refused sign-in of a send no longer shows. An Outbox
+    /// that is offline stays so until a send works.
+    pub(crate) fn forget_refused_send(&self) {
+        let mut reported = self.lock_reported();
+        reported.send.take_if(|s| *s == AccountState::SignInNeeded);
         self.show(&mut reported);
     }
 
     /// Tells the app the Account's state when it changed.
     fn show(&self, reported: &mut Reported) {
-        let state = match &reported.mail {
-            Some(blocked @ AccountState::Blocked { .. }) => Some(blocked.clone()),
-            _ if reported.send_refused => Some(AccountState::SignInNeeded),
-            mail => mail.clone(),
-        };
+        // What the person must do comes first, then what the mail says when it does not work.
+        let state = match (&reported.mail, &reported.send) {
+            (mail @ Some(AccountState::Blocked { .. }), _) => mail,
+            (_, send @ Some(AccountState::SignInNeeded)) => send,
+            (None | Some(AccountState::Idle | AccountState::Syncing), send @ Some(_)) => send,
+            (mail, _) => mail,
+        }
+        .clone();
         if reported.shown == state {
             return;
         }
@@ -530,7 +541,7 @@ impl Worker {
                     state,
                 });
             }
-            // A send was refused before the first report of the mail loop.
+            // A send failed before the first report of the mail loop.
             None => drop(states.remove(&self.account)),
         }
     }

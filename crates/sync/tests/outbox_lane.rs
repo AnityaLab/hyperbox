@@ -186,13 +186,15 @@ async fn a_sync_that_fails_does_not_hold_a_send() {
     }
 }
 
+/// The person sees why the Message still waits, with no flicker while the mail syncs.
 #[tokio::test(start_paused = true)]
-async fn a_send_that_fails_does_not_hold_the_mail() {
+async fn a_send_that_fails_shows_it_and_does_not_hold_the_mail() {
     let (mut t, submit) = two_servers().await;
-    submit.script().down = Some(Error::Server {
+    let later = Error::Server {
         message: "451 try again later".into(),
         retry_after: Some(3000),
-    });
+    };
+    submit.script().down = Some(later.clone());
     let id = send_now(&t, "Boarding pass").await;
     run_for(1).await;
     assert_eq!(submit.calls("send").len(), 1);
@@ -202,16 +204,23 @@ async fn a_send_that_fails_does_not_hold_the_mail() {
     run_for(10 * DEFAULT_POLL.as_secs() + 1).await;
     assert_eq!(t.fake.calls("sync").len(), syncs + 10, "each poll on time");
     assert_eq!(t.find(5).await.1.subject, "Gate change 5");
-    assert_eq!(t.engine.account_state(t.account), Some(AccountState::Idle));
-    assert!(
-        (accounts(&t.events()).iter())
-            .all(|s| matches!(s, AccountState::Idle | AccountState::Syncing))
+    assert_eq!(
+        t.engine.account_state(t.account),
+        Some(AccountState::Offline(later))
     );
+    assert_eq!(accounts(&t.events()), []);
     let waiting = t.engine.outbox().await.unwrap();
     assert_eq!(
         (waiting[0].id, &waiting[0].state),
         (id, &OutboxState::Queued)
     );
+
+    // "Check now": the try that works ends it.
+    submit.script().down = None;
+    t.engine.wake(t.account);
+    run_for(1).await;
+    assert_eq!(subjects(&submit), ["Boarding pass"]);
+    assert_eq!(t.engine.account_state(t.account), Some(AccountState::Idle));
 }
 
 /// A send finds the network down before the next poll does: the mail looks at once, so the
