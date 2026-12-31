@@ -939,11 +939,12 @@ AppFrame {
         if (rememberMailbox && !mailboxChosen) Qt.callLater(restoreMailbox)
     }
     // The row that the sidebar has now for a folder: its name can be new, and a folder that comes
-    // back to the server's list has a new id. Null for a folder that is gone; an account that has
-    // no rows yet keeps the last one.
+    // back to the server's list has a new id. Null for a folder that is gone; an account whose
+    // folder list is not known keeps the last one.
     function rowNow(account, row) {
-        const rows = nav.accounts.find(a => a.id === account)?.rows ?? []
-        if (!rows.length) return row
+        const owner = nav.accounts.find(a => a.id === account)
+        if (!owner?.listed) return row
+        const rows = owner.rows
         return rows.find(r => r.id === row.id) ?? rows.find(r => r.remoteId && r.remoteId === row.remoteId) ?? null
     }
     // The folder on screen was deleted on another device: the Inbox of what the rail names.

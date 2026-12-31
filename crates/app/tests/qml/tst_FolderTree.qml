@@ -6,7 +6,7 @@ import Hyperbox.Ui
 import "../../../ui/tests/support"
 
 // Run by crates/app/tests/qml.rs. The folder tree in the app: the open folders are the same after a
-// restart, by the folder's id; a folder that the command palette opens shows its row; G then F goes
+// restart, by the folder's id, and after a time without the account's folder list; a folder that the command palette opens shows its row; G then F goes
 // to the folders at each window width; and in a narrow window a folder opens its list and leaves the
 // tree as it was. tst_SidebarTree.qml has each click and key of the panel itself.
 Item {
@@ -18,10 +18,12 @@ Item {
 
     // Changes to the store's rows of Work, by the server's id: { label } or null for no row.
     property var changes: ({})
+    // The store has no folder list of Work: only the mailboxes are left.
+    property bool unlisted: false
     readonly property var stored: JSON.parse(boxes.json)
     readonly property var work: stored.accounts.find(a => a.name === "Work") ?? null
     readonly property var nav: Object.assign({}, stored, { accounts: stored.accounts.map(a => a !== work ? a : Object.assign({}, a, {
-        rows: a.rows.filter(r => changes[r.remoteId] !== null).map(r => Object.assign({}, r, changes[r.remoteId])) })) })
+        listed: !unlisted, rows: a.rows.filter(r => !unlisted || r.key !== "").filter(r => changes[r.remoteId] !== null).map(r => Object.assign({}, r, changes[r.remoteId])) })) })
     function idOf(remoteId) { return work?.rows.find(r => r.remoteId === remoteId)?.id ?? -1 }
     readonly property real clients: idOf("Label_2")
     readonly property real north: idOf("Label_3")
@@ -97,6 +99,14 @@ Item {
             } },
             { what: "two open branches", until: () => calm() && names() === "Clients North Invoices Projects Website Travel", then: () => {
                 is(shell.mailboxTitle, "Clients", "the list of a folder without mail does not open")
+                test.unlisted = true
+            } },
+            { what: "no folder list", until: () => calm() && names() === "", then: () => {
+                is(shell.folderId, test.clients, "the open folder stays")
+                test.unlisted = false
+            } },
+            { what: "the list comes back with the same open branches", until: () => calm() && names() === "Clients North Invoices Projects Website Travel", then: () => {
+                is(current(), "Clients", "the open folder")
                 workspace.active = false
             } },
             { what: "the app is closed", until: () => shell === null, then: () => {

@@ -67,7 +67,8 @@ QtObject {
             around.push(key)
         setBranches(account, around.filter(key => !openFolders[account]?.[key]), true)
     }
-    // Drops the folders and the accounts that are gone. An account without rows is not read yet.
+    // Drops the folders and the accounts that are gone. The rows of an account
+    // whose folder list is not known are only its mailboxes, so it keeps every key.
     function forgetGone() {
         if (!nav.accounts.length) return
         const saved = JSON.parse(branches.open)
@@ -76,7 +77,7 @@ QtObject {
             const keys = saved[markKey(a)]
             if (!keys) continue
             const rows = new Set((a.rows ?? []).map(rowKey))
-            kept[markKey(a)] = rows.size ? keys.filter(key => rows.has(key)) : keys
+            kept[markKey(a)] = a.listed ? keys.filter(key => rows.has(key)) : keys
         }
         const text = JSON.stringify(kept)
         if (text !== branches.open) branches.open = text
