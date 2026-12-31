@@ -902,6 +902,55 @@ async fn history_becomes_changes() {
     assert!(!last.more);
 }
 
+/// Another app deletes mail from the Inbox, from the Trash where Hyperbox moved it a moment ago,
+/// and then all of the Trash: Gmail names each one in its history.
+#[tokio::test]
+async fn mail_that_another_app_deletes_goes() {
+    let (server, gmail) = fake_gmail().await;
+    let message = |id: &str| json!({"message": {"id": id, "threadId": id}});
+    let trashed = json!({"message": {"id": "moved", "threadId": "moved", "labelIds": ["TRASH"]},
+                         "labelIds": ["TRASH"]});
+    let emptied: Vec<Value> = (0..3000)
+        .map(|i| json!({"messagesDeleted": [message(&format!("old{i}"))]}))
+        .collect();
+    let answers = [
+        (
+            "1000",
+            "1003",
+            json!([
+                {"id": "1001", "messagesDeleted": [message("inbox")]},
+                {"id": "1002", "labelsAdded": [trashed]},
+                {"id": "1003", "messagesDeleted": [message("moved")]},
+            ]),
+        ),
+        ("1003", "9000", json!(emptied)),
+    ];
+    for (from, to, history) in answers {
+        get("history")
+            .and(query_param("startHistoryId", from))
+            .respond_with(ok(json!({"history": history, "historyId": to})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let deleted = |changes: Vec<Change>| -> Vec<String> {
+        let ids = changes.into_iter().map(|change| match change {
+            Change::Deleted { remote_id } => remote_id,
+            other => panic!("{other:?}"),
+        });
+        ids.collect()
+    };
+
+    let page = gmail
+        .sync(Some(&cursor("history:1000")), 100)
+        .await
+        .unwrap();
+    assert_eq!(deleted(page.changes), ["inbox", "moved"]);
+    let page = gmail.sync(Some(&page.cursor), 100).await.unwrap();
+    assert_eq!(deleted(page.changes).len(), 3000);
+    assert_eq!(page.cursor, cursor("history:9000"));
+}
+
 #[tokio::test]
 async fn too_old_history_is_an_expired_cursor() {
     let (server, gmail) = fake_gmail().await;

@@ -460,7 +460,7 @@ pub(crate) async fn run(
     }
     let mut seen = BTreeSet::new();
     let mut summaries: Vec<_> = run
-        .into_changes(session, &state)
+        .into_changes(session, &mut state)
         .await?
         .into_iter()
         .filter_map(|c| {

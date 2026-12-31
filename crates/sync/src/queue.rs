@@ -315,6 +315,7 @@ impl Queue {
         // opens the file.
         tx.execute_batch(crate::sent_bodies::SCHEMA).db()?;
         tx.execute_batch(crate::sent_elsewhere::SCHEMA).db()?;
+        tx.execute_batch(crate::leftovers::SCHEMA).db()?;
         tx.execute(
             "UPDATE outbox SET state = 'failed', error = ?, submitting = 0 WHERE state = 'sending' AND submitting",
             [Error::SendUnconfirmed.to_string()],
@@ -954,6 +955,7 @@ impl Queue {
             "actions",
             "seen",
             "full_sync",
+            "leftovers_checked",
             "older",
             "draft_imports",
             "draft_retirements",

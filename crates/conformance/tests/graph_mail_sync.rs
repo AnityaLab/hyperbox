@@ -10,7 +10,9 @@ use hyperbox_conformance::graph_mail::{
 };
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::FolderRole;
-use hyperbox_core::contract::source::{Change, Changes, MailSource, RemoteSummary, SyncCursor};
+use hyperbox_core::contract::source::{
+    Action, Change, Changes, MailSource, RemoteSummary, SyncCursor,
+};
 use hyperbox_graph::{GraphMail, MailboxLimit};
 use serde_json::json;
 
@@ -256,6 +258,41 @@ async fn second_sync_from_the_delta_links_gives_adds_changes_moves_and_deletes()
     // Nothing changed: one delta page per folder and no message.
     let (changes, _) = drain(&mail, Some(&cursor), 10).await;
     assert!(changes.is_empty(), "{changes:?}");
+}
+
+/// Another app deletes mail from the Inbox, from the Trash where Hyperbox moved it a moment ago,
+/// and then all of the Trash.
+#[tokio::test]
+async fn mail_that_another_app_deletes_goes() {
+    let fake = FakeGraphMail::start().await;
+    seed(&fake, INBOX, "in", 4);
+    let old = seed(&fake, TRASH, "old", 20);
+    let mail = source(&fake);
+    let (changes, cursor) = drain(&mail, None, 10).await;
+    assert_eq!(ids(&changes).len(), 24);
+    let deleted = |changes: &[Change]| -> BTreeSet<String> {
+        let gone = changes.iter().filter_map(|c| match c {
+            Change::Deleted { remote_id } => Some(remote_id.clone()),
+            _ => None,
+        });
+        gone.collect()
+    };
+
+    fake.delete("in00");
+    for remote_id in ["in01", "in02"] {
+        let remote_id = remote_id.into();
+        mail.apply(&Action::Trash { remote_id }).await.unwrap();
+    }
+    fake.delete("in01");
+    let (changes, cursor) = drain(&mail, Some(&cursor), 10).await;
+    assert_eq!(deleted(&changes), set(&["in00", "in01"]));
+
+    fake.delete("in02");
+    old.iter().for_each(|id| fake.delete(id));
+    let (changes, _) = drain(&mail, Some(&cursor), 10).await;
+    let mut emptied: BTreeSet<String> = old.into_iter().collect();
+    emptied.insert("in02".into());
+    assert_eq!(deleted(&changes), emptied);
 }
 
 #[tokio::test]

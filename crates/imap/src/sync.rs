@@ -18,6 +18,8 @@
 //!    `remote_id` until the mailbox opens.
 //!    When that promoted copy is merged into an older Message on the same page, it is not
 //!    announced again: announcing it would put the deleted row back.
+//!    A UID that came and went between two syncs is `Deleted` too: a move can have given it
+//!    to a Message.
 //! 4. The newest waiting messages across all mailboxes (by INTERNALDATE) are fetched: at most
 //!    `limit` sets of headers, flags, sizes and dates. A mailbox that refuses them keeps its
 //!    marks, is named in [`Changes::unopened`] too, and leaves its places to the others.
@@ -87,6 +89,9 @@ const ID_FAIL_RESERVE: usize = 1;
 /// seconds: a server can answer STATUS from a stale cache, and a flag changed elsewhere
 /// shows in no STATUS item.
 const FULL_CHECK_SECS: u64 = 15 * 60;
+/// The UIDs given out since the last sync that are checked for one that is gone, per mailbox. A
+/// sync comes soon after a move, so its UID is one of the first; UIDNEXT can jump by any number.
+const MOST_GIVEN: u32 = 20_000;
 /// For each Message whose own copy is in a mailbox that this sync did not read, the id of a copy
 /// that can be read (see [`State::closed_copies`]).
 pub(crate) type ClosedCopies = HashMap<String, Option<String>>;
@@ -324,6 +329,7 @@ async fn run_sync(
 
     // This page returns the structural changes, including ones search had stashed.
     state.clear_pending();
+    let changes = run.into_changes(session, &mut state).await?;
     let cursor = state.encode();
     if more && since == Some(&cursor) {
         return Err(Error::Server {
@@ -333,7 +339,7 @@ async fn run_sync(
     }
     let copies = state.closed_copies(&unopened);
     let changes = Changes {
-        changes: run.into_changes(session, &state).await?,
+        changes,
         cursor,
         more,
         unopened,
@@ -483,6 +489,7 @@ pub(crate) async fn folder_page(
         } else if state.is_known(loc) {
             if let Some(flags) = fetched.flags {
                 state.set_flags(loc, flags);
+                state.set_marked(loc, fetched.marked);
             }
             // A full header, not the flag-only refresh, can be the first time this copy's
             // Message-ID is known. Merge a temporary duplicate into the older Message.
@@ -511,7 +518,7 @@ pub(crate) async fn folder_page(
         serde_json::to_string(&(path, mailbox.uidvalidity, high))
             .expect("a mailbox page is plain data"),
     );
-    changes.extend(run.into_changes(session, &state).await?);
+    changes.extend(run.into_changes(session, &mut state).await?);
     state.clear_pending();
     Ok((
         Changes {
@@ -646,6 +653,7 @@ async fn refresh_cached_head(
             if loc == canonical {
                 run.flagged.insert(canonical);
             }
+            state.set_marked(loc, fetched.marked);
         }
         state.set_flags(loc, flags);
         reused.insert(loc);
@@ -689,7 +697,7 @@ impl Run {
         }));
     }
 
-    async fn into_changes(self, session: &mut Session, state: &State) -> Result<Vec<Change>> {
+    async fn into_changes(self, session: &mut Session, state: &mut State) -> Result<Vec<Change>> {
         let gmail_folders = if session.gmail() {
             session.gmail_folders().await?.to_vec()
         } else {
@@ -770,7 +778,15 @@ impl Run {
         }
         // A vanished UID may only mean Gmail removed one label. Confirm the account-wide
         // message before removing its row (and its cached body) from the store.
-        for id in gone {
+        // One look finds all messages that are gone for good.
+        let missing = match gone.len() {
+            0 | 1 => BTreeSet::new(),
+            _ => gmail::missing(session, &gone).await?.unwrap_or_default(),
+        };
+        changes.extend(missing.iter().map(|&id| Change::Deleted {
+            remote_id: gmail::remote_id(id),
+        }));
+        for id in gone.difference(&missing).copied() {
             changes.extend(gmail::recheck(session, id, Some(state)).await?);
         }
         Ok(changes)
@@ -809,7 +825,11 @@ struct Found {
     folder: Option<u32>,
     below: u32,
     vanished: BTreeSet<u32>,
+    /// UIDs given out since the last sync that are gone already.
+    given_gone: Vec<u32>,
     flags: Vec<(u32, Flags)>,
+    /// Known copies that got or lost `\Deleted`.
+    marks: Vec<(u32, bool)>,
     /// Its `id` counts after [`Self::apply`].
     scan: Scan,
 }
@@ -835,11 +855,18 @@ impl Found {
         state.folder_mut(id).expect("known or added above").below = self.below;
         let loc = |uid| Loc { folder: id, uid };
         run.vanished.extend(self.vanished.into_iter().map(loc));
+        let given_gone = self.given_gone.into_iter();
+        run.deleted
+            .extend(given_gone.map(|uid| state.remote_id(loc(uid))));
         for (uid, flags) in self.flags {
             state.set_flags(loc(uid), flags);
             if !state.is_alias(loc(uid)) {
                 run.flagged.insert(loc(uid));
             }
+        }
+        for (uid, marked) in self.marks {
+            state.set_marked(loc(uid), marked);
+            run.moved.insert(state.canonical(loc(uid)));
         }
         Scan { id, ..self.scan }
     }
@@ -866,7 +893,9 @@ async fn scan(
         folder: Some(f.id),
         below: f.below,
         vanished: BTreeSet::new(),
+        given_gone: Vec::new(),
         flags: Vec::new(),
+        marks: Vec::new(),
         scan,
     };
     let mut check_examine = false;
@@ -908,6 +937,7 @@ async fn scan(
     // A mailbox seen for the first time starts like `State::add_folder`.
     let nothing = BTreeMap::new();
     let known = folder.map_or(&nothing, |f| &f.known);
+    let marked = |uid| folder.is_some_and(|f| f.marked.contains(&uid));
     let uidnext = folder.map_or(mailbox.uidnext, |f| f.uidnext);
     let modseq = folder.map_or(mailbox.highest_modseq.unwrap_or(0), |f| f.modseq);
     let mut below = folder.map_or(below_for(mailbox.uidnext), |f| f.below);
@@ -923,7 +953,9 @@ async fn scan(
         folder: folder.map(|f| f.id),
         below,
         vanished: BTreeSet::new(),
+        given_gone: Vec::new(),
         flags: Vec::new(),
+        marks: Vec::new(),
         scan: Scan {
             id: 0,
             mailbox,
@@ -932,6 +964,16 @@ async fn scan(
             window_low: None,
             checked: full_diff.then_some(now),
         },
+    };
+
+    // The UIDs that the mailbox gave out since the last sync and that no sync has named: a move
+    // can have given one to a Message. Gmail keeps the id of a Message that moves.
+    let given: Vec<u32> = if uidnext == 0 || session.gmail() {
+        Vec::new()
+    } else {
+        (uidnext..mailbox.uidnext.min(uidnext.saturating_add(MOST_GIVEN)))
+            .filter(|uid| !known.contains_key(uid))
+            .collect()
     };
 
     // Nothing changed: with QRESYNC every change (an expunge too) raises HIGHESTMODSEQ;
@@ -944,6 +986,7 @@ async fn scan(
 
     if mailbox.exists == 0 {
         found.vanished.extend(known.keys());
+        found.given_gone = given;
         found.scan.window_low = (below > 1).then_some(1);
         return Ok(Some(found));
     }
@@ -973,6 +1016,8 @@ async fn scan(
     {
         if session.qresync() {
             found.vanished.extend(&answer.vanished);
+            let gone = given.iter().filter(|uid| answer.vanished.contains(uid));
+            found.given_gone.extend(gone);
         }
         // Without VANISHED, or with an unreadable line, check which UIDs remain.
         let present = if !session.qresync() || answer.incomplete {
@@ -988,8 +1033,14 @@ async fn scan(
     };
     let mut new_above: BTreeSet<u32> = BTreeSet::new();
     if let Some(present) = &present {
+        let has_mail = !known.is_empty() || !given.is_empty();
+        if present.is_empty() && has_mail && session.hides_mail(mailbox).await? {
+            return Ok(None);
+        }
         let gone = known.keys().filter(|uid| !present.contains(uid));
         found.vanished.extend(gone);
+        found.given_gone = given;
+        found.given_gone.retain(|uid| !present.contains(uid));
         new_above.extend(present.iter().filter(|uid| !known.contains_key(uid)));
     }
     for fetched in &changed {
@@ -1001,8 +1052,14 @@ async fn scan(
             continue;
         };
         match known.get(&fetched.uid) {
-            Some(&old) if old != flags => found.flags.push((fetched.uid, flags)),
-            Some(_) => {}
+            Some(&old) => {
+                if old != flags {
+                    found.flags.push((fetched.uid, flags));
+                }
+                if !session.gmail() && fetched.marked != marked(fetched.uid) {
+                    found.marks.push((fetched.uid, fetched.marked));
+                }
+            }
             None => {
                 new_above.insert(fetched.uid);
             }
@@ -1346,6 +1403,7 @@ async fn item_by_item(session: &mut Session, uid: u32, gmail: bool) -> Result<Fe
         for part in answer.messages {
             message.header = message.header.or(part.header);
             message.flags = message.flags.or(part.flags);
+            message.marked |= part.marked;
             message.internal_date = message.internal_date.or(part.internal_date);
             message.size = message.size.or(part.size);
             message.gmail_id = message.gmail_id.or(part.gmail_id);
@@ -1376,6 +1434,9 @@ async fn save_promoted(
                 state.rename(loc);
                 if let Some(flags) = fetched.flags {
                     state.set_flags(loc, flags);
+                    if !session.gmail() {
+                        state.set_marked(loc, fetched.marked);
+                    }
                 }
                 if !session.gmail() {
                     record_message_id(state, run, loc, fetched.header.as_deref());
@@ -1421,7 +1482,7 @@ fn is_inbox(path: &str) -> bool {
     path.eq_ignore_ascii_case("INBOX")
 }
 
-fn mailbox_unavailable() -> Error {
+pub(crate) fn mailbox_unavailable() -> Error {
     Error::Server {
         message: "the mailbox could not be opened for headers".into(),
         retry_after: None,
@@ -1473,15 +1534,18 @@ async fn join_copies(
     }
     for (i, (loc, fetched)) in picked.into_iter().enumerate() {
         let flags = fetched.flags.unwrap_or_default();
+        let marked = fetched.marked;
         match alias_of.get(&i) {
             Some(&canonical) => {
                 state.add(loc, flags, Some(canonical));
+                state.set_marked(loc, marked);
                 record_message_id(state, run, loc, fetched.header.as_deref());
                 run.moved.insert(state.canonical(canonical));
                 state.remember_folders(canonical);
             }
             None => {
                 state.add(loc, flags, None);
+                state.set_marked(loc, marked);
                 record_message_id(state, run, loc, fetched.header.as_deref());
                 run.new.push((loc, fetched));
             }
@@ -2060,10 +2124,16 @@ fn note_backfill_id(state: &mut State, run: &mut Run, folder: u32, fetched: &Fet
     true
 }
 
+/// What a move and a sync ask of the copies of a message. `recheck` asks for the UID first, so
+/// that a log of the commands shows which of them asked.
+pub(crate) const COPY_ITEMS: &str = "(FLAGS UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+
 /// A message in one mailbox with a wanted Message-ID.
 pub(crate) struct Copy {
     pub(crate) uid: u32,
     pub(crate) message_id: String,
+    /// It waits for an expunge, so it does not keep the Message.
+    pub(crate) marked: bool,
 }
 
 /// Outcome of searching one mailbox for Message-ID copies.
@@ -2144,12 +2214,7 @@ pub(crate) async fn copies_selected(
     }
     let set: UidSet = hits.into_iter().collect();
     let answer = session
-        .uid_fetch(
-            &set.to_string(),
-            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
-            None,
-            Budget::Listing,
-        )
+        .uid_fetch(&set.to_string(), COPY_ITEMS, None, Budget::Listing)
         .await?;
     let copies = answer
         .messages
@@ -2160,6 +2225,7 @@ pub(crate) async fn copies_selected(
             ids.contains(&message_id.as_str()).then_some(Copy {
                 uid: fetched.uid,
                 message_id,
+                marked: fetched.marked,
             })
         })
         .collect();
