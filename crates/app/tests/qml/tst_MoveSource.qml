@@ -25,9 +25,8 @@ Item {
     readonly property int travel: 5
     // Messages of the thread are in the Inbox, in Spam, in Travel and in "Done", the folder that
     // the person chose for the archive.
-    readonly property var thread: ({ id: 7, inboxId: inbox, archiveId: done, spamId: spam, trashId: 4, folders: [
-        { id: inbox, role: "inbox", current: true }, { id: done, role: "", current: true }, { id: spam, role: "spam", current: true },
-        { id: 4, role: "trash", current: false }, { id: travel, role: "", current: true }] })
+    readonly property var thread: ({ id: 7, inboxId: inbox, archiveId: done, spamId: spam, trashId: 4, in: [inbox, done, spam, travel], folders: [
+        { id: inbox, role: "inbox" }, { id: done, role: "" }, { id: spam, role: "spam" }, { id: 4, role: "trash" }, { id: travel, role: "" }] })
 
     ReaderActions { id: actions; shell: test; stack: null }
     ReaderActions { id: windowActions; shell: test; stack: null; windowed: true }
@@ -55,7 +54,8 @@ Item {
 
     Component.onCompleted: {
         gives("the Inbox", { mailbox: "inbox" }, travel, inbox, true)
-        gives("the Inbox to itself", { mailbox: "inbox" }, inbox, inbox, false)
+        // The rest of the thread comes to the folder on screen, from where the engine finds it.
+        gives("the Inbox to itself", { mailbox: "inbox" }, inbox, -1, false)
         gives("a folder", { folderId: travel }, inbox, travel, true)
         gives("a folder of another account", { folderId: 99 }, inbox, -1, false)
         gives("a mailbox that the thread left", { mailbox: "trash" }, inbox, -1, false)
