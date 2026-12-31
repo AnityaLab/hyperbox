@@ -3,7 +3,9 @@
 
 use hyperbox_auth::SecretKind;
 use hyperbox_backends::{CERTIFICATE, SyncWindow};
-use hyperbox_core::contract::model::{Account, AccountId, ProfileId};
+use hyperbox_core::contract::model::{
+    Account, AccountId, CredentialRef, MailBackend, MailSemantics, ProfileId, ServiceConfig,
+};
 use hyperbox_migrate::file::AccountRow;
 use serde_json::{Map, Value, json};
 
@@ -48,12 +50,27 @@ pub fn row(account: &Account, sign_ins: bool) -> AccountRow {
         mail,
         submit,
         calendar,
-        semantics: account.semantics.clone(),
+        semantics: semantics(&account.semantics, &account.mail),
         signatures: setting(sender::SIGNATURES),
         icon: account.settings["icon"]["name"]
             .as_str()
             .map(|name| json!({ "name": name })),
         choices,
+    }
+}
+
+/// An account that reads IMAP with a password has folders in the file, and after the import: the
+/// file does not know its server. Gmail says who it is at the first sign-in, and the account gets
+/// its labels then.
+fn semantics(of: &MailSemantics, mail: &ServiceConfig<MailBackend>) -> MailSemantics {
+    let password = mail.credential == CredentialRef::Password;
+    if !password || !matches!(mail.backend, MailBackend::Imap(_)) {
+        return of.clone();
+    }
+    MailSemantics {
+        max_connections: of.max_connections,
+        poll: of.poll,
+        ..MailSemantics::folders()
     }
 }
 
@@ -111,7 +128,7 @@ pub fn made(row: &AccountRow, others: &[Account], tone: u8, sign_ins: bool) -> A
         mail,
         submit,
         calendar,
-        semantics: row.semantics.clone(),
+        semantics: semantics(&row.semantics, &row.mail),
         settings: json!({}),
     };
     for identity in &row.identities {

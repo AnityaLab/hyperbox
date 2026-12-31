@@ -257,9 +257,17 @@ async fn run_sync(
     for id in gone {
         state.remove_folder(id);
     }
-    // These copies took over while their mailbox did not open. It opened now.
+    // These copies took over while their mailbox did not open. It opened now. Gmail keeps the
+    // Message, and it can have a header to read for each copy of a mailbox: one page at a time.
+    let mut unread_headers = false;
     for loc in state.not_renamed(&trusted) {
-        if !promoted.contains(&loc) {
+        if session.gmail() {
+            if promoted.len() < limit {
+                promoted.push(loc);
+            } else {
+                unread_headers = true;
+            }
+        } else if !promoted.contains(&loc) {
             run.deleted.push(state.remote_id(loc));
             promoted.push(loc);
         }
@@ -326,6 +334,7 @@ async fn run_sync(
     if !deferred && !checkpoint_more && !backfill.settled {
         more = false;
     }
+    more |= unread_headers;
 
     // This page returns the structural changes, including ones search had stashed.
     state.clear_pending();
@@ -1438,7 +1447,10 @@ async fn save_promoted(
                         state.set_marked(loc, fetched.marked);
                     }
                 }
-                if !session.gmail() {
+                if session.gmail() {
+                    let id = fetched.gmail_id.ok_or_else(gmail::incomplete)?;
+                    state.set_gmail_id(loc, id);
+                } else {
                     record_message_id(state, run, loc, fetched.header.as_deref());
                     // The backfill may already have merged this promoted copy into the
                     // older Message. It is an alias now. Pushing it would announce the
@@ -1457,6 +1469,8 @@ async fn save_promoted(
                 run.new.push((loc, fetched));
             } else if !closed.contains(&loc.folder) {
                 missing.insert(loc);
+            } else if session.gmail() {
+                // It waits in the cursor until its mailbox opens.
             } else if state.is_alias(loc) {
                 run.moved.insert(state.canonical(loc));
             } else if let Some(other) = state
@@ -1505,11 +1519,7 @@ async fn join_copies(
         for (loc, fetched) in picked {
             let id = fetched.gmail_id.ok_or_else(gmail::incomplete)?;
             state.add(loc, fetched.flags.unwrap_or_default(), None);
-            state
-                .folder_mut(loc.folder)
-                .expect("known location")
-                .gmail_ids
-                .insert(loc.uid, id);
+            state.set_gmail_id(loc, id);
             run.new.push((loc, fetched));
         }
         return Ok(());

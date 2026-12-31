@@ -1028,9 +1028,15 @@ fn fetch(server: &mut Server, conn: &Conn, tag: &str, args: &[Tok]) -> String {
             let upper = item.to_uppercase();
             match upper.as_str() {
                 "UID" => {}
-                "X-GM-MSGID" => parts.push(format!("X-GM-MSGID {}", m.gmail.as_ref().unwrap().id)),
+                "X-GM-MSGID" => {
+                    if let Some(gmail) = &m.gmail {
+                        parts.push(format!("X-GM-MSGID {}", gmail.id));
+                    }
+                }
                 "X-GM-THRID" => {
-                    parts.push(format!("X-GM-THRID {}", m.gmail.as_ref().unwrap().thread))
+                    if let Some(gmail) = &m.gmail {
+                        parts.push(format!("X-GM-THRID {}", gmail.thread));
+                    }
                 }
                 "X-GM-LABELS" => {
                     let labels = m
