@@ -51,7 +51,7 @@ mod jobs;
 pub use jobs::{FailedJob, MAX_ATTEMPTS};
 mod leftovers;
 mod local;
-pub use local::{Mark, Marked, Moved};
+pub use local::{Change, Mark, Marked, Moved};
 mod moving;
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
 mod outbox_lane;
@@ -1023,16 +1023,66 @@ impl Engine {
     /// what changed and why the rest did not.
     pub async fn mark(&self, marks: Vec<Mark>) -> Result<Marked> {
         let (accounts, marked) = self.inner.db.call(move |s| local::mark(s, marks)).await?;
+        self.wrote(&accounts).await;
+        match marked.error {
+            Some(error) if accounts.is_empty() => Err(error),
+            _ => Ok(marked),
+        }
+    }
+
+    /// Changes the Folders of many Threads at once ([`Change`]; no two for one Thread). The answer
+    /// has one result for each change, in order: what it did, or why it did nothing. One that
+    /// cannot change does not stop the others. The store takes the ones of an Account in one
+    /// write, all or none, and the lists reload once for each Account.
+    /// A "No reply yet" reminder of a Thread that is archived or deleted ends with it.
+    pub async fn change(&self, changes: Vec<Change>) -> Result<Vec<Result<Vec<Moved>>>> {
+        /// A read of a Thread loads its text too, and the engine does nothing else during it.
+        const SLICE: usize = 200;
+        let ends = |c: &Change| match c {
+            Change::Archive(thread) | Change::Trash(thread) => Some(*thread),
+            _ => None,
+        };
+        let ended: Vec<ThreadId> = changes.iter().filter_map(ends).collect();
+        self.dismiss_reminders(ended).await?;
+        if let [change] = changes.as_slice() {
+            let change = change.clone();
+            return Ok(vec![self.change_one(change).await]);
+        }
+
+        let mut plans = Vec::with_capacity(changes.len());
+        for slice in changes.chunks(SLICE) {
+            let slice = slice.to_vec();
+            let read = move |store: &dyn Store| Ok(local::plan_all(store, &slice));
+            plans.extend(self.inner.db.read(read).await?);
+        }
+        let write = move |s: &mut db::State| local::write_all(s, &changes, plans);
+        let (accounts, results) = self.inner.db.call(write).await?;
+        self.wrote(&accounts).await;
+        Ok(results)
+    }
+
+    async fn change_one(&self, change: Change) -> Result<Vec<Moved>> {
+        let run = move |s: &mut db::State| local::change(s, &change);
+        let (changed, moved) = self.inner.db.call(run).await?;
+        self.changed(changed.account);
+        changed.error.map_or(Ok(moved), Err)
+    }
+
+    /// The one result of [`Engine::change`] for one change.
+    async fn change_thread(&self, change: Change) -> Result<Vec<Moved>> {
+        let mut results = self.change(vec![change]).await?;
+        results.pop().unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    /// The store has a large change of these Accounts: its jobs go in the queue, and the lists
+    /// reload.
+    async fn wrote(&self, accounts: &[AccountId]) {
         if let Err(e) = self.inner.db.publish_edits().await {
             // The journal keeps the rest, and the next call publishes it.
             log::warn!("the jobs of a large change wait: {e}");
         }
-        for &account in &accounts {
+        for &account in accounts {
             self.changed(account);
-        }
-        match marked.error {
-            Some(error) if accounts.is_empty() => Err(error),
-            _ => Ok(marked),
         }
     }
 
@@ -1040,15 +1090,16 @@ impl Engine {
     /// Archive folder, before any change.
     /// A "No reply yet" reminder of the Thread ends with it.
     pub async fn archive(&self, thread: ThreadId) -> Result<()> {
-        self.dismiss_reminder(thread).await?;
-        self.local(move |s| local::archive(s, thread)).await
+        self.change_thread(Change::Archive(thread)).await.map(drop)
     }
 
     /// Undoes [`Engine::archive`]: the Thread's Messages that are not in Sent go back to the
     /// Inbox (from the Archive Folder that archive chose). `Error::Rejected` for an Account
     /// without an Inbox Folder.
     pub async fn unarchive(&self, thread: ThreadId) -> Result<()> {
-        self.local(move |s| local::unarchive(s, thread)).await
+        self.change_thread(Change::Unarchive(thread))
+            .await
+            .map(drop)
     }
 
     /// Adds Folders to and removes Folders from every Message of the Thread.
@@ -1060,8 +1111,12 @@ impl Engine {
         add: Vec<FolderId>,
         remove: Vec<FolderId>,
     ) -> Result<()> {
-        self.local(move |s| local::move_to(s, thread, &add, &remove))
-            .await
+        let change = Change::Folders {
+            thread,
+            add,
+            remove,
+        };
+        self.change_thread(change).await.map(drop)
     }
 
     /// Moves the Thread to the Folder `to`. `from` is the Folder that the person looks at; without
@@ -1074,27 +1129,22 @@ impl Engine {
         to: FolderId,
         from: Option<FolderId>,
     ) -> Result<Vec<Moved>> {
-        let (changed, moved) = self
-            .inner
-            .db
-            .call(move |s| local::move_thread(s, thread, to, from))
-            .await?;
-        self.changed(changed.account);
-        changed.error.map_or(Ok(moved), Err)
+        self.change_thread(Change::Move { thread, to, from }).await
     }
 
     /// Undoes [`Engine::move_thread`] to `to`: each Message gets its own Folders back.
     /// `Error::NotFound` when no Message is left; `Error::Rejected` when the Folder that a
     /// Message left is gone and it would be in none.
     pub async fn move_back(&self, to: FolderId, messages: Vec<Moved>) -> Result<()> {
-        self.local(move |s| local::move_back(s, to, &messages))
+        let to = Some(to);
+        self.change_thread(Change::Back { to, messages })
             .await
+            .map(drop)
     }
 
     /// Moves the Thread to the trash. A "No reply yet" reminder of the Thread ends with it.
     pub async fn trash(&self, thread: ThreadId) -> Result<()> {
-        self.dismiss_reminder(thread).await?;
-        self.local(move |s| local::trash(s, thread)).await
+        self.change_thread(Change::Trash(thread)).await.map(drop)
     }
 
     /// Deletes these Messages for good, with no Undo: the ones that are in the trash or Spam now.
@@ -1132,7 +1182,9 @@ impl Engine {
     /// Undoes [`Engine::trash`]: each Message in the trash goes back to its own Folders, as they
     /// were before. `Error::NotFound` when no Message is left.
     pub async fn restore(&self, messages: Vec<(MessageId, Vec<FolderId>)>) -> Result<()> {
-        self.local(move |s| local::restore(s, &messages)).await
+        self.change_thread(Change::Restore { messages })
+            .await
+            .map(drop)
     }
 
     /// The reminders that fired ("No reply yet"), with their Threads as the store has them now.
@@ -1142,10 +1194,17 @@ impl Engine {
 
     /// Ends the fired reminders of the Thread; its lists reload.
     pub async fn dismiss_reminder(&self, thread: ThreadId) -> Result<()> {
+        self.dismiss_reminders(vec![thread]).await
+    }
+
+    async fn dismiss_reminders(&self, threads: Vec<ThreadId>) -> Result<()> {
+        if threads.is_empty() {
+            return Ok(());
+        }
         let changed = self
             .inner
             .db
-            .call(move |s| replies::dismiss(s, thread))
+            .call(move |s| replies::dismiss(s, &threads))
             .await?;
         for account in changed {
             self.emit(Event::ThreadsChanged { account });
