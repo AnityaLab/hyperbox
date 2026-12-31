@@ -727,7 +727,7 @@ impl qobject::MailService {
             let wanted = || latest.load(Ordering::Relaxed) == number;
             let read = read_threads(
                 &threads,
-                menu_actions::Selection::new,
+                |accounts| menu_actions::Selection::new(accounts, service().engine.unopened()),
                 |all, store, id| all.add(store, id),
                 wanted,
             );
@@ -785,9 +785,9 @@ impl qobject::MailService {
         let s = service();
         let qt = self.qt_thread();
         s.spawn(async move {
-            let accounts = s.accounts();
+            let (accounts, unopened) = (s.accounts(), s.engine.unopened());
             let result = s
-                .read(move |store| menu_actions::context(store, id, &accounts))
+                .read(move |store| menu_actions::context(store, id, &accounts, &unopened))
                 .await;
             let _ = qt.queue(move |mut service| {
                 if service.menu_requests.get(&id) != Some(&sequence) {

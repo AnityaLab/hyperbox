@@ -8,7 +8,7 @@ import Hyperbox.Ui
 //         id: menu
 //         MenuText { text: qsTr("3 selected") }
 //         MenuItem { text: qsTr("Archive"); icon.name: "archive"; kbd: "E"; onTriggered: … }
-//         MenuItem { text: qsTr("Move to folder"); kbd: "V"; enabled: false; reason: qsTr("…") }
+//         MenuItem { text: qsTr("Move to folder…"); kbd: "V"; enabled: false; reason: qsTr("…") }
 //         MenuSeparator {}
 //         MenuItem { text: qsTr("Delete"); icon.name: "trash"; kbd: "#"; danger: true }
 //     }

@@ -209,10 +209,7 @@ impl Worker {
                 });
             }
             if !page.more {
-                let count = unopened.len();
-                if (self.unopened).swap(count, std::sync::atomic::Ordering::SeqCst) != count {
-                    log::info!("account {}: folders that did not open: {count}", account.0);
-                }
+                self.note_unopened(&unopened);
                 self.decide(markers, found, &unopened).await?;
                 if full {
                     self.sweep(&unopened).await?;

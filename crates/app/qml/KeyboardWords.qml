@@ -67,7 +67,7 @@ QtObject {
         { action: "mail.delete", label: qsTr("Delete") },
         { action: "mail.star", label: qsTr("Star") },
         { action: "mail.toggleRead", label: qsTr("Mark as read or unread") },
-        { action: "mail.move", label: qsTr("Move to folder") },
+        { action: "mail.move", label: qsTr("Move to folder…") },
         { action: "mail.select", label: qsTr("Select") },
         { action: "mail.selectDown", label: qsTr("Select the next") },
         { action: "mail.selectUp", label: qsTr("Select the previous") },

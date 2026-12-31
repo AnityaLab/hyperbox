@@ -117,6 +117,8 @@ fn folders(tone: u8) -> Vec<RemoteFolder> {
             user("Label_2", "Clients"),
             user("Label_3", "Clients/North"),
             user("Label_4", "Invoices"),
+            user("Label_5", "Clients/North/2026"),
+            user("Label_6", "Invoices/2026"),
         ]),
         _ => {}
     }

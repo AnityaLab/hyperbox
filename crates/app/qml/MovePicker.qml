@@ -1,0 +1,91 @@
+import QtQuick
+import Hyperbox.Ui
+import Hyperbox
+
+// The move picker (board Folders, states move*): the folders of one account with their paths. The
+// ones used last are on top until the person types.
+CommandPalette {
+    id: picker
+
+    // The threads to move, and what is true of all of them: `folders` ({ id, path, role, off }, in
+    // the order of the panel) and `accountName`.
+    property var rows: []
+    property var facts: null
+    // The rows are the selection's.
+    property bool bulk: false
+    // The ids of the folders where a move changes nothing.
+    property var present: []
+    // The ids of the folders used last, the last one first.
+    property var recent: []
+
+    function show(threads, about, checked, places, used) {
+        query = ""
+        facts = null
+        rows = threads
+        bulk = checked
+        present = places
+        recent = used
+        facts = about
+        open()
+        input.forceActiveFocus()
+    }
+
+    // The name of the folder of `item`, for the toast of the move: the whole path when another
+    // folder of the account has the same name.
+    function nameOf(item) {
+        const name = FolderFind.fold(item.label).flat
+        const same = folders.filter(f => f.parts[f.parts.length - 1].flat === name)
+        return same.length > 1 ? item.path.join(" › ") : item.label
+    }
+
+    readonly property var icons: ({ inbox: "inbox", archive: "archive", sent: "send", drafts: "file", spam: "spam", trash: "trash" })
+    // The folders as FolderFind reads them.
+    readonly property var folders: (facts?.folders ?? []).map(f => Object.assign({ parts: f.path.map(part => FolderFind.fold(part)) }, f))
+    function isBin(folder) { return folder.role === "spam" || folder.role === "trash" }
+    function entry(folder, marks) {
+        const off = folder.off
+        return {
+            label: folder.path[folder.path.length - 1], path: folder.path, marks,
+            icon: icons[folder.role] ?? "folder", folderId: folder.id,
+            current: present.includes(folder.id), off: off !== "",
+            side: off === "readOnly" ? qsTr("Read only") : off === "unopened" ? qsTr("Does not open") : "",
+            tip: off === "readOnly" ? qsTr("You can only read this folder.")
+                : off === "unopened" ? qsTr("Hyperbox cannot open this folder.") : ""
+        }
+    }
+    // Sent and Drafts take no mail: they show only when the person types their name, to say so.
+    function idle() {
+        const places = folders.filter(f => f.off !== "never")
+        const used = recent.map(id => places.find(f => f.id === id))
+            .filter(f => f && !isBin(f) && f.off === "" && !present.includes(f.id)).slice(0, 5)
+        const rest = places.filter(f => !isBin(f) && !used.includes(f))
+        return { note: "", groups: grouped(used, rest, places.filter(isBin), f => entry(f, [])) }
+    }
+    function typed(text) {
+        const found = FolderFind.find(folders, text, recent).filter(hit => hit.exact || hit.folder.off !== "never")
+        const exact = found.filter(hit => hit.exact)
+        const only = exact.length === 1 ? exact[0].folder : null
+        const name = only ? only.path[only.path.length - 1] : ""
+        const note = !only ? ""
+            : only.off === "never" ? qsTr("Mail cannot move to %1.").arg(name)
+            : present.includes(only.id) ? qsTr("This mail is already in %1.").arg(name) : ""
+        return { note, groups: grouped([], found.filter(hit => !isBin(hit.folder)), found.filter(hit => isBin(hit.folder)),
+                                       hit => entry(hit.folder, hit.marks)) }
+    }
+    function grouped(used, rest, bins, made) {
+        return [{ title: qsTr("Recent"), items: used.map(made) },
+                { title: facts.accountName, items: rest.map(made) },
+                { title: qsTr("Spam and Trash"), items: bins.map(made) }].filter(g => g.items.length > 0)
+    }
+    readonly property var view: !facts ? { note: "", groups: [] }
+        : FolderFind.words(query).length === 0 ? idle() : typed(query)
+
+    title: qsTr("Move to folder…")
+    prefix: qsTr("Move to")
+    placeholder: qsTr("Folder name")
+    emptyText: qsTr("Try the name of the folder or of its parent.")
+    groups: view.groups
+    note: view.note
+    still: view.note !== ""
+    shortcutLink: true
+}

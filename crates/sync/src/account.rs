@@ -9,11 +9,11 @@
 //! The Outbox is not part of this loop: it has its own task beside it (`outbox_lane.rs`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use hyperbox_core::contract::model::{AccountId, FolderRole};
+use hyperbox_core::contract::model::{AccountId, FolderId, FolderRole};
 use hyperbox_core::contract::source::{
     Action, Applied, DeltaKind, MailCapabilities, MailSource, MailSubmission, Priority,
 };
@@ -199,14 +199,24 @@ pub struct Worker {
     pub(crate) refused: Mutex<Option<Error>>,
     /// How many equal changes go out together.
     pub(crate) pace: Mutex<Pace>,
-    /// How many Folders the last sync could not open: only a change of it goes to the log.
-    pub(crate) unopened: AtomicUsize,
+    /// The Folders that the last sync could not open: only a change of it goes to the log.
+    pub(crate) unopened: Mutex<Vec<FolderId>>,
 }
 
 impl Worker {
     /// The state of the mail alone. The app sees `SignInNeeded` also for a refused send.
     pub(crate) fn state(&self) -> Option<AccountState> {
         self.lock_reported().mail.clone()
+    }
+
+    /// Keeps the Folders that a sync could not open.
+    pub(crate) fn note_unopened(&self, folders: &[FolderId]) {
+        let mut known = self.unopened.lock().unwrap_or_else(PoisonError::into_inner);
+        if *known != folders {
+            let (account, count) = (self.account.0, folders.len());
+            log::info!("account {account}: folders that did not open: {count}");
+            *known = folders.to_vec();
+        }
     }
 
     fn lock_reported(&self) -> std::sync::MutexGuard<'_, Reported> {

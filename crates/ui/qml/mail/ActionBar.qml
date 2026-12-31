@@ -97,7 +97,7 @@ T.Popup {
     // whose width the button keeps (a swap never moves a button under the pointer).
     readonly property var actions: [
         { key: "archive", icon: outside ? "inbox" : "archive", label: outside ? qsTr("Move to Inbox") : qsTr("Archive"), kbd: Keymap.hint("mail.archive") },
-        { key: "move", icon: "move", label: qsTr("Move"), tip: qsTr("Move to folder"), kbd: Keymap.hint("mail.move"), blocked: moveBlocked },
+        { key: "move", icon: "move", label: qsTr("Move"), tip: qsTr("Move to folder…"), kbd: Keymap.hint("mail.move"), blocked: moveBlocked },
         { key: "star", icon: allStarred ? "star-fill" : "star", label: starLabel, wide: qsTr("Unstar"), kbd: Keymap.hint("mail.star") },
         { key: "mark", icon: unreadMark ? "mark-unread" : "mark-read", label: unreadMark ? qsTr("Unread") : qsTr("Read"),
           wide: qsTr("Unread"), tip: markLabel, kbd: Keymap.hint("mail.toggleRead") },
