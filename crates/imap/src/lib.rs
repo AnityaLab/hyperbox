@@ -744,6 +744,7 @@ impl MailSource for ImapSource {
         Box::pin(async move {
             let (mut slot, lane) = match priority {
                 Priority::Now => (self.connection.lock().await, Lane::Now),
+                Priority::Bulk => (self.connection.lock().await, Lane::Sync),
                 Priority::Background => match self.free_for_background() {
                     Some(slot) => (slot, Lane::Background),
                     None => return Ok(None),

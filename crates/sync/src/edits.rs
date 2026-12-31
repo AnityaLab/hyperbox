@@ -342,6 +342,7 @@ impl Queue {
     fn repeat_writes(&mut self, store: &mut dyn Store) -> Result<Vec<AccountId>> {
         let mut changed = BTreeSet::new();
         let mut edits: BTreeMap<AccountId, Vec<Edit>> = BTreeMap::new();
+        let mut moves = Vec::new();
         for row in rows(&self.conn, usize::MAX)? {
             let Row {
                 account,
@@ -361,23 +362,44 @@ impl Queue {
                 (Some(edit), _) => edits.entry(account).or_default().push(edit),
                 (None, Projection::Moved(moved)) => {
                     write_move(store, account, &remote, &moved)?;
-                    match moved {
-                        AfterMove::Rename { new, .. } => self.rename(account, &remote, &new)?,
-                        AfterMove::Hold { header, folder } => {
-                            self.hold(account, &remote, header.as_deref(), folder)?;
-                        }
-                        AfterMove::Gone => {}
-                    }
+                    moves.push((account, remote, moved));
                     changed.insert(account);
                 }
                 (None, _) => {}
             }
         }
+        self.end_moves(moves)?;
         for (account, edits) in edits {
             rewrite(store, account, edits)?;
             changed.insert(account);
         }
         Ok(changed.into_iter().collect())
+    }
+
+    /// The later jobs of Messages that the server moved, in one transaction: the store has the
+    /// moves.
+    fn end_moves(&mut self, moves: Vec<(AccountId, String, AfterMove)>) -> Result<()> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().db()?;
+        let mut deletes = false;
+        for (account, remote, moved) in moves {
+            match moved {
+                AfterMove::Rename { new, .. } => {
+                    deletes |= jobs::rename_jobs(&tx, account, &remote, &new)?;
+                }
+                AfterMove::Hold { header, folder } => {
+                    jobs::hold_jobs(&tx, account, &remote, header.as_deref(), folder)?;
+                    clear(&tx, account, &remote)?;
+                    deletes = true;
+                }
+                AfterMove::Gone => {}
+            }
+        }
+        tx.commit().db()?;
+        self.deletes_pending |= deletes;
+        Ok(())
     }
 
     /// Adds the jobs of at most `limit` rows of the journal and clears these rows, in one
@@ -512,9 +534,9 @@ impl Queue {
         folders.flatten().map(|f| parse(&f)).transpose()
     }
 
-    /// On success advance the base by this job. On failure remove this job and journal
-    /// the recalculated local value before writing it to the store. Returns whether a sync has
-    /// to ask the server for the Message ([`Self::rechecks`]).
+    /// The end of one job. On success advance the base by this job. On failure remove this job and
+    /// journal the recalculated local value before writing it to the store. Returns whether a sync
+    /// has to ask the server for the Message ([`Self::rechecks`]).
     pub fn settle_action(
         &mut self,
         store: &mut dyn Store,
@@ -522,27 +544,84 @@ impl Queue {
         job: &Queued,
         resolution: Resolution,
     ) -> Result<bool> {
+        if let Job::Apply(Action::Delete { remote_id }) = &job.job {
+            let (ask, _) = self.settle_delete(store, account, job, remote_id, resolution)?;
+            return Ok(ask);
+        }
+        self.settle_actions(store, account, vec![(job, resolution)])
+    }
+
+    /// [`Self::settle_action`] for jobs of different Messages, in one transaction. A permanent
+    /// delete ends alone.
+    pub fn settle_actions(
+        &mut self,
+        store: &mut dyn Store,
+        account: AccountId,
+        ended: Vec<(&Queued, Resolution)>,
+    ) -> Result<bool> {
+        let mut ask = false;
+        let mut journaled = false;
+        let tx = self.conn.transaction().db()?;
+        let mut settling = Settling {
+            conn: &tx,
+            store,
+            account,
+            places: None,
+            copies: None,
+        };
+        for (job, resolution) in ended {
+            let (asks, writes) = settling.settle(job, resolution)?;
+            ask |= asks;
+            journaled |= writes;
+        }
+        tx.commit().db()?;
+        if journaled {
+            self.journal = Journal::Unwritten;
+            self.recover_edit(store)?;
+        }
+        Ok(ask)
+    }
+}
+
+/// The ends of some jobs in one transaction of the queue file. What the store says of the Account
+/// is read once.
+struct Settling<'a> {
+    conn: &'a Connection,
+    store: &'a dyn Store,
+    account: AccountId,
+    places: Option<Places>,
+    copies: Option<bool>,
+}
+
+impl Settling<'_> {
+    /// Returns whether a sync has to ask the server for the Message, and whether the journal has
+    /// a change for the store.
+    fn settle(&mut self, job: &Queued, resolution: Resolution) -> Result<(bool, bool)> {
+        let (tx, account) = (self.conn, self.account);
+        tx.prepare_cached("DELETE FROM actions WHERE id = ?")
+            .db()?
+            .execute([job.id])
+            .db()?;
         let Job::Apply(action) = &job.job else {
-            self.finish_job(job.id)?;
-            return Ok(false);
+            return Ok((false, false));
         };
         let remote = match action {
             Action::SetFlags { remote_id, .. }
             | Action::Move { remote_id, .. }
             | Action::Trash { remote_id } => remote_id,
-            Action::Delete { remote_id } => {
-                let (ask, _) = self.settle_delete(store, account, job, remote_id, resolution)?;
-                return Ok(ask);
+            Action::Delete { .. } => {
+                return Err(Error::Storage("a permanent delete ends alone".into()));
             }
         };
-        let tx = self.conn.transaction().db()?;
-        tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
-            .db()?;
         let accepted = matches!(resolution, Resolution::Accepted(_));
+        let in_place = matches!(resolution, Resolution::Accepted(None));
+        if in_place && !matches!(action, Action::SetFlags { .. }) {
+            jobs::keep_in_full_sync(tx, account, remote)?;
+        }
         let others = if accepted {
             vec![action.clone()]
         } else {
-            jobs::message_actions(&tx, account, &[remote])?
+            jobs::message_actions(tx, account, &[remote])?
         };
         let base: Option<(Option<String>, Option<String>)> = tx
             .query_row(
@@ -560,10 +639,10 @@ impl Queue {
             _ => match &folders {
                 None => None,
                 Some(v) => {
-                    let places = Places::new(&store.folders(account)?);
+                    let places = self.places()?;
                     let base = places.known(parse(v)?);
                     Some(Projection::Folders(delta::folders_after(
-                        base, &others, &places,
+                        base, &others, places,
                     )))
                 }
             },
@@ -584,9 +663,9 @@ impl Queue {
                     // the Trash. A sync that saw this copy before the answer does not name it
                     // again, so ask for it. The server knows the id: that needs no full sync.
                     if matches!(action, Action::Trash { .. })
-                        && matches!(resolution, Resolution::Accepted(None))
+                        && in_place
                         && folders.as_ref() != Some(&after)
-                        && keeps_copies(store, account)?
+                        && self.keeps_copies()?
                     {
                         reconcile = true;
                         tx.execute(
@@ -611,7 +690,7 @@ impl Queue {
                 submit: None,
                 after_send: false,
             }
-            .prepare(&tx, account, remote)?;
+            .prepare(tx, account, remote)?;
         } else {
             let kind = if matches!(action, Action::SetFlags { .. }) {
                 "flags"
@@ -627,7 +706,7 @@ impl Queue {
         let remaps = matches!(resolution, Resolution::Accepted(Some(_)));
         if let Resolution::Accepted(Some(mut effect)) = resolution {
             if let AfterMove::Rename { new, target } = &mut effect
-                && let Some((flags, folders)) = store.message_state(account, new)?
+                && let Some((flags, folders)) = self.store.message_state(account, new)?
             {
                 let new = new.as_str();
                 // A folder read may have inserted the returned UID before COPYUID arrived.
@@ -644,7 +723,7 @@ impl Queue {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .db()?;
-                let pending = jobs::message_actions(&tx, account, &[remote, new])?;
+                let pending = jobs::message_actions(tx, account, &[remote, new])?;
                 if !pending.is_empty() {
                     let base_flags = known_flags
                         .as_deref()
@@ -656,10 +735,10 @@ impl Queue {
                         .map(parse)
                         .transpose()?
                         .unwrap_or(folders);
-                    let places = Places::new(&store.folders(account)?);
+                    let places = self.places()?;
                     *target = Some((
                         delta::flags_after(base_flags, &pending),
-                        delta::folders_after(base_folders, &pending, &places),
+                        delta::folders_after(base_folders, &pending, places),
                     ));
                 }
             }
@@ -668,15 +747,26 @@ impl Queue {
                 submit: None,
                 after_send: false,
             }
-            .prepare(&tx, account, remote)?;
+            .prepare(tx, account, remote)?;
         }
-        prune(&tx, account, remote)?;
-        tx.commit().db()?;
-        if !accepted || remaps {
-            self.journal = Journal::Unwritten;
-            self.recover_edit(store)?;
-        }
-        Ok(reconcile)
+        prune(tx, account, remote)?;
+        Ok((reconcile, !accepted || remaps))
+    }
+
+    fn places(&mut self) -> Result<&Places> {
+        let places = match self.places.take() {
+            Some(places) => places,
+            None => Places::new(&self.store.folders(self.account)?),
+        };
+        Ok(self.places.insert(places))
+    }
+
+    fn keeps_copies(&mut self) -> Result<bool> {
+        let copies = match self.copies {
+            Some(copies) => copies,
+            None => keeps_copies(self.store, self.account)?,
+        };
+        Ok(*self.copies.insert(copies))
     }
 }
 

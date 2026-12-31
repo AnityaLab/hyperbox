@@ -493,6 +493,7 @@ impl MailSource for GmailSource {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         let lane = match priority {
             Priority::Now => Lane::Now,
+            Priority::Bulk => Lane::Sync,
             Priority::Background => Lane::Background,
         };
         Box::pin(async move {

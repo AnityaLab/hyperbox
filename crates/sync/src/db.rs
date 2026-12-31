@@ -18,10 +18,12 @@ pub struct State {
 /// Keeps [`Db::settle`] and [`Db::close`] waiting ([`Db::hold`]).
 pub(crate) type Hold = OwnedRwLockReadGuard<bool>;
 
+type Events = tokio::sync::broadcast::Sender<crate::Event>;
+
 #[derive(Clone)]
 pub struct Db {
     state: Arc<Mutex<State>>,
-    pub(crate) events: tokio::sync::broadcast::Sender<crate::Event>,
+    pub(crate) events: Events,
     /// Each call holds a read guard until its blocking work ends, also when the task that
     /// started it was stopped. A writer therefore waits for every call in flight. `false`
     /// after [`Db::close`].
@@ -80,12 +82,41 @@ impl Db {
         self.run(hold, true, f).await
     }
 
+    /// Runs `f` also when an earlier change cannot be finished now (a full disk). It only notes
+    /// something in memory.
+    pub(crate) async fn note(&self, f: impl FnOnce(&mut State) + Send + 'static) -> Result<()> {
+        self.locked(None, move |state, _| {
+            f(state);
+            Ok(())
+        })
+        .await
+    }
+
     /// `queued`: `f` needs every job in the queue.
     async fn run<R: Send + 'static>(
         &self,
         hold: Option<Hold>,
         queued: bool,
         f: impl FnOnce(&mut State) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.locked(hold, move |state, events| {
+            let State { store, queue } = &mut *state;
+            if queued || !queue.store_is_whole() {
+                let mut changed = queue.recover_edit(store.as_mut())?;
+                changed.extend(queue.recover_deletes(store.as_mut())?);
+                for account in changed {
+                    let _ = events.send(crate::Event::ThreadsChanged { account });
+                }
+            }
+            f(state)
+        })
+        .await
+    }
+
+    async fn locked<R: Send + 'static>(
+        &self,
+        hold: Option<Hold>,
+        f: impl FnOnce(&mut State, &Events) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let open = match hold {
             Some(open) => open,
@@ -100,15 +131,7 @@ impl Db {
             let _open = open;
             // A panic in an earlier call rolled its SQLite transaction back: the data is whole.
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            let State { store, queue } = &mut *state;
-            if queued || !queue.store_is_whole() {
-                let mut changed = queue.recover_edit(store.as_mut())?;
-                changed.extend(queue.recover_deletes(store.as_mut())?);
-                for account in changed {
-                    let _ = events.send(crate::Event::ThreadsChanged { account });
-                }
-            }
-            f(&mut state)
+            f(&mut state, &events)
         })
         .await
         .map_err(|e| Error::Storage(format!("a store task stopped: {e}")))?

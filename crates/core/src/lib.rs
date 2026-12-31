@@ -8,6 +8,7 @@ pub mod demo;
 pub mod folder_names;
 pub mod folder_path;
 pub mod gmail_search;
+pub mod groups;
 pub mod ipc;
 pub mod mail;
 pub mod private_fs;

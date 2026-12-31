@@ -1,7 +1,7 @@
 //! A scripted in-memory `MailSource` and fixture mail (example.com addresses only).
 //! No network, no real accounts.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use hyperbox_core::contract::source::{
     SyncCursor,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
+use hyperbox_core::groups::{one_by_one, split};
 use tokio::time::Instant;
 
 /// How the server names a Message after a move or trash. With `Copyuid` and `Unknown` the ids
@@ -64,6 +65,15 @@ pub struct Script {
     next_uid: u32,
     /// `apply` waits this long before it acts (an action in flight).
     pub apply_delay: Option<Duration>,
+    /// The server did a change (`apply`, or a request of a group), and its answer needs this long.
+    pub answer_delay: Option<Duration>,
+    /// One request changes many Messages (contract v26), and the server refuses it as a whole
+    /// when it cannot change one of them. Each request is one `apply_all` in `calls`.
+    pub groups: bool,
+    /// The changes and the priority of each `apply_all`.
+    pub group_sizes: Vec<(usize, Priority)>,
+    /// The next `apply_all` gives only this many results (a bug in a source).
+    pub short_answer: Option<usize>,
     /// `folders` panics (a bug in a source).
     pub panic_on_folders: bool,
     /// The next `apply` acts, then answers `Offline` (the answer was lost).
@@ -307,6 +317,51 @@ impl Fake {
         for (id, m) in old {
             s.server.insert(format!("{id}-v2"), m);
         }
+    }
+
+    /// One request that does the changes of all these Messages, or of none.
+    async fn request(&self, actions: &[Action]) -> Result<Vec<Applied>> {
+        let delay = self.call("apply_all")?.apply_delay;
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        let (applied, lost, delay) = {
+            let mut s = self.script();
+            s.apply_answers.pop_front().unwrap_or(Ok(()))?;
+            let bad = actions.iter().find_map(|a| s.apply_errors.get(target(a)));
+            if let Some(error) = bad {
+                return Err(error.clone());
+            }
+            let mailbox_uids = matches!(s.ids, Ids::Copyuid | Ids::Unknown);
+            let gone = |a: &Action| {
+                let refused = match a {
+                    Action::SetFlags { .. } => true,
+                    Action::Move { .. } | Action::Trash { .. } => !mailbox_uids,
+                    Action::Delete { .. } => false,
+                };
+                refused && !s.server.contains_key(target(a))
+            };
+            if actions.iter().any(gone) {
+                return Err(Error::NotFound("no such message".into()));
+            }
+            let mut applied = Vec::with_capacity(actions.len());
+            for action in actions {
+                applied.push(s.act(action)?);
+                s.applied.push(action.clone());
+            }
+            (
+                applied,
+                std::mem::take(&mut s.lose_next_answer),
+                s.answer_delay,
+            )
+        };
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        if lost {
+            return Err(Error::Offline("connection lost".into()));
+        }
+        Ok(applied)
     }
 
     fn call(&self, name: &'static str) -> Result<MutexGuard<'_, Script>> {
@@ -737,23 +792,54 @@ impl MailSource for Fake {
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
-            let mut s = self.script();
-            s.apply_answers.pop_front().unwrap_or(Ok(()))?;
-            let remote_id = match action {
-                Action::SetFlags { remote_id, .. }
-                | Action::Move { remote_id, .. }
-                | Action::Trash { remote_id }
-                | Action::Delete { remote_id } => remote_id,
+            let (applied, lost, delay) = {
+                let mut s = self.script();
+                s.apply_answers.pop_front().unwrap_or(Ok(()))?;
+                if let Some(error) = s.apply_errors.get(target(action)) {
+                    return Err(error.clone());
+                }
+                let applied = s.act(action)?;
+                s.applied.push(action.clone());
+                (
+                    applied,
+                    std::mem::take(&mut s.lose_next_answer),
+                    s.answer_delay,
+                )
             };
-            if let Some(error) = s.apply_errors.get(remote_id) {
-                return Err(error.clone());
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
             }
-            let applied = s.act(action)?;
-            s.applied.push(action.clone());
-            if std::mem::take(&mut s.lose_next_answer) {
+            if lost {
                 return Err(Error::Offline("connection lost".into()));
             }
             Ok(applied)
+        })
+    }
+
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<Result<Applied>>> {
+        Box::pin(async move {
+            let (groups, short) = {
+                let mut s = self.script();
+                s.group_sizes.push((actions.len(), priority));
+                let messages: HashSet<&str> = actions.iter().map(target).collect();
+                assert_eq!(
+                    messages.len(),
+                    actions.len(),
+                    "one message twice in a group"
+                );
+                (s.groups, s.short_answer.take())
+            };
+            let mut results = if groups {
+                split(actions, |part| self.request(part)).await
+            } else {
+                one_by_one(self, actions).await
+            };
+            results.truncate(short.unwrap_or(actions.len()));
+            results
         })
     }
 
@@ -798,6 +884,15 @@ impl MailSource for Fake {
         });
         Box::pin(async move { r })
     }
+}
+
+/// The Message of an action.
+pub fn target(action: &Action) -> &str {
+    let (Action::SetFlags { remote_id, .. }
+    | Action::Move { remote_id, .. }
+    | Action::Trash { remote_id }
+    | Action::Delete { remote_id }) = action;
+    remote_id
 }
 
 impl MailSubmission for Fake {
