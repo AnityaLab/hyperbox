@@ -422,8 +422,7 @@ impl Queue {
         let deletes = crate::deletes::rename(&tx, account, old, new)?;
         crate::edits::prune(&tx, account, new)?;
         keep_in_full_sync(&tx, account, new)?;
-        tx.execute("DELETE FROM action_edits WHERE id = 1", [])
-            .db()?;
+        crate::edits::clear(&tx, account, old)?;
         tx.commit().db()?;
         self.deletes_pending |= deletes;
         Ok(())
@@ -449,8 +448,7 @@ impl Queue {
     ) -> Result<()> {
         let tx = self.conn.transaction().db()?;
         hold_jobs(&tx, account, remote_id, header, folder)?;
-        tx.execute("DELETE FROM action_edits WHERE id = 1", [])
-            .db()?;
+        crate::edits::clear(&tx, account, remote_id)?;
         tx.commit().db()?;
         self.deletes_pending = true;
         Ok(())
@@ -634,12 +632,13 @@ pub fn add_action(
     // A new action on the Message is the person's retry of its waiting and failed jobs: they
     // merge with it as unsent jobs, and start their count again. (The merge below also moves
     // jobs from row to row, so a count could not stay with its job.)
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE actions SET attempts = 0, next_at = 0, error_kind = NULL, error = NULL,
              state = CASE state WHEN 'failed' THEN ? ELSE state END
          WHERE account = ? AND remote_id = ? AND state IN ('queued', 'held', 'failed')",
-        params![state, account.0, target.remote_id],
     )
+    .db()?
+    .execute(params![state, account.0, target.remote_id])
     .db()?;
     let mut unsent: Vec<(i64, Action)> = all
         .into_iter()
@@ -813,12 +812,11 @@ pub(crate) fn keep_in_full_sync(
 }
 
 fn update(conn: &Connection, id: i64, action: &Action) -> Result<()> {
-    conn.execute(
-        "UPDATE actions SET job = ? WHERE id = ?",
-        params![json(&Job::Apply(action.clone()))?, id],
-    )
-    .db()
-    .map(drop)
+    conn.prepare_cached("UPDATE actions SET job = ? WHERE id = ?")
+        .db()?
+        .execute(params![json(&Job::Apply(action.clone()))?, id])
+        .db()
+        .map(drop)
 }
 
 /// The Message's jobs in these states, in order.

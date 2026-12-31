@@ -1,8 +1,10 @@
 //! Per-message actions are journaled before the corresponding mail-store write.
 
+use std::collections::{BTreeMap, HashMap};
+
 use hyperbox_core::archive;
 use hyperbox_core::contract::model::{
-    Account, AccountId, ArchiveMode, FlagChanges, Folder, FolderId, FolderRole, MailBackend,
+    Account, AccountId, ArchiveMode, FlagChanges, Flags, Folder, FolderId, FolderRole, MailBackend,
     MessageId, MessageMeta, ThreadId,
 };
 use hyperbox_core::contract::source::Action;
@@ -11,7 +13,7 @@ use hyperbox_core::contract::{Error, Result};
 
 use crate::db::State;
 use crate::delta;
-use crate::edits::Projection;
+use crate::edits::{Intent, Projection};
 
 pub fn set_flags(s: &mut State, id: MessageId, changes: FlagChanges) -> Result<Changed> {
     let meta = message(s.store.as_ref(), id)?;
@@ -23,6 +25,92 @@ pub fn set_flags(s: &mut State, id: MessageId, changes: FlagChanges) -> Result<C
     let State { store, queue } = s;
     queue.edit(store.as_mut(), &meta, action, Projection::Flags(flags))?;
     Ok(Changed::all(meta.account))
+}
+
+/// A change of the flags of one Message, for [`crate::Engine::mark`]. The caller read the Message
+/// before, so that this change does not read its body again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub message: MessageId,
+    pub account: AccountId,
+    pub remote_id: String,
+    /// The Message-ID header.
+    pub header: Option<String>,
+    pub changes: FlagChanges,
+}
+
+impl Mark {
+    pub fn new(meta: MessageMeta, changes: FlagChanges) -> Self {
+        Self {
+            message: meta.id,
+            account: meta.account,
+            remote_id: meta.remote_id,
+            header: meta.message_id,
+            changes,
+        }
+    }
+}
+
+/// What [`crate::Engine::mark`] did.
+#[derive(Debug, Default)]
+pub struct Marked {
+    /// The Messages that changed. One that had the mark before is not here.
+    pub messages: Vec<MessageId>,
+    /// Why the Messages of an Account, and of the ones after it, did not change.
+    pub error: Option<Error>,
+}
+
+/// Changes many Messages of any Accounts, each Account in one write of the store
+/// ([`crate::queue::Queue::write_edits`]). Returns the Accounts that changed too. The flags count as they are now, not as they were when the caller
+/// read the Message. A Message that is gone is left out; `Error::NotFound` when none is left.
+pub fn mark(s: &mut State, marks: Vec<Mark>) -> Result<(Vec<AccountId>, Marked)> {
+    let State { store, queue } = s;
+    let store = store.as_mut();
+    let asked = marks.len();
+    let mut gone = 0;
+    let mut now: HashMap<MessageId, Flags> = HashMap::new();
+    let mut edits: BTreeMap<AccountId, Vec<(String, Intent)>> = BTreeMap::new();
+    let mut messages: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
+    for mut mark in marks {
+        let mut state = store.message_state(mark.account, &mark.remote_id)?;
+        if state.is_none() {
+            // A move can have given it another id at the server since.
+            match message(store, mark.message) {
+                Ok(meta) => {
+                    state = Some((meta.flags, meta.folders.clone()));
+                    mark = Mark::new(meta, mark.changes);
+                }
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let Some((flags, folders)) = state else {
+            gone += 1;
+            continue;
+        };
+        let flags = now.get(&mark.message).copied().unwrap_or(flags);
+        let after = delta::with_changes(flags, mark.changes);
+        if after == flags {
+            continue;
+        }
+        let action = Action::SetFlags {
+            remote_id: mark.remote_id.clone(),
+            changes: mark.changes,
+        };
+        let intent = Intent::flags(action, after, mark.header, (flags, folders));
+        let edits = edits.entry(mark.account).or_default();
+        edits.push((mark.remote_id, intent));
+        if now.insert(mark.message, after).is_none() {
+            messages.entry(mark.account).or_default().push(mark.message);
+        }
+    }
+    if asked > 0 && gone == asked {
+        return Err(Error::NotFound("These messages are gone.".into()));
+    }
+    let (accounts, error) = queue.write_edits(store, edits)?;
+    let changed = accounts.iter().filter_map(|a| messages.remove(a));
+    let messages = changed.flatten().collect();
+    Ok((accounts, Marked { messages, error }))
 }
 
 /// Takes the Thread's Messages that are in the Inbox out of it; the others (a Sent copy) stay

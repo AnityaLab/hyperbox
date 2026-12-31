@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use super::settings::{self as agent_settings, SnippetUndo};
 use crate::attachment_files;
 use crate::attachment_kind::{self, Kind as AttachmentKind};
-use crate::commands::{self, Undo};
+use crate::commands::{self, ThreadMark, Undo};
 use crate::compose::sender;
 use crate::compose::{self, Contacts, Field, Kind, Recipient, Start};
 use crate::service::{Service, service};
@@ -863,10 +863,10 @@ impl Host for AppHost {
         let engine = &self.s().engine;
         let id = ThreadId(thread);
         let undo = match action {
-            Organize::Read => commands::set_unread(engine, id, false).await?,
-            Organize::Unread => commands::set_unread(engine, id, true).await?,
-            Organize::Star => commands::set_starred(engine, id, true).await?,
-            Organize::Unstar => commands::set_starred(engine, id, false).await?,
+            Organize::Read => commands::mark_thread(engine, id, ThreadMark::Read).await?,
+            Organize::Unread => commands::mark_thread(engine, id, ThreadMark::Unread).await?,
+            Organize::Star => commands::mark_thread(engine, id, ThreadMark::Star).await?,
+            Organize::Unstar => commands::mark_thread(engine, id, ThreadMark::Unstar).await?,
             Organize::Archive => commands::archive(engine, id).await?,
             Organize::Unarchive => commands::unarchive(engine, id).await?,
             Organize::Move { to, from } => {
@@ -1639,7 +1639,7 @@ mod tests {
     fn undo_steps_read_back() {
         let steps = vec![
             Step::Mail(Undo::Flags {
-                messages: vec![(3, true, false)],
+                messages: vec![(3, None, Some(false))],
             }),
             Step::Mail(Undo::Unarchive { thread: 4 }),
             Step::Mail(Undo::Moved {
@@ -1656,6 +1656,12 @@ mod tests {
         assert!(matches!(back[0], Step::Mail(Undo::Archive { thread: 9 })));
         let back: Vec<Step> = serde_json::from_value(serde_json::json!(steps)).unwrap();
         assert_eq!(back.len(), 4);
+        // An older version saved both marks of each message.
+        let old = json!([{ "kind": "mail", "op": "flags", "messages": [[3, true, false]] }]);
+        let old: Vec<Step> = serde_json::from_value(old).unwrap();
+        assert!(
+            matches!(&old[0], Step::Mail(Undo::Flags { messages }) if *messages == [(3, Some(true), Some(false))])
+        );
         let Step::Mail(Undo::Moved { to: 5, messages }) = &back[2] else {
             panic!("{:?}", back[2]);
         };

@@ -108,3 +108,114 @@ impl Service {
         Ok(Some(switched))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use hyperbox_auth::MemorySecrets;
+    use hyperbox_conformance::gmail_imap::{self, ALL, INBOX, WORK};
+    use hyperbox_conformance::imap::{FakeImap, PASSWORD, USER};
+    use hyperbox_conformance::servers::{Mode, message, settings};
+    use hyperbox_conformance::tls::localhost;
+    use hyperbox_core::contract::model::{Account, FolderId, ProfileId};
+    use hyperbox_sync::AccountState;
+    use serde_json::json;
+
+    use super::*;
+
+    /// Gmail with one email in three labels, and a service with its Account.
+    fn with_gmail(files: &std::path::Path, gmail: bool) -> (FakeImap, &'static Service, Account) {
+        let secrets = Arc::new(MemorySecrets::new());
+        let service = super::super::tests::real_service(files, secrets);
+        let service: &'static Service = Box::leak(Box::new(service));
+        let (imap, account) = service.runtime.block_on(async {
+            let imap = gmail_imap::start(&localhost(), &[]).await;
+            let raw = message("1@example.com", "Gate");
+            gmail_imap::add(&mut imap.lock(), 1, 1, &raw, &[], &[INBOX, WORK]);
+            let nowhere = ([127, 0, 0, 1], 9).into();
+            let mut settings = settings((imap.address, Mode::Tls), (nowhere, Mode::Tls));
+            settings.imap.host = "127.0.0.1".into();
+            let account = service
+                .add_imap_account(
+                    USER,
+                    "Gmail",
+                    ProfileId::Generic,
+                    settings,
+                    PASSWORD.into(),
+                    None,
+                    None,
+                    gmail,
+                )
+                .await
+                .unwrap();
+            (imap, account)
+        });
+        (imap, service, account)
+    }
+
+    /// Waits until the Account is idle with labels or without.
+    fn idle(service: &Service, id: AccountId, labels: bool) -> Account {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let account = service.account(id).unwrap();
+            let idle = service.engine.account_state(id) == Some(AccountState::Idle);
+            if idle && account.semantics.no_folder == labels {
+                return account;
+            }
+            assert!(Instant::now() < end, "{account:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stored(service: &Service, id: AccountId) -> (Vec<String>, Vec<(FolderId, String)>) {
+        let read = service.engine.read(move |s| {
+            let folders = s.folders(id)?.into_iter().map(|f| (f.id, f.remote_id));
+            Ok((s.remote_ids(id)?, folders.collect()))
+        });
+        service.runtime.block_on(read).unwrap()
+    }
+
+    fn end(service: &Service) {
+        service.runtime.block_on(service.engine.shutdown());
+    }
+
+    /// The Folders keep their ids, so every choice that names one stays: the order, the archive
+    /// folder, the notifications, the open folder.
+    #[test]
+    fn an_account_from_before_moves_by_itself_and_keeps_its_choices() {
+        let files = tempfile::tempdir().unwrap();
+        let (_imap, service, account) = with_gmail(files.path(), false);
+        let id = account.id;
+        idle(service, id, false);
+        let (mails, folders) = stored(service, id);
+        assert_eq!(mails, [format!("{INBOX}/101:1")]);
+        let archive = folders.iter().find(|f| f.1 == ALL).unwrap().0;
+        let mut chosen = service.account(id).unwrap();
+        chosen.settings = json!({ "archive_folder": archive.0, "sync_days": "all" });
+        service
+            .runtime
+            .block_on(service.engine.update_account(chosen.clone()))
+            .unwrap();
+        service.engine.select_folder(id, Some(WORK.into()));
+
+        service.watch_for_gmail();
+        let moved = idle(service, id, true);
+        assert_eq!(stored(service, id), (vec!["gm:1".into()], folders));
+        assert_eq!(moved.settings, chosen.settings);
+        assert_eq!(moved.mail, chosen.mail);
+        assert_eq!(service.engine.selected_folder(id), Some(WORK.into()));
+        end(service);
+    }
+
+    /// The check of the server at setup said that it is Gmail.
+    #[test]
+    fn a_new_account_starts_with_the_ids_of_gmail() {
+        let files = tempfile::tempdir().unwrap();
+        let (_imap, service, account) = with_gmail(files.path(), true);
+        idle(service, account.id, true);
+        assert_eq!(stored(service, account.id).0, ["gm:1"]);
+        end(service);
+    }
+}

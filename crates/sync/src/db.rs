@@ -45,6 +45,26 @@ impl Db {
         self.call_held(None, f).await
     }
 
+    /// Reads the store. The jobs of a large change can still wait for their slice
+    /// ([`Db::publish_edits`]), because the store has the change already.
+    pub async fn read<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn Store) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.run(None, false, move |s| f(s.store.as_ref())).await
+    }
+
+    /// Publishes the jobs of a large change in slices, so that a short call gets the lock between
+    /// them. A call that needs the queue publishes the rest first ([`Queue::recover_edit`]).
+    pub async fn publish_edits(&self) -> Result<()> {
+        const SLICE: usize = 1000;
+        while self
+            .run(None, false, |s| s.queue.publish_edits(SLICE))
+            .await?
+        {}
+        Ok(())
+    }
+
     /// A place in the line for a [`Db::call_held`] that starts later: whoever waits for the
     /// calls in flight waits for that one too. `None` when someone waits already.
     pub(crate) fn hold(&self) -> Option<Hold> {
@@ -55,6 +75,16 @@ impl Db {
     pub(crate) async fn call_held<R: Send + 'static>(
         &self,
         hold: Option<Hold>,
+        f: impl FnOnce(&mut State) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.run(hold, true, f).await
+    }
+
+    /// `queued`: `f` needs every job in the queue.
+    async fn run<R: Send + 'static>(
+        &self,
+        hold: Option<Hold>,
+        queued: bool,
         f: impl FnOnce(&mut State) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let open = match hold {
@@ -71,11 +101,12 @@ impl Db {
             // A panic in an earlier call rolled its SQLite transaction back: the data is whole.
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             let State { store, queue } = &mut *state;
-            if let Some(account) = queue.recover_edit(store.as_mut())? {
-                let _ = events.send(crate::Event::ThreadsChanged { account });
-            }
-            for account in queue.recover_deletes(store.as_mut())? {
-                let _ = events.send(crate::Event::ThreadsChanged { account });
+            if queued || !queue.store_is_whole() {
+                let mut changed = queue.recover_edit(store.as_mut())?;
+                changed.extend(queue.recover_deletes(store.as_mut())?);
+                for account in changed {
+                    let _ = events.send(crate::Event::ThreadsChanged { account });
+                }
             }
             f(&mut state)
         })

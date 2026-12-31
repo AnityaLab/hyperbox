@@ -622,11 +622,10 @@ async fn older_mail_still_comes_after_the_move() {
         for n in 1..=8 {
             gmail::add(&mut s, n, n, &mail(n), &[], &[INBOX, WORK]);
         }
-        let today = jiff::Timestamp::now().strftime("%d-%b-%Y %H:%M:%S +0000");
         for path in [INBOX, WORK, ALL] {
-            for n in 6..=8 {
+            for n in 1..=5 {
                 let uid = uid_of(&mut s, path, n);
-                s.message(path, uid).date = today.to_string();
+                s.message(path, uid).date = "11-Nov-2020 10:00:00 +0000".into();
             }
         }
     }

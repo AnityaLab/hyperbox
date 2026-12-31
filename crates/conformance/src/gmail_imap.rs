@@ -58,16 +58,17 @@ pub async fn start(tls: &Tls, hidden: &[&str]) -> FakeImap {
     imap
 }
 
-/// Adds an email with these labels (as mailboxes). Its id is `id`; the conversation is `thread`.
+/// Adds an email of today with these labels (as mailboxes). Its id is `id`; the conversation is
+/// `thread`.
 pub fn add(s: &mut Server, id: u64, thread: u64, raw: &str, flags: &[&str], labels: &[&str]) {
-    let date = "11-Nov-2026 10:00:00 +0000";
+    let today = jiff::Timestamp::now().strftime("%d-%b-%Y %H:%M:%S +0000");
     let gmail = Gmail {
         id,
         thread,
         labels: (labels.iter().filter_map(|l| label(l)).map(str::to_owned)).collect(),
     };
     for path in homes(s, &gmail.labels) {
-        let uid = s.append(&path, raw, date, flags);
+        let uid = s.append(&path, raw, &today.to_string(), flags);
         s.message(&path, uid).gmail = Some(gmail.clone());
     }
 }
