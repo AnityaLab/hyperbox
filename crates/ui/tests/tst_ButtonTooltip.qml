@@ -28,22 +28,8 @@ Item {
     function away() { events.mouseMove(test, 2, 2, -1, Qt.NoButton, Qt.NoModifier) }
     function click() { events.mouseClick(button, button.width / 2, button.height / 2, Qt.LeftButton, Qt.NoModifier, -1) }
 
-    TestEvent { id: events }
-    Row {
-        x: 40; y: 40; spacing: 40
-        IconButton { id: icon; icon.name: "trash"; text: "Delete"; onClicked: test.clicks++ }
-        Button { id: wide; text: "Archive"; kbd: "E"; onClicked: test.clicks++ }
-    }
-    ActionBar {
-        id: bar
-        parent: test
-        count: 2
-        onStarClicked: starLabel = "Unstar"
-    }
-
-    StepDriver {
-        id: driver
-        steps: [icon, wide].flatMap(b => [
+    function stepsFor(b) {
+        return [
             { what: "the pointer is over the button", then: () => over(b) },
             { what: "its tooltip shows", until: () => b.tooltipWanted, then: () => click() },
             { what: "the click closes it", until: () => test.clicks > 0, then: () => {
@@ -63,7 +49,25 @@ Item {
                 b.parent.visible = true
                 away()
             } },
-        ]).concat([
+        ]
+    }
+
+    TestEvent { id: events }
+    Row {
+        x: 40; y: 40; spacing: 40
+        IconButton { id: icon; icon.name: "trash"; text: "Delete"; onClicked: test.clicks++ }
+        Button { id: wide; text: "Archive"; kbd: "E"; onClicked: test.clicks++ }
+    }
+    ActionBar {
+        id: bar
+        parent: test
+        count: 2
+        onStarClicked: starLabel = "Unstar"
+    }
+
+    StepDriver {
+        id: driver
+        steps: stepsFor(icon).concat(stepsFor(wide), [
             { what: "the bar opens", then: () => bar.open() },
             { what: "the bar is open", until: () => bar.opened, then: () => over(barButton("star")) },
             { what: "the tooltip of Star", until: () => test.button.tooltipWanted, then: () => click() },
