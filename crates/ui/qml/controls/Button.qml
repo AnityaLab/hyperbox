@@ -206,8 +206,8 @@ T.Button {
         // hides does not run it on every button.
         enabled: !control.enabled && control.tooltip !== "" && control.visible
     }
-    // A button that hides or stops working under the pointer keeps its `hovered`.
-    readonly property bool pointerOver: (hovered && enabled && visible)
+    // A button that stops working under the pointer keeps its `hovered`.
+    readonly property bool pointerOver: (hovered && enabled)
         || (parentHover.hovered && control.visible && control.contains(control.mapFromItem(control.parent, parentHover.point.position)))
 
     // A click closes the tooltip until the pointer leaves: it would cover what the click brings,

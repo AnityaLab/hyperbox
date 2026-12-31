@@ -90,7 +90,9 @@ Item {
                 check(chosen(), "the selection stays")
                 key(Qt.Key_U)
             } },
-            { what: "U marks them", until: () => said("Marked 2 threads as unread") || said("Marked 2 threads as read"), then: () => {
+            { what: "U marks them", until: () => said("Marked 2 threads as unread") || said("Marked 2 threads as read"), then: () => key(Qt.Key_V) },
+            { what: "V opens Move, or says why it is off", until: () => shell.readerActions.picker.visible || shell.actionBar.moveReasonShown, then: () => {
+                shell.readerActions.dismiss()
                 threads.clearChecked()
                 shell.toast.dismiss()
             } },

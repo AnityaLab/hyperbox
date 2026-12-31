@@ -521,10 +521,15 @@ struct Loaded {
 }
 
 /// The first `limit` Threads that stay, with the `leaving` ones between them.
-fn window(threads: &mut Vec<ThreadRow>, limit: u32, leaving: &HashSet<ThreadId>) {
+fn window<T>(
+    threads: &mut Vec<T>,
+    id: impl Fn(&T) -> ThreadId,
+    limit: u32,
+    leaving: &HashSet<ThreadId>,
+) {
     let mut room = limit;
     threads.retain(|t| {
-        if leaving.contains(&t.id) {
+        if leaving.contains(&id(t)) {
             return true;
         }
         let fits = room > 0;
@@ -915,7 +920,7 @@ impl qobject::ThreadListModel {
                     }
                     let query = view.query(store)?;
                     let mut threads = store.threads(&query, page)?;
-                    window(&mut threads, limit, &leaving);
+                    window(&mut threads, |t| t.id, limit, &leaving);
                     let matches = store.count(&query)?;
                     if !view.only.any() {
                         // The Threads of fired reminders are on top; one the store's Inbox
@@ -1918,6 +1923,27 @@ impl qobject::ThreadListModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An archive of the first page: the store still lists it, and the page after it shows.
+    #[test]
+    fn the_threads_that_leave_take_no_room_in_the_page() {
+        let page = |leaving: &[i64], limit| {
+            let mut threads: Vec<ThreadId> = (1..=8).map(ThreadId).collect();
+            let leaving = leaving.iter().copied().map(ThreadId).collect();
+            window(&mut threads, |t| *t, limit, &leaving);
+            threads.iter().map(|t| t.0).collect::<Vec<_>>()
+        };
+        assert_eq!(page(&[], 3), [1, 2, 3]);
+        assert_eq!(page(&[1, 2, 3], 3), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(page(&[2, 8], 3), [1, 2, 3, 4, 8]);
+    }
+
+    #[test]
+    fn a_thread_stays_out_until_a_read_that_started_after_its_action() {
+        assert!(Hidden::Pending.holds(9));
+        assert!(Hidden::Until(5).holds(4));
+        assert!(!Hidden::Until(5).holds(5));
+    }
 
     #[test]
     fn mixed_starred_view_uses_remote_and_local_sources_in_the_chosen_scope() {
