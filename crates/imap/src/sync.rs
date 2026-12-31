@@ -57,7 +57,7 @@ use hyperbox_core::contract::source::{Change, Changes, RemoteSummary, StoredMess
 use hyperbox_core::contract::{Error, Result};
 
 use crate::cursor::{
-    FolderState, Loc, State, below_for, hash_message_id, is_searchable_message_id,
+    FolderState, Loc, State, below_for, hash_message_id, is_searchable_message_id, parse_remote_id,
 };
 use crate::gmail;
 use crate::limits::SearchForm;
@@ -100,6 +100,7 @@ const MOST_GIVEN: u32 = 20_000;
 pub(crate) type ClosedCopies = HashMap<String, Option<String>>;
 
 /// `full`: a person asked to refresh, so no mailbox is skipped after STATUS (contract v14c).
+/// `landed`: the new ids of copies that Hyperbox moved, by the id before the move.
 pub(crate) async fn sync(
     session: &mut Session,
     since: Option<&SyncCursor>,
@@ -107,8 +108,9 @@ pub(crate) async fn sync(
     window_days: Option<u32>,
     now: u64,
     full: bool,
+    landed: &HashMap<String, String>,
 ) -> Result<(Changes, ClosedCopies)> {
-    run_sync(session, since, limit, window_days, now, full)
+    run_sync(session, since, limit, window_days, now, full, landed)
         .await
         .map_err(|e| match e {
             Error::Rejected(message) => Error::Server {
@@ -126,6 +128,7 @@ async fn run_sync(
     window_days: Option<u32>,
     now: u64,
     full: bool,
+    landed: &HashMap<String, String>,
 ) -> Result<(Changes, ClosedCopies)> {
     let mut state = account_state(since)?;
     let boundaries = delivery_boundaries(&state);
@@ -253,6 +256,7 @@ async fn run_sync(
     }
 
     let vanished = std::mem::take(&mut run.vanished);
+    let moved = moved_copies(&state, &vanished, landed);
     let mut promoted = resolve_gone(&mut state, &mut run, &vanished, true);
     for id in &gone {
         trusted.remove(id);
@@ -291,7 +295,10 @@ async fn run_sync(
     let mut unread = HashSet::new();
     let mut asked: HashSet<Loc> = headers.keys().copied().collect();
     let (picks, picked_locs) = loop {
-        let picks = pick(&scans, count, &unread);
+        let mut picks = pick(&scans, count, &unread);
+        let taken: HashSet<(usize, usize)> = picks.iter().copied().collect();
+        let beyond = places_of(&scans, &moved, &unread).filter(|place| !taken.contains(place));
+        picks.extend(beyond);
         let locs: Vec<Loc> = picks
             .iter()
             .map(|&(s, i)| Loc {
@@ -308,7 +315,12 @@ async fn run_sync(
         unread.extend(refused.into_keys());
     };
 
-    run.record_arrivals(&state, &boundaries, &picked_locs);
+    let arrived: Vec<Loc> = picked_locs
+        .iter()
+        .copied()
+        .filter(|loc| !moved.contains(loc))
+        .collect();
+    run.record_arrivals(&state, &boundaries, &arrived);
     let picked: Vec<(Loc, Fetched)> = picked_locs
         .iter()
         .filter_map(|loc| headers.remove(loc).map(|f| (*loc, f)))
@@ -1249,6 +1261,51 @@ async fn dated(session: &mut Session, uids: &UidSet) -> Result<Vec<Candidate>> {
     let mut candidates: Vec<Candidate> = answer.messages.iter().map(candidate).collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.uid));
     Ok(candidates)
+}
+
+/// Where Hyperbox moved the gone copies whose Message has another copy. The page takes them all:
+/// else the other copy names the Message without the new mailbox, and the moved copy comes pages
+/// later as new mail, so the store could not tell that it is the same Message.
+fn moved_copies(
+    state: &State,
+    vanished: &BTreeSet<Loc>,
+    landed: &HashMap<String, String>,
+) -> HashSet<Loc> {
+    if landed.is_empty() {
+        return HashSet::new();
+    }
+    let own = vanished.iter().filter(|&&loc| !state.is_alias(loc));
+    own.filter_map(|&loc| {
+        let (path, uidvalidity, uid) = parse_remote_id(landed.get(&state.remote_id(loc))?)?;
+        let folder = state.by_path(path)?;
+        let copies = state.aliases_of(loc);
+        let stays = copies.iter().any(|copy| !vanished.contains(copy));
+        (stays && folder.uidvalidity == uidvalidity).then_some(Loc {
+            folder: folder.id,
+            uid,
+        })
+    })
+    .collect()
+}
+
+/// The candidates among `locs`, as (scan, candidate) pairs, without the mailboxes in `unread`.
+fn places_of(
+    scans: &[Scan],
+    locs: &HashSet<Loc>,
+    unread: &HashSet<u32>,
+) -> impl Iterator<Item = (usize, usize)> {
+    let read = scans.iter().enumerate();
+    read.filter(|(_, scan)| !unread.contains(&scan.id))
+        .flat_map(move |(s, scan)| {
+            let candidates = scan.candidates.iter().enumerate();
+            candidates.filter_map(move |(i, c)| {
+                let loc = Loc {
+                    folder: scan.id,
+                    uid: c.uid,
+                };
+                locs.contains(&loc).then_some((s, i))
+            })
+        })
 }
 
 /// Applies gone copies to the state. A gone alias changes its Message's Folders; a gone

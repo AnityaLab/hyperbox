@@ -12,7 +12,7 @@ use hyperbox_core::contract::source::{Action, Applied, MailSource};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_imap::ImapSource;
 
-use crate::imap::{PLAIN, QRESYNC, World, sync_all};
+use crate::imap::{PLAIN, QRESYNC, World, new_messages, sync_all};
 use crate::marks::{DAY1, bulk, commands, fill};
 
 const MOVE_ONLY: &[&str] = &["MOVE"];
@@ -739,6 +739,49 @@ async fn a_large_archive_goes_back() {
         let results = bulk(&source, &back).await;
         assert_eq!(right_ids(&world, &results), 0);
         all_once_in(&world, "INBOX", 2000);
+    }
+}
+
+/// An email with another copy gets the id of a copy after its move. The page that takes the old id
+/// away gives the email with all its mailboxes, also when the target has more new emails than a
+/// page: the store keeps its row, so an Undo finds it.
+#[tokio::test]
+async fn the_page_without_the_old_id_names_the_new_mailbox() {
+    for (capabilities, target) in [(QRESYNC, "Archive"), (PLAIN, "Archive"), (QRESYNC, "Later")] {
+        let world = inbox(capabilities, 200).await;
+        {
+            let mut s = world.imap.lock();
+            s.add_mailbox("Copies", &[], 201);
+            s.add_mailbox("Later", &[], 202);
+            for uid in 1..=70 {
+                s.copy("INBOX", uid, "Copies");
+            }
+        }
+        let source = world.source();
+        let (_, cursor) = sync_all(&source, None, 500).await;
+        let actions: Vec<Action> = (1..=200).map(|uid| move_to(target, uid)).collect();
+        let results = bulk(&source, &actions).await;
+        assert_eq!(right_ids(&world, &results), 70);
+        // A new email is no part of the move.
+        let new = message("new@example.com", "one");
+        world.imap.lock().append(target, &new, DAY1, &[]);
+        let (calls, cursor) = sync_all(&source, Some(cursor), 50).await;
+        assert!(calls.len() > 2, "{} pages", calls.len());
+        let mut shown = BTreeMap::new();
+        for (page, changes) in calls.iter().enumerate() {
+            for mail in new_messages(changes) {
+                let folders: BTreeSet<_> = mail.folders.iter().cloned().collect();
+                let had = shown.insert(name(&mail.headers), (page, folders));
+                assert_eq!(had, None, "{}", mail.remote_id);
+            }
+        }
+        for uid in 1..=70 {
+            let both = BTreeSet::from(["Copies".to_owned(), target.to_owned()]);
+            assert_eq!(shown[&original(uid)], (0, both), "{uid}");
+        }
+        assert_eq!(shown.len(), 201);
+        let (calls, _) = sync_all(&source, Some(cursor), 50).await;
+        assert_eq!(calls.concat(), []);
     }
 }
 

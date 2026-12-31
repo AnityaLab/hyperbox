@@ -48,6 +48,8 @@ pub(crate) struct Recent {
     alone: HashSet<String>,
     /// Messages that got a copy.
     copied: HashSet<String>,
+    /// Where the own copy of a Message with other copies went, by the id that it had.
+    landed: HashMap<String, String>,
     /// Messages of a move without an end, by the id that they had: the email, and where it went.
     cut: HashMap<String, (Identity, String)>,
 }
@@ -59,7 +61,13 @@ impl Recent {
         if complete {
             self.alone.clear();
             self.copied.clear();
+            self.landed.clear();
         }
+    }
+
+    /// The new ids of the copies that moved since the last complete sync, by the id before.
+    pub(crate) fn landed(&self) -> HashMap<String, String> {
+        self.landed.clone()
     }
 
     pub(crate) fn is_alone(&self, remote_id: &str) -> bool {
@@ -160,19 +168,20 @@ impl Mail<'_> {
         if !self.leaves && !self.landed {
             return Applied::Unchanged;
         }
-        let place = if self.leaves {
-            self.moved.as_ref()
-        } else {
-            Some(&self.own)
-        };
-        match place.filter(|_| self.has_one_place() && !self.elsewhere) {
-            Some(Place {
-                path,
-                uidvalidity: Some(uidvalidity),
-                uid,
-            }) => Applied::Renamed(remote_id_of(path, *uidvalidity, *uid)),
+        match self.new_id() {
+            Some(id) if self.has_one_place() && !self.elsewhere => Applied::Renamed(id),
             _ => Applied::Unknown,
         }
+    }
+
+    /// The id of the own copy where it is now, when it left the mailbox of its `remote_id`.
+    fn new_id(&self) -> Option<String> {
+        let place = match self.leaves {
+            true => self.moved.as_ref()?,
+            false if self.landed => &self.own,
+            false => return None,
+        };
+        Some(remote_id_of(&place.path, place.uidvalidity?, place.uid))
     }
 }
 
@@ -375,6 +384,9 @@ fn remember(copies: &mut CopyMarks, mail: &Mail, result: &Option<Result<Applied>
     match result {
         Some(Ok(applied)) => {
             recent.cut.remove(mail.remote_id);
+            if let (Applied::Unknown, Some(new)) = (applied, mail.new_id()) {
+                recent.landed.insert(mail.remote_id.to_owned(), new);
+            }
             if let Applied::Renamed(new) = applied {
                 recent.alone.insert(new.clone());
             } else if !mail.targets.is_empty() {

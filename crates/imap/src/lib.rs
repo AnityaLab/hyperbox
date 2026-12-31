@@ -362,7 +362,9 @@ impl ImapSource {
         let full = seen != self.refresh.done.load(Ordering::Relaxed);
         let mut c = self.connection(&mut slot).await?;
         let now = self.clock.now();
-        let result = sync::sync(&mut c, since, limit, self.window_days, now, full).await;
+        let landed = self.copy_marks.lock().await.recent.landed();
+        let window = self.window_days;
+        let result = sync::sync(&mut c, since, limit, window, now, full, &landed).await;
         let mut waiting = Ok(());
         if let Ok((changes, _)) = &result {
             self.learn_copies(&changes.cursor).await;
