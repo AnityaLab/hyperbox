@@ -212,7 +212,7 @@ impl MailSource for GraphMail {
     ) -> BoxFuture<'a, contract::Result<Option<Vec<u8>>>> {
         let lane = match priority {
             Priority::Now => Lane::Now,
-            Priority::Bulk => Lane::Sync,
+            Priority::Bulk => Lane::Bulk,
             Priority::Background => Lane::Background,
         };
         Box::pin(async move {

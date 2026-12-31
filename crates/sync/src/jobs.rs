@@ -36,6 +36,7 @@
 //! their order does not change what the server has at the end, and one Message that the server
 //! cannot change does not stop the account's other changes.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -45,6 +46,7 @@ use hyperbox_core::contract::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::account::SMALL_GROUP;
 use crate::delta;
 use crate::edits::AfterMove;
 use crate::queue::{Db, Queue, json, parse};
@@ -143,6 +145,62 @@ const READY: &str = "a.account = ?1 AND a.state = 'queued' AND NOT EXISTS (
 
 /// For a group, [`Queue::claim_group`] looks at this many times its size of the waiting jobs.
 const LOOK: usize = 4;
+
+/// The small changes of an Account, at most [`SMALL_GROUP`]: they came after the jobs that the
+/// first claim saw. When more wait, they are a large change too, and all go in the order of the
+/// queue.
+#[derive(Debug)]
+pub(crate) struct Small {
+    /// The newest job that a claim saw.
+    seen: i64,
+    ids: Vec<i64>,
+}
+
+impl Small {
+    /// All the jobs of now wait in the order of the queue.
+    fn from_now(conn: &Connection) -> Result<Self> {
+        let seen = conn
+            .query_row("SELECT coalesce(max(id), 0) FROM actions", [], |r| r.get(0))
+            .db()?;
+        Ok(Self {
+            seen,
+            ids: Vec::new(),
+        })
+    }
+
+    /// Adds the jobs since the last look, when they are few, and forgets those that ended.
+    fn look(&mut self, conn: &Connection, account: AccountId) -> Result<()> {
+        let ids = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<i64>> {
+            conn.prepare_cached(sql)
+                .db()?
+                .query_map(params, |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()
+        };
+        if !self.ids.is_empty() {
+            self.ids = ids(
+                "SELECT a.id FROM json_each(?) j CROSS JOIN actions a ON a.id = j.value",
+                &[&json(&self.ids)?],
+            )?;
+        }
+        let new = ids(
+            "SELECT id FROM actions WHERE account = ? AND state = 'queued' AND id > ?
+             ORDER BY id LIMIT ?",
+            &[&account.0, &self.seen, &(SMALL_GROUP as i64 + 1)],
+        )?;
+        let Some(&last) = new.last() else {
+            return Ok(());
+        };
+        if self.ids.len() + new.len() <= SMALL_GROUP {
+            self.seen = last;
+            self.ids.extend(new);
+        } else {
+            *self = Self::from_now(conn)?;
+        }
+        Ok(())
+    }
+}
 
 /// A job that failed for good, for the person to retry or discard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +309,9 @@ impl Queue {
     /// the same change of other Messages: at most `limit` jobs, now `sending`. A job that the
     /// server failed before goes alone.
     ///
+    /// The oldest of the small changes goes first ([`Small`]): the person waits for it, and not
+    /// for each part of a large change.
+    ///
     /// It looks at a few times `limit` of the waiting jobs, not at all of them: the queue can hold
     /// thousands.
     pub fn claim_group(
@@ -260,23 +321,52 @@ impl Queue {
         limit: usize,
     ) -> Result<Vec<Queued>> {
         let tx = self.conn.transaction().db()?;
-        let first = tx
-            .prepare_cached(&format!(
-                "SELECT a.id, a.job, a.raw, a.header, a.attempts FROM actions a
-                 WHERE {READY} AND a.next_at <= ?2 ORDER BY a.id LIMIT 1"
+        let small = match self.small.entry(account) {
+            Entry::Occupied(small) => {
+                let small = small.into_mut();
+                small.look(&tx, account)?;
+                small
+            }
+            Entry::Vacant(entry) => entry.insert(Small::from_now(&tx)?),
+        };
+        let columns = "a.id, a.job, a.raw, a.header, a.attempts";
+        let row = |r: &rusqlite::Row| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, u32>(4)?,
             ))
-            .db()?
-            .query_row(params![account.0, now_ms], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<Vec<u8>>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, u32>(4)?,
+        };
+        let mut first = None;
+        let mut limit = limit;
+        if !small.ids.is_empty() {
+            // CROSS JOIN: SQLite reads only these jobs, not all that wait.
+            first = tx
+                .prepare_cached(&format!(
+                    "SELECT {columns} FROM json_each(?3) j CROSS JOIN actions a ON a.id = j.value
+                     WHERE {READY} AND a.next_at <= ?2 ORDER BY a.id LIMIT 1"
                 ))
-            })
-            .optional()
-            .db()?;
+                .db()?
+                .query_row(params![account.0, now_ms, json(&small.ids)?], row)
+                .optional()
+                .db()?;
+            if first.is_some() {
+                limit = limit.min(SMALL_GROUP);
+            }
+        }
+        if first.is_none() {
+            first = tx
+                .prepare_cached(&format!(
+                    "SELECT {columns} FROM actions a
+                     WHERE {READY} AND a.next_at <= ?2 ORDER BY a.id LIMIT 1"
+                ))
+                .db()?
+                .query_row(params![account.0, now_ms], row)
+                .optional()
+                .db()?;
+        }
         let Some((id, job, raw, header, attempts)) = first else {
             return Ok(Vec::new());
         };

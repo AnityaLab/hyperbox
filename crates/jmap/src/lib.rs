@@ -265,7 +265,7 @@ impl MailSource for Jmap {
 fn lane(priority: Priority) -> Lane {
     match priority {
         Priority::Now => Lane::Now,
-        Priority::Bulk => Lane::Sync,
+        Priority::Bulk => Lane::Bulk,
         Priority::Background => Lane::Background,
     }
 }

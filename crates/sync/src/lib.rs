@@ -644,6 +644,7 @@ impl Engine {
             blocked: Default::default(),
             sync_works: std::sync::atomic::AtomicBool::new(true),
             jobs_wait_for_sync: Default::default(),
+            jobs_ask_for_sync: Default::default(),
             jobs_wait_for_keyring: Default::default(),
             pace: Default::default(),
             refused: Default::default(),
