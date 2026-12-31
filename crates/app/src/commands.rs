@@ -229,7 +229,7 @@ pub struct MovedThreads {
     pub error: Option<Error>,
 }
 
-/// Changes the Threads together. One that cannot change does not stop the others.
+/// Changes the Threads together, each one once. One that cannot change does not stop the others.
 async fn change_threads(engine: &Engine, changes: Vec<(ThreadId, Change)>) -> MovedThreads {
     let mut done = MovedThreads::default();
     let undos: Vec<_> = changes.iter().map(|(t, c)| (*t, undo_of(c))).collect();
@@ -497,17 +497,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_thread_that_cannot_move_does_not_stop_the_next_ones() {
-        let (t, thread) = thread(imap_account(), &[&["INBOX"]]).await;
+        let fake = Fake::new(imap_folders());
+        let mail = [(1, "INBOX"), (2, "INBOX"), (3, "Travel")];
+        let mail = mail.map(|(n, folder)| new(n, &[folder], Flags::default(), None));
+        fake.page(mail.to_vec(), "c1", false);
+        let t = setup(imap_account(), fake).await;
+        t.start();
+        run_for(1).await;
+        let (first, _) = t.find_remote("m1").await;
+        let (second, _) = t.find_remote("m2").await;
+        let (there, _) = t.find_remote("m3").await;
         let travel = t.folder_id("Travel").await;
         let moves = vec![
             (ThreadId(99), travel, None),
-            (thread, FolderId(99), None),
-            (thread, travel, None),
-            // It is in Travel now.
-            (thread, travel, None),
+            (first, FolderId(99), None),
+            (second, travel, None),
+            (there, travel, None),
         ];
         let moved = move_threads(&t.engine, moves).await;
-        assert_eq!(moved.threads, [thread]);
+        assert_eq!(moved.threads, [second]);
         assert_eq!(moved.undo.len(), 1);
         let error = moved.error;
         assert!(matches!(error, Some(Error::NotFound(_))), "{error:?}");
