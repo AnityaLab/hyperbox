@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod actions;
 mod folder_page;
+mod many;
 mod push;
 mod submit;
 mod sync;
@@ -45,6 +46,7 @@ async fn connect_reads_the_account_the_urls_and_the_limits() {
         Limits {
             calls: 16,
             objects: 500,
+            set_objects: 1000,
             request_bytes: 10_000_000,
             concurrent: 4,
         }
@@ -56,6 +58,7 @@ async fn limits_without_a_bound_are_clamped() {
     let fake = FakeJmap::start().await;
     fake.set_limit("maxCallsInRequest", json!(u64::MAX));
     fake.set_limit("maxObjectsInGet", json!(1e300));
+    fake.set_limit("maxObjectsInSet", json!(1e300));
     fake.set_limit("maxSizeRequest", json!(9_007_199_254_740_993_u64));
     fake.set_limit("maxConcurrentRequests", json!(2));
     let limits = client(&fake).connect().await.unwrap().limits;
@@ -64,6 +67,7 @@ async fn limits_without_a_bound_are_clamped() {
         Limits {
             calls: 16,
             objects: 500,
+            set_objects: 1000,
             request_bytes: 10 << 20,
             concurrent: 2,
         }
