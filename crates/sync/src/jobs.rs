@@ -56,8 +56,13 @@ pub enum Job {
     /// The Sent copy of a Message whose source keeps none (IMAP). The bytes are in the row.
     Append { folder: String, flags: Flags },
     /// Never sent: the server moved the Message to `folder` and did not say its new
-    /// `remote_id`. While this marker is there, the Message's jobs are held.
-    Moved { folder: Option<String> },
+    /// `remote_id`. While this marker is there, the Message's jobs are held. `found`: a page showed
+    /// the Message, and the marker has its new id ([`Queue::found_held`]).
+    Moved {
+        folder: Option<String>,
+        #[serde(default)]
+        found: bool,
+    },
 }
 
 impl Job {
@@ -106,6 +111,8 @@ pub struct Marker {
     pub remote_id: String,
     pub header: Option<String>,
     pub folder: Option<String>,
+    /// `remote_id` is the new one already.
+    pub found: bool,
 }
 
 /// Server errors that a job gets before it is `failed`. With [`wait_after`], 20 to 40 minutes of
@@ -550,11 +557,12 @@ impl Queue {
             .db()?;
         rows.into_iter()
             .map(|(id, remote_id, header, job)| match parse(&job)? {
-                Job::Moved { folder } => Ok(Marker {
+                Job::Moved { folder, found } => Ok(Marker {
                     id,
                     remote_id,
                     header,
                     folder,
+                    found,
                 }),
                 other => Err(Error::Storage(format!("not a marker: {other:?}"))),
             })
@@ -854,10 +862,27 @@ pub(crate) fn hold_jobs(
         conn,
         account,
         Some(&marker),
-        &Job::Moved { folder },
+        &Job::Moved {
+            folder,
+            found: false,
+        },
         &[],
         "held",
     )
+    .map(drop)
+}
+
+/// The `remote_id` of the marker is the new one from now on.
+pub(crate) fn mark_found(conn: &Connection, marker: &Marker) -> Result<()> {
+    let job = Job::Moved {
+        folder: marker.folder.clone(),
+        found: true,
+    };
+    conn.execute(
+        "UPDATE actions SET job = ? WHERE id = ?",
+        params![json(&job)?, marker.id],
+    )
+    .db()
     .map(drop)
 }
 

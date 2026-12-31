@@ -74,6 +74,7 @@ impl World {
         };
         let moved = Job::Moved {
             folder: Some("Archive".into()),
+            found: false,
         };
         let sql = match kind {
             Waiting::Changes => vec![job(&Job::Apply(star), "queued")],
@@ -98,7 +99,16 @@ impl World {
 
     fn save(&mut self, changes: Vec<Change>) -> Saved {
         let page = parse_page(self.account, changes, &self.folders, Read::Changes, 0);
-        save(&mut self.s, self.account, page, None, false, true).unwrap()
+        save(
+            &mut self.s,
+            self.account,
+            page,
+            Asked::after(0),
+            None,
+            false,
+            true,
+        )
+        .unwrap()
     }
 }
 
@@ -156,7 +166,7 @@ fn a_page_does_not_read_the_waiting_changes_of_other_messages() {
 fn a_sweep_does_not_read_the_waiting_changes_of_other_messages() {
     let each = steps_per_row(Waiting::Changes, |w| {
         let ids: Vec<String> = (0..500).map(|i| format!("x{i}")).collect();
-        sweep_chunk(&mut w.s, w.account, &ids, &[]).unwrap();
+        sweep_chunk(&mut w.s, w.account, &ids, &[], 0).unwrap();
     });
     assert!(each < 0.1, "{each} steps for each change");
 }
@@ -304,7 +314,7 @@ fn a_full_sync_keeps_a_message_with_a_waiting_change_and_forgets_the_others() {
     let ask = "INSERT INTO action_reconcile VALUES (?1, 'm1', 'flags', 1), (?1, 'm5', 'flags', 1)";
     w.s.queue.conn.execute(ask, [w.account.0]).unwrap();
     let ids: Vec<String> = (1..=5).map(|n| format!("m{n}")).collect();
-    assert!(sweep_chunk(&mut w.s, w.account, &ids, &[]).unwrap());
+    assert!(sweep_chunk(&mut w.s, w.account, &ids, &[], 0).unwrap());
     assert_eq!(
         w.s.store.remote_ids(w.account).unwrap(),
         ["m1", "m2", "m3", "m4"]

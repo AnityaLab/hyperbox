@@ -24,7 +24,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::delta::{self, Places};
 use crate::edits::{self, AfterMove, Resolution};
-use crate::jobs::{self, Marker, Queued, Target};
+use crate::finished;
+use crate::jobs::{self, Job, Marker, Queued, Target};
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -687,6 +688,15 @@ impl Queue {
             (None, None) => Vec::new(),
         };
         let folders = facts.places.known(folders);
+        if let Resolution::Accepted(after) = &resolution
+            && !matches!(
+                after,
+                Some(AfterMove::Rename { .. } | AfterMove::Hold { .. })
+            )
+            && let Job::Apply(action) = &job.job
+        {
+            finished::note(&tx, account, remote, action, after.is_some(), &folders)?;
+        }
         let left = facts.places.outside_bins(folders.clone());
 
         let accepted = match resolution {

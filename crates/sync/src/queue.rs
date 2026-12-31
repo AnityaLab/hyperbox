@@ -19,7 +19,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -305,6 +305,9 @@ impl Queue {
             }
             if version < 19 {
                 tx.execute_batch(crate::moving::gmail::SCHEMA).db()?;
+            }
+            if version < 20 {
+                tx.execute_batch(crate::finished::SCHEMA).db()?;
             }
             if tx
                 .prepare("PRAGMA foreign_key_check")
@@ -985,6 +988,7 @@ impl Queue {
             "sent_parts",
             "reply_watch",
             "deletes",
+            "finished",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE account = ?"),
@@ -1369,7 +1373,10 @@ mod tests {
             &queue.conn,
             AccountId(1),
             None,
-            &Job::Moved { folder: None },
+            &Job::Moved {
+                folder: None,
+                found: false,
+            },
             &[],
             "failed",
         )
