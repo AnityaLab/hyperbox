@@ -160,6 +160,9 @@ Item {
             } },
             { what: "one row, also behind more closed folders", then: () => {
                 is(names("Clients"), "Clients North/Contracts/2026/Q1/Signed École Projects Taxes", "the lines")
+                const row = folder("Signed")
+                const name = all(row, item => item.text === "Signed" && item.elide !== undefined)[0]
+                check(name && !name.truncated && name.mapToItem(row, name.implicitWidth, 0).x <= row.width, "a long way leaves the name its room")
                 click(arrow("Clients"), Qt.AltModifier)
             } },
             { what: "Alt opens it whole again", then: () => {

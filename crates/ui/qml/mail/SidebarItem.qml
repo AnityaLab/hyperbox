@@ -151,11 +151,12 @@ T.Button {
                 onNeededChanged: if (needed) active = true
                 Component.onCompleted: if (needed) active = true
                 visible: needed
-                width: item ? Math.max(Math.min(item.least, item.wanted), Math.min(item.wanted, words.width - Math.ceil(name.implicitWidth))) : 0
+                width: item?.implicitWidth ?? 0
                 sourceComponent: SidebarLead {
                     from: control.lead
                     to: control.leadTo
                     mix: control.leadMix
+                    room: words.width - Math.ceil(name.implicitWidth)
                 }
             }
             Label {
