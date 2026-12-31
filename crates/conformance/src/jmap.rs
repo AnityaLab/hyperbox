@@ -73,7 +73,7 @@ pub struct Fault {
 pub enum SetFault {
     /// This answer, and no change.
     Refused(Fault),
-    /// The connection ends after the change, in the middle of the answer.
+    /// The connection ends after the change, without an answer.
     Cut,
     /// The change is made, but the answer does not name this Email.
     Unnamed(&'static str),
@@ -541,7 +541,7 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
             "sessionState": session_state,
         }));
     match fault {
-        // More bytes than the body has: the server closes the connection when they are missing.
+        // Not the length of the body: hyper panics (in a debug build) and the connection ends.
         Some(SetFault::Cut) => answer.insert_header("content-length", "1000000"),
         _ => answer,
     }
