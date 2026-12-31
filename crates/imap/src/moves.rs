@@ -44,6 +44,9 @@ struct Identity {
 pub(crate) struct Recent {
     /// A sync was complete, so the state had each copy of its Messages.
     complete: bool,
+    /// A move looked in each mailbox for the copy that names its Message, with no sync before it.
+    /// The next moves leave this to the sync: after a restart, thousands can wait for it.
+    looked: bool,
     /// Messages of a sync that goes on. Their other copies can come in its next pages.
     fresh: HashSet<String>,
     /// New ids of moved Messages without another copy.
@@ -711,7 +714,7 @@ impl<'a> Group<'a> {
     async fn run<'m>(
         &self,
         session: &mut Session,
-        copies: &CopyMarks,
+        copies: &mut CopyMarks,
         account: &mut Account,
         mails: &mut [Mail<'m>],
         results: &mut Results,
@@ -737,7 +740,8 @@ impl<'a> Group<'a> {
             take_home(session, mails, results).await?;
         }
         empty_first(session, mails, results).await?;
-        self.stay_somewhere(session, account, &leaving, mails, results)
+        let recent = &mut copies.recent;
+        self.stay_somewhere(session, recent, account, &leaving, mails, results)
             .await?;
         // A plain EXPUNGE also removes other messages marked \Deleted in the mailbox, so a copy
         // leaves a mailbox only by MOVE or by UID EXPUNGE (UIDPLUS). Check before any change.
@@ -858,6 +862,7 @@ impl<'a> Group<'a> {
     async fn stay_somewhere(
         &self,
         session: &mut Session,
+        recent: &mut Recent,
         account: &mut Account,
         leaving: &[&str],
         mails: &mut [Mail<'_>],
@@ -879,7 +884,9 @@ impl<'a> Group<'a> {
         let renamed =
             |m: &Mail| (m.leaves || m.landed) && m.has_one_place() && !m.elsewhere && m.unknown;
         let left = open_places(mails, results, renamed);
-        if !left.is_empty() && !session.search_refused(SearchForm::Header) {
+        let leave_it = recent.looked && !recent.complete;
+        if !left.is_empty() && !leave_it && !session.search_refused(SearchForm::Header) {
+            recent.looked = true;
             for i in self
                 .outside(session, account, leaving, mails, &left, true)
                 .await?
@@ -887,7 +894,7 @@ impl<'a> Group<'a> {
                 mails[i].elsewhere = true;
             }
         }
-        if session.search_refused(SearchForm::Header) {
+        if leave_it || session.search_refused(SearchForm::Header) {
             for i in left {
                 mails[i].elsewhere |= mails[i].message_id.is_some();
             }

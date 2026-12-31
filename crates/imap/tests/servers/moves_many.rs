@@ -743,6 +743,39 @@ async fn a_large_archive_goes_back() {
     }
 }
 
+/// After a restart the queue goes out before the first sync, in small groups. Only the first group
+/// looks in each mailbox for a copy that would name its email: the sync names the others.
+#[tokio::test]
+async fn single_moves_before_the_first_sync_search_the_account_once() {
+    let world = inbox(QRESYNC, 40).await;
+    {
+        let mut s = world.imap.lock();
+        for n in 0..20 {
+            s.add_mailbox(&format!("Folder {n}"), &[], 300 + n);
+        }
+        s.copy("INBOX", 40, "Folder 7");
+    }
+    let (_, cursor) = sync_all(&world.source(), None, 500).await;
+    let source = world.source();
+    world.imap.lock().log.clear();
+    let mut results = Vec::new();
+    for uid in 1..=40 {
+        results.extend(bulk(&source, &[archive(uid)]).await);
+    }
+    let sent = commands(&world.imap.lock()).len();
+    println!("40 single moves before the first sync: {sent} commands");
+    assert!(sent <= 220, "{sent} commands");
+    assert_eq!(right_ids(&world, &results), 39);
+    assert_eq!(results[39], Ok(Applied::Unknown));
+    let (calls, _) = sync_all(&source, Some(cursor), 500).await;
+    let named = ids_of(&calls);
+    for uid in 1..=39 {
+        assert_eq!(places(&world)[&original(uid)], ["Archive"], "{uid}");
+        assert!(named[&original(uid)].starts_with("Archive"), "{uid}");
+    }
+    assert_eq!(places(&world)[&original(40)], ["Archive", "Folder 7"]);
+}
+
 /// The sync that follows a large archive has many pages. An Undo, and a move of other emails, go out
 /// between two of them, and they must not search each mailbox.
 #[tokio::test]
