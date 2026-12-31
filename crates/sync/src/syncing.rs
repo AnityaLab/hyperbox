@@ -387,6 +387,7 @@ impl Worker {
             .db
             .call(move |s| {
                 let places = delta::Places::new(&s.store.folders(account)?);
+                let alike = s.queue.alike(account, &markers)?;
                 let (mut released, mut dropped) = (false, 0);
                 for marker in &markers {
                     let place = s.queue.place_of_delete(account, &marker.remote_id)?;
@@ -398,12 +399,12 @@ impl Worker {
                     if let Some(place) = &place {
                         let found = match &marker.header {
                             Some(header) if destination.is_some() => {
-                                Some(s.queue.candidates(account, header, place)?)
+                                Some(s.queue.candidates(&alike, header, place)?)
                             }
                             _ => None,
                         };
                         if let Some([one]) = found.as_deref()
-                            && !s.queue.has_rival(account, marker)?
+                            && !s.queue.has_rival(&alike, marker)?
                         {
                             s.queue.release(account, marker, one)?;
                             released = true;
@@ -1099,8 +1100,10 @@ fn save(
         crate::moving::rekey_left(s, account, &messages)?
     };
     keep_unopened(s, account, &mut page)?;
-    let pending = s.queue.pending_actions(account)?;
-    let rechecks: HashSet<String> = s.queue.rechecks(account)?.into_iter().collect();
+    // The queue can hold thousands of changes, so the page reads only those of its Messages.
+    let (remotes, headers) = named(&page.steps);
+    let pending = s.queue.pending_actions(account, &remotes)?;
+    let rechecks = s.queue.rechecks_of(account, &remotes)?;
     let mut observed = Vec::new();
     let folder_list = s.store.folders(account)?;
     let inbox = folder_list
@@ -1121,9 +1124,12 @@ fn save(
     let places = delta::Places::new(&folder_list);
     let on_top =
         |remote_id: &str| -> &[Action] { pending.get(remote_id).map_or(&[], Vec::as_slice) };
-    let mut waiting = s.queue.waiting_deletes(account)?;
-    // Only the id of an IMAP copy can change while the delete waits.
-    let renamed = !waiting.is_empty() && crate::edits::keeps_copies(s.store.as_ref(), account)?;
+    let looked_for: &[&str] = if crate::edits::keeps_copies(s.store.as_ref(), account)? {
+        &headers
+    } else {
+        &[]
+    };
+    let mut waiting = s.queue.waiting_deletes(account, &remotes, looked_for)?;
     let mut show = false;
 
     let store = s.store.as_mut();
@@ -1198,7 +1204,7 @@ fn save(
                     }
                 }
                 let mut place = None;
-                if renamed && let Some(name) = waiting.place_of(&meta, &places) {
+                if let Some(name) = waiting.place_of(&meta, &places) {
                     place = Some(name.to_owned());
                     count += upsert(store, &mut batch)?;
                     if !waiting.found(&meta.remote_id)
@@ -1338,6 +1344,24 @@ fn save(
     Ok(saved)
 }
 
+/// The ids of the Messages that `steps` change, and the Message-ID headers of the new ones.
+fn named(steps: &[Step]) -> (Vec<&str>, Vec<&str>) {
+    let mut headers = Vec::new();
+    let remotes = steps
+        .iter()
+        .map(|step| match step {
+            Step::Save(m) => {
+                headers.extend(m.0.message_id.as_deref());
+                m.0.remote_id.as_str()
+            }
+            Step::Skipped(id) | Step::Flags(id, _) | Step::Folders(id, _) | Step::Delete(id, _) => {
+                id
+            }
+        })
+        .collect();
+    (remotes, headers)
+}
+
 /// Before a page saves `messages` (their id, Message-ID and Folders), each held Message takes its
 /// new id when the page has it: the only Message that the store does not have yet with this
 /// Message-ID in the move's destination. The row keeps its [`MessageId`], so an Undo still finds
@@ -1347,8 +1371,9 @@ fn rekey_held(
     account: AccountId,
     messages: &[(&str, &str, &[FolderId])],
 ) -> Result<()> {
-    let markers = s.queue.markers(account)?;
-    if markers.is_empty() || messages.is_empty() {
+    let headers: Vec<&str> = messages.iter().map(|m| m.1).collect();
+    let markers = s.queue.markers_of(account, &headers)?;
+    if markers.is_empty() {
         return Ok(());
     }
     let ids: Vec<String> = messages.iter().map(|m| m.0.to_owned()).collect();
@@ -1523,7 +1548,8 @@ fn sweep_chunk(
     remote_ids: &[String],
     unopened: &[FolderId],
 ) -> Result<bool> {
-    let pending: HashSet<String> = s.queue.pending(account)?;
+    let pending: HashSet<String> = s.queue.pending(account, remote_ids)?;
+    let asked = s.queue.rechecks_of(account, remote_ids)?;
     let profile = crate::local::account(s.store.as_ref(), account)?;
     // Labels over IMAP: each label is a mailbox, and the server can hide some of them or
     // refuse to open them. The Gmail API lists every Message, so its scan is complete.
@@ -1563,6 +1589,10 @@ fn sweep_chunk(
         let result = if partial_gmail || !kept.is_empty() {
             s.store.set_message_folders(account, remote_id, &kept)
         } else {
+            // The server has no answer for it any more, so no sync has to ask (`recheck`).
+            if asked.contains(remote_id) {
+                s.queue.observed(account, remote_id, None)?;
+            }
             s.store.delete_message(account, remote_id)
         };
         match result {
@@ -1573,3 +1603,6 @@ fn sweep_chunk(
     }
     Ok(removed)
 }
+
+#[cfg(test)]
+mod tests;

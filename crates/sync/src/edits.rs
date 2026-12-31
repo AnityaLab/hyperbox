@@ -2,6 +2,8 @@
 //! first, then commit its remote job only after the projection is durable. On rejection,
 //! reconstruct that projection from the last known server values and the surviving jobs.
 
+use std::collections::HashSet;
+
 use hyperbox_core::contract::model::{AccountId, Flags, FolderId, MailBackend, MessageMeta};
 use hyperbox_core::contract::source::Action;
 use hyperbox_core::contract::store::Store;
@@ -222,6 +224,24 @@ impl Queue {
             .prepare_cached("SELECT DISTINCT remote_id FROM action_reconcile WHERE account = ?")
             .db()?
             .query_map([account.0], |r| r.get(0))
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()
+    }
+
+    /// Those of these Messages that [`Self::rechecks`] has.
+    pub fn rechecks_of(
+        &self,
+        account: AccountId,
+        remotes: &[impl Serialize],
+    ) -> Result<HashSet<String>> {
+        self.conn
+            .prepare_cached(
+                "SELECT DISTINCT remote_id FROM action_reconcile
+                 WHERE account = ? AND remote_id IN (SELECT value FROM json_each(?))",
+            )
+            .db()?
+            .query_map(params![account.0, json(&remotes)?], |r| r.get(0))
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()

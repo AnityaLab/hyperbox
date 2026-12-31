@@ -209,7 +209,17 @@ pub(crate) fn rename(conn: &Connection, account: AccountId, old: &str, new: &str
     Ok(true)
 }
 
-/// The Messages of an Account that a page does not save as usual.
+/// Rows by Message-ID, for the decisions at the end of a sync run ([`Queue::alike`]). A decision
+/// gives a row another `remote_id` or deletes it, so each use reads the row itself again.
+#[derive(Default)]
+pub(crate) struct Alike {
+    /// `found` rows of `deletes`.
+    found: HashMap<String, Vec<i64>>,
+    /// Rows of `actions`.
+    jobs: HashMap<String, Vec<i64>>,
+}
+
+/// The Messages of a page that it does not save as usual.
 #[derive(Default)]
 pub(crate) struct Waiting {
     chosen: HashSet<String>,
@@ -219,10 +229,6 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
-    pub fn is_empty(&self) -> bool {
-        self.chosen.is_empty() && self.found.is_empty()
-    }
-
     /// The person deleted it, and the server did not answer yet.
     pub fn waits(&self, remote: &str) -> bool {
         self.chosen.contains(remote)
@@ -508,30 +514,56 @@ impl Queue {
         Ok(text.as_deref().and_then(read))
     }
 
-    pub(crate) fn waiting_deletes(&self, account: AccountId) -> Result<Waiting> {
-        let rows: Vec<(String, bool, Option<String>, String)> = self
+    /// What waits of the Messages of a page: these ids, and the chosen Messages that can have a
+    /// new id with one of these Message-ID headers. Only the id of an IMAP copy can change while
+    /// the delete waits, so another page has no `headers`.
+    pub(crate) fn waiting_deletes(
+        &self,
+        account: AccountId,
+        remotes: &[&str],
+        headers: &[&str],
+    ) -> Result<Waiting> {
+        let mut waiting = Waiting::default();
+        let rows: Vec<(String, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT remote_id, state = 'found', header, place FROM deletes
-                 WHERE account = ? AND state != 'show'",
+                "SELECT remote_id, state = 'found' FROM deletes
+                 WHERE account = ? AND remote_id IN (SELECT value FROM json_each(?))
+                 AND state != 'show'",
             )
             .db()?
-            .query_map([account.0], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            .query_map(params![account.0, json(&remotes)?], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()?;
-        let mut waiting = Waiting::default();
-        for (remote, found, header, place) in rows {
+        for (remote, found) in rows {
             if found {
                 waiting.found.insert(remote);
-                continue;
+            } else {
+                waiting.chosen.insert(remote);
             }
-            waiting.chosen.insert(remote);
-            if let Some(header) = header {
-                waiting.places.entry(header).or_default().push(place);
-            }
+        }
+        if headers.is_empty() {
+            return Ok(waiting);
+        }
+        let rows: Vec<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT header, place FROM deletes
+                 WHERE account = ? AND header IN (SELECT value FROM json_each(?))
+                 AND state IN ('hide', 'wait') ORDER BY remote_id",
+            )
+            .db()?
+            .query_map(params![account.0, json(&headers)?], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()?;
+        for (header, place) in rows {
+            waiting.places.entry(header).or_default().push(place);
         }
         Ok(waiting)
     }
@@ -554,36 +586,68 @@ impl Queue {
             .db()
     }
 
+    /// The rows that decide about the permanent deletes among `markers`, in one read of each
+    /// table: neither has an index for the Message-ID.
+    pub(crate) fn alike(&self, account: AccountId, markers: &[Marker]) -> Result<Alike> {
+        let headers: HashSet<&str> = markers.iter().filter_map(|m| m.header.as_deref()).collect();
+        let headers = json(&headers)?;
+        let read = |sql: &str| -> Result<HashMap<String, Vec<i64>>> {
+            let mut by_header: HashMap<String, Vec<i64>> = HashMap::new();
+            let mut select = self.conn.prepare_cached(sql).db()?;
+            let mut rows = select.query(params![account.0, headers]).db()?;
+            while let Some(row) = rows.next().db()? {
+                let ids = by_header.entry(row.get(0).db()?).or_default();
+                ids.push(row.get(1).db()?);
+            }
+            Ok(by_header)
+        };
+        Ok(Alike {
+            found: read(
+                "SELECT header, rowid FROM deletes WHERE account = ? AND state = 'found'
+                 AND header IN (SELECT value FROM json_each(?))",
+            )?,
+            jobs: read(
+                "SELECT header, id FROM actions WHERE account = ?
+                 AND header IN (SELECT value FROM json_each(?))",
+            )?,
+        })
+    }
+
     /// The found Messages that can be the deleted one with this Message-ID.
     pub(crate) fn candidates(
         &self,
-        account: AccountId,
+        alike: &Alike,
         header: &str,
         place: &str,
     ) -> Result<Vec<String>> {
-        self.conn
+        let mut select = self
+            .conn
             .prepare_cached(
-                "SELECT remote_id FROM deletes
-                 WHERE account = ? AND header = ? AND place = ? AND state = 'found'",
+                "SELECT remote_id FROM deletes WHERE rowid = ? AND place = ? AND state = 'found'",
             )
-            .db()?
-            .query_map(params![account.0, header, place], |r| r.get(0))
-            .db()?
-            .collect::<rusqlite::Result<_>>()
-            .db()
+            .db()?;
+        let mut candidates = Vec::new();
+        for row in alike.found.get(header).into_iter().flatten() {
+            let remote = select.query_row(params![row, place], |r| r.get(0));
+            candidates.extend(remote.optional().db()?);
+        }
+        Ok(candidates)
     }
 
     /// Whether a change of another Message with the same Message-ID waits. What a sync finds can
     /// then be that one, which the person perhaps only moved to the trash.
-    pub(crate) fn has_rival(&self, account: AccountId, marker: &Marker) -> Result<bool> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM actions
-                 WHERE account = ? AND header = ? AND remote_id <> ?)",
-                params![account.0, marker.header, marker.remote_id],
-                |r| r.get(0),
-            )
-            .db()
+    pub(crate) fn has_rival(&self, alike: &Alike, marker: &Marker) -> Result<bool> {
+        let mut select = self
+            .conn
+            .prepare_cached("SELECT 1 FROM actions WHERE id = ? AND remote_id <> ?")
+            .db()?;
+        let jobs = marker.header.as_ref().and_then(|h| alike.jobs.get(h));
+        for id in jobs.into_iter().flatten() {
+            if select.exists(params![id, marker.remote_id]).db()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The end of a permanent delete. Returns whether a sync has to ask the server next, and
@@ -757,5 +821,104 @@ mod tests {
         queue.rename(account, "m1", "u1").unwrap();
         assert_eq!(queue.recover_deletes(&mut store).unwrap(), [account]);
         assert!(store.remote_ids(account).unwrap().is_empty());
+    }
+
+    /// The decisions of one run change the rows that the next ones look at.
+    #[test]
+    fn one_read_for_all_decisions_answers_as_a_read_for_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(&dir.path().join("q.sqlite3")).unwrap();
+        let account = AccountId(1);
+        let mut rng = fastrand::Rng::with_seed(7);
+        let (mut released, mut rivals) = (0, 0);
+        for _ in 0..1_000 {
+            queue
+                .conn
+                .execute_batch("DELETE FROM actions; DELETE FROM deletes")
+                .unwrap();
+            for i in 0..rng.u32(1..12) {
+                let header = format!("h{}", rng.u32(0..6));
+                let place = ["Trash", "Spam"][rng.usize(..2)];
+                let owner = rng.i64(1..=2);
+                let found = rng.bool();
+                let id = format!("{}{i}", if found { "f" } else { "d" });
+                queue
+                    .conn
+                    .execute(
+                        "INSERT INTO deletes VALUES (?, ?, ?, ?, ?, NULL)",
+                        params![
+                            owner,
+                            id,
+                            if found { "found" } else { "wait" },
+                            header,
+                            place
+                        ],
+                    )
+                    .unwrap();
+                if !found {
+                    queue
+                        .conn
+                        .execute(
+                            "INSERT INTO actions (account, remote_id, header, job, state)
+                             VALUES (?, ?, ?, ?, 'failed')",
+                            params![
+                                owner,
+                                format!("{}{i}", ["d", "x"][rng.usize(..2)]),
+                                header,
+                                json(&jobs::Job::Apply(Action::Trash {
+                                    remote_id: id.clone()
+                                }))
+                                .unwrap()
+                            ],
+                        )
+                        .unwrap();
+                    jobs::hold_jobs(&queue.conn, AccountId(owner), &id, Some(&header), None)
+                        .unwrap();
+                }
+            }
+            let markers = queue.markers(account).unwrap();
+            let alike = queue.alike(account, &markers).unwrap();
+            for marker in &markers {
+                let header = marker.header.as_deref().unwrap();
+                let place = queue
+                    .place_of_delete(account, &marker.remote_id)
+                    .unwrap()
+                    .unwrap();
+                let mut found = queue.candidates(&alike, header, &place).unwrap();
+                found.sort();
+                let now: Vec<String> = queue
+                    .conn
+                    .prepare(
+                        "SELECT remote_id FROM deletes WHERE account = ? AND header = ?
+                         AND place = ? AND state = 'found' ORDER BY remote_id",
+                    )
+                    .unwrap()
+                    .query_map(params![account.0, header, place], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(found, now);
+                let rival = queue.has_rival(&alike, marker).unwrap();
+                let expected: bool = queue
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM actions
+                         WHERE account = ? AND header = ? AND remote_id <> ?)",
+                        params![account.0, header, marker.remote_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(rival, expected);
+                rivals += u32::from(rival);
+                match &found[..] {
+                    [one] if !rival => {
+                        queue.release(account, marker, one).unwrap();
+                        released += 1;
+                    }
+                    _ => drop(queue.drop_held(account, marker).unwrap()),
+                }
+            }
+        }
+        assert!(released > 50 && rivals > 50, "{released} {rivals}");
     }
 }

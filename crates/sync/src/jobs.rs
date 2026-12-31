@@ -94,9 +94,12 @@ pub fn wait_after(attempts: u32) -> Duration {
 
 /// A queued job that may go: no earlier job of the same Message is in the queue, and for a
 /// Sent copy no earlier Sent copy (module doc). `?1` is the account.
+///
+/// `IS` also compares two NULLs, and unlike an `OR` for them it lets SQLite look the Message up
+/// in `actions_by_message`. The queue can hold thousands of jobs, and this runs for each.
 const READY: &str = "a.account = ?1 AND a.state = 'queued' AND NOT EXISTS (
-    SELECT 1 FROM actions b WHERE b.account = a.account AND b.id < a.id
-        AND (b.remote_id = a.remote_id OR (a.remote_id IS NULL AND b.remote_id IS NULL)))";
+    SELECT 1 FROM actions b
+    WHERE b.account = a.account AND b.remote_id IS a.remote_id AND b.id < a.id)";
 
 /// A job that failed for good, for the person to retry or discard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,11 +269,16 @@ impl Queue {
         Ok(failed)
     }
 
-    /// When the Account's next job may go (Unix milliseconds), for the loop's wait.
+    /// When the Account's next job may go (Unix milliseconds), for the loop's wait. Most jobs have
+    /// no wait of their own (0, the smallest time): the first one of them ends the search.
     pub fn next_job_due(&self, account: AccountId) -> Result<Option<i64>> {
         self.conn
             .query_row(
-                &format!("SELECT min(a.next_at) FROM actions a WHERE {READY}"),
+                &format!(
+                    "SELECT coalesce(
+                         (SELECT a.next_at FROM actions a WHERE {READY} AND a.next_at = 0 LIMIT 1),
+                         (SELECT min(a.next_at) FROM actions a WHERE {READY}))"
+                ),
                 [account.0],
                 |r| r.get(0),
             )
@@ -309,13 +317,15 @@ impl Queue {
 
     /// The Account's permanent deletes that are `failed`, or that wait behind a `failed` job of
     /// their Message, with the error of that job: none of them goes out on its own any more.
+    ///
+    /// `CROSS JOIN` makes SQLite start from the failed jobs, which are few.
     pub(crate) fn stuck_deletes(&self, account: AccountId) -> Result<Vec<(Queued, Error)>> {
         type Row = (i64, String, Option<String>, Option<String>, Option<String>);
         let rows: Vec<Row> = self
             .conn
             .prepare_cached(&format!(
                 "SELECT d.id, d.job, d.header, f.error_kind, f.error FROM actions f
-                 JOIN actions d ON d.account = f.account AND d.remote_id = f.remote_id
+                 CROSS JOIN actions d ON d.account = f.account AND d.remote_id = f.remote_id
                      AND d.id >= f.id AND d.{}
                  WHERE f.account = ? AND f.state = 'failed' GROUP BY d.id ORDER BY d.id",
                 crate::deletes::JOBS
@@ -449,17 +459,27 @@ impl Queue {
     /// The Account's holds. A sync run reads them when it starts and decides only these: a
     /// hold made during the run waits for the next one.
     pub fn markers(&self, account: AccountId) -> Result<Vec<Marker>> {
+        self.read_markers("account = ?1", params![account.0])
+    }
+
+    /// The Account's holds of Messages with one of these Message-ID headers.
+    pub fn markers_of(&self, account: AccountId, headers: &[&str]) -> Result<Vec<Marker>> {
+        self.read_markers(
+            "account = ?1 AND header IN (SELECT value FROM json_each(?2))",
+            params![account.0, json(&headers)?],
+        )
+    }
+
+    fn read_markers(&self, which: &str, params: impl rusqlite::Params) -> Result<Vec<Marker>> {
         let rows: Vec<(i64, String, Option<String>, String)> = self
             .conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT id, remote_id, header, job FROM actions
-                 WHERE account = ? AND state = 'held' AND job LIKE '{\"Moved\":%'
-                 ORDER BY id",
-            )
+                 WHERE {which} AND state = 'held' AND job LIKE '{{\"Moved\":%'
+                 ORDER BY id"
+            ))
             .db()?
-            .query_map([account.0], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
+            .query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()?;
@@ -525,16 +545,23 @@ impl Queue {
         Ok(dropped)
     }
 
-    /// The actions not yet done on the server, per Message, in order.
-    pub fn pending_actions(&self, account: AccountId) -> Result<HashMap<String, Vec<Action>>> {
+    /// The actions of these Messages not yet done on the server, per Message, in order.
+    pub fn pending_actions(
+        &self,
+        account: AccountId,
+        remotes: &[&str],
+    ) -> Result<HashMap<String, Vec<Action>>> {
         let rows: Vec<(String, String)> = self
             .conn
             .prepare_cached(
-                "SELECT remote_id, job FROM actions WHERE account = ? AND remote_id IS NOT NULL
+                "SELECT remote_id, job FROM actions
+                 WHERE account = ? AND remote_id IN (SELECT value FROM json_each(?))
                  ORDER BY id",
             )
             .db()?
-            .query_map([account.0], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(params![account.0, json(&remotes)?], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()?;
@@ -547,14 +574,15 @@ impl Queue {
         Ok(pending)
     }
 
-    /// The Messages with any job not yet done (held ones too).
-    pub fn pending(&self, account: AccountId) -> Result<HashSet<String>> {
+    /// Those of these Messages with any job not yet done (held ones too).
+    pub fn pending(&self, account: AccountId, remotes: &[String]) -> Result<HashSet<String>> {
         self.conn
             .prepare_cached(
-                "SELECT DISTINCT remote_id FROM actions WHERE account = ? AND remote_id IS NOT NULL",
+                "SELECT DISTINCT remote_id FROM actions
+                 WHERE account = ? AND remote_id IN (SELECT value FROM json_each(?))",
             )
             .db()?
-            .query_map([account.0], |r| r.get(0))
+            .query_map(params![account.0, json(&remotes)?], |r| r.get(0))
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()
@@ -1013,6 +1041,119 @@ mod tests {
         assert_eq!(drain(&mut q), vec![star("u9", true)]);
     }
 
+    /// A queue of two Accounts: several jobs for one Message, jobs without an id, every state.
+    fn random_queue(q: &Queue, rng: &mut fastrand::Rng) {
+        q.conn.execute_batch("DELETE FROM actions").unwrap();
+        for _ in 0..rng.u32(0..40) {
+            let id = rng.u32(0..8);
+            let remote = (id > 0).then(|| format!("m{id}"));
+            let state = ["queued", "queued", "queued", "sending", "held", "failed"];
+            let job = match &remote {
+                Some(remote) => Job::Apply(star(remote, rng.bool())),
+                None => Job::Append {
+                    folder: "Sent".into(),
+                    flags: Flags::default(),
+                },
+            };
+            q.conn
+                .execute(
+                    "INSERT INTO actions (account, remote_id, job, state, next_at)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![
+                        rng.i64(1..=2),
+                        remote,
+                        json(&job).unwrap(),
+                        state[rng.usize(..state.len())],
+                        rng.i64(0..5) * 10
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    /// `next_job_due`, `claim_job` and the reads of a page against a plain reading of the rules.
+    #[test]
+    fn the_queue_answers_the_same_for_each_order_of_jobs() {
+        const PLAIN: &str = "a.account = ?1 AND a.state = 'queued' AND NOT EXISTS (
+            SELECT 1 FROM actions b WHERE b.account = a.account AND b.id < a.id
+            AND (b.remote_id = a.remote_id OR (a.remote_id IS NULL AND b.remote_id IS NULL)))";
+        let (_d, mut q) = queue();
+        let mut rng = fastrand::Rng::with_seed(7);
+        for _ in 0..300 {
+            random_queue(&q, &mut rng);
+            let all: Vec<(String, String)> = q
+                .conn
+                .prepare("SELECT remote_id, job FROM actions WHERE account = 1 AND remote_id NOT NULL ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let asked = ["m1", "m2", "m3", "m9"];
+            let mut waiting: HashMap<String, Vec<Action>> = HashMap::new();
+            for (remote, job) in all.iter().filter(|(r, _)| asked.contains(&r.as_str())) {
+                if let Job::Apply(action) = parse(job).unwrap() {
+                    waiting.entry(remote.clone()).or_default().push(action);
+                }
+            }
+            assert_eq!(q.pending_actions(A, &asked).unwrap(), waiting);
+            assert_eq!(
+                q.pending(A, &asked.map(String::from)).unwrap(),
+                waiting.into_keys().collect()
+            );
+            loop {
+                let due: Option<i64> = q
+                    .conn
+                    .query_row(
+                        &format!("SELECT min(a.next_at) FROM actions a WHERE {PLAIN}"),
+                        [A.0],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(q.next_job_due(A).unwrap(), due);
+                let now = rng.i64(0..60);
+                let next: Option<i64> = q
+                    .conn
+                    .query_row(
+                        &format!(
+                            "SELECT min(a.id) FROM actions a WHERE {PLAIN} AND a.next_at <= ?2"
+                        ),
+                        [A.0, now],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let job = q.claim_job(A, now).unwrap();
+                assert_eq!(job.as_ref().map(|j| j.id), next);
+                match job {
+                    Some(job) => q.finish_job(job.id).unwrap(),
+                    None if due.is_none_or(|due| due <= now) => break,
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// A lookup by Account alone reads the whole queue again for each job.
+    #[test]
+    fn an_earlier_job_is_looked_up_by_its_message() {
+        let (_d, q) = queue();
+        let plan: Vec<String> = q
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT min(a.next_at) FROM actions a WHERE {READY}"
+            ))
+            .unwrap()
+            .query_map([A.0], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let earlier = plan.iter().find(|step| step.contains(" b ")).unwrap();
+        assert!(
+            earlier.ends_with("(account=? AND remote_id=? AND rowid<?)"),
+            "{plan:?}"
+        );
+    }
+
     /// Moves m1 (in flight), queues a star after it, and holds the star (no new id).
     fn held_star(q: &mut Queue, header: Option<&str>) {
         push(q, "m1", mv("m1", &["Archive"], &["INBOX"]));
@@ -1030,7 +1171,7 @@ mod tests {
         push(&mut q, "m1", seen("m1"));
         push(&mut q, "m2", seen("m2"));
         assert_eq!(drain(&mut q), vec![seen("m2")]);
-        assert!(q.pending(A).unwrap().contains("m1"));
+        assert!(q.pending(A, &["m1".into()]).unwrap().contains("m1"));
 
         let markers = q.markers(A).unwrap();
         assert_eq!(markers.len(), 1);
@@ -1038,7 +1179,10 @@ mod tests {
         let both = flags("u9", Some(true), Some(true));
         assert_eq!(q.release(A, &markers[0], "u9").unwrap(), vec![both.clone()]);
         assert_eq!(drain(&mut q), vec![both]);
-        assert!(q.pending(A).unwrap().is_empty(), "the marker is gone");
+        assert!(
+            q.pending(A, &["m1".into()]).unwrap().is_empty(),
+            "the marker is gone"
+        );
     }
 
     fn bug() -> Error {
@@ -1135,7 +1279,7 @@ mod tests {
             }]
         );
         assert!(
-            q.pending(A).unwrap().contains("m1"),
+            q.pending(A, &["m1".into()]).unwrap().contains("m1"),
             "its local change stays"
         );
     }
@@ -1193,6 +1337,6 @@ mod tests {
             vec![flags("m1", Some(true), Some(true))]
         );
         assert!(drain(&mut q).is_empty());
-        assert!(q.pending(A).unwrap().is_empty());
+        assert!(q.pending(A, &["m1".into()]).unwrap().is_empty());
     }
 }
