@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
 use crate::edits::Journal;
-use crate::jobs::{self, Job, Taken};
+use crate::jobs::{self, Job, Small, Taken};
 use crate::outcomes::{Ending, Outcomes};
 use crate::replies::NewWatch;
 use crate::{OutboxId, OutboxItem, OutboxState};
@@ -226,6 +226,9 @@ pub struct Queue {
     /// The changes that a server took and whose end this file could not save (a full disk), by
     /// job. In memory: in this run they never go out again.
     pub(crate) taken: HashMap<i64, Taken>,
+    /// The small changes that go before a large one (`Queue::claim_group`), by Account. In
+    /// memory: after a restart all changes go in their order.
+    pub(crate) small: HashMap<AccountId, Small>,
 }
 
 impl Queue {
@@ -348,6 +351,7 @@ impl Queue {
             deletes_pending: true,
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
+            small: HashMap::new(),
         })
     }
 

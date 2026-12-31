@@ -40,7 +40,7 @@ pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(60);
 const SLICE_GROUPS: usize = 20;
 const SLICE_TIME: Duration = Duration::from_secs(2);
 /// A larger group is a large job ([`Priority::Bulk`]).
-const SMALL_GROUP: usize = 20;
+pub(crate) const SMALL_GROUP: usize = 20;
 /// The ends of this many jobs are saved under one lock: the lists of all Accounts wait for it.
 const SAVED_TOGETHER: usize = 100;
 
@@ -53,8 +53,10 @@ pub(crate) struct Batch {
     alone: bool,
     /// The last change that the server refused, and that the person heard of.
     refused: Option<Action>,
-    /// A server draft did not go up: only the last slice tries the drafts again.
+    /// A server draft did not go up: only the last slice and the next sync try the drafts again.
     draft_failed: bool,
+    /// The last slice failed for the account: a sync page that works does not end the failure.
+    pub(crate) failed: bool,
     /// Messages came back to the lists in this slice, because their permanent delete does not
     /// happen.
     deletes_refused: bool,
@@ -188,6 +190,8 @@ pub struct Worker {
     /// `flush_queue` of this round stopped at a server error that did not count: a sync that
     /// works after it shows that the server works, and the job's next error counts.
     pub(crate) jobs_wait_for_sync: AtomicBool,
+    /// A job that ended needs a sync: when the queue has no more to send, or at the next interval.
+    pub(crate) jobs_ask_for_sync: AtomicBool,
     /// A queued job waits because the keyring did not give the sign-in (`flush_queue`).
     pub(crate) jobs_wait_for_keyring: AtomicBool,
     /// The first error of the permanent deletes that do not happen, until no job is ready: the
@@ -247,10 +251,20 @@ impl Worker {
         self.blocked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The mail loop. Each round is one slice of local work, and the sync when it is due, so a
+    /// large change and the sync take turns.
     pub async fn run(self: Arc<Self>) {
         let mut backoff = Backoff::default();
         let mut sync_at = Instant::now();
+        // The changes that wait have as much time as the last sync took, before a wake syncs
+        // again: a server can report each of these changes.
+        let mut jobs_until = Instant::now();
+        let mut batch = Batch::default();
+        let mut more = false;
         loop {
+            if !std::mem::take(&mut more) {
+                batch = Batch::default();
+            }
             if let Some((reason, help)) = self.blocked_as(Service::Mail) {
                 self.report(AccountState::Blocked { reason, help });
                 self.signals.wake.notified().await;
@@ -271,19 +285,29 @@ impl Worker {
             // After a failure nothing runs before the next try, unless the app wakes or kicks
             // the loop; after success, the next sync or the next local work.
             let mut idle = false;
-            let deadline = match self.round(sync_due).await {
-                Ok(()) => {
+            let started = Instant::now();
+            let deadline = match self.round(sync_due, &mut batch).await {
+                Ok(again) => {
+                    more = again;
                     backoff.reset();
                     if sync_due {
                         // The server answers again: a send need not wait for its own back-off.
                         if failed || before == Some(AccountState::SignInNeeded) {
                             self.signals.outbox.notify_one();
                         }
+                        jobs_until = Instant::now() + started.elapsed().min(self.poll);
                         sync_at = Instant::now() + self.poll();
                         self.report(AccountState::Idle);
                     }
-                    idle = true;
-                    self.deadline(sync_at).await
+                    if more {
+                        Instant::now()
+                    } else {
+                        if self.jobs_ask_for_sync.load(Ordering::SeqCst) {
+                            sync_at = Instant::now();
+                        }
+                        idle = true;
+                        self.deadline(sync_at).await
+                    }
                 }
                 Err(e @ Error::Blocked { .. }) => {
                     self.block(Service::Mail, &e);
@@ -313,27 +337,35 @@ impl Worker {
                     sync_at
                 }
             };
+            let busy = deadline <= Instant::now();
             // The background bodies use the wait; a wake or a kick stops them at once.
             let wait = async {
-                if idle {
+                if idle && !busy {
                     let _ = tokio::time::timeout_at(deadline, self.backfill()).await;
                 }
                 tokio::time::sleep_until(deadline).await;
             };
             tokio::select! {
-                () = wait => {}
-                () = self.signals.wake.notified() => sync_at = Instant::now(),
+                biased;
+                () = self.signals.wake.notified() => {
+                    let now = Instant::now();
+                    sync_at = sync_at.min(if busy { now.max(jobs_until) } else { now });
+                }
                 () = self.signals.kick.notified() => {}
+                () = wait => {}
             }
         }
     }
 
+    /// One slice of the local work, then the sync when it is due. `true` when more jobs can be
+    /// ready.
+    ///
     /// A failed job does not stop the sync, so new mail still comes; the
     /// first error is returned after it. A job that only its own Message fails gives no error
     /// here (`flush_queue`): the account shows working, and the job shows in
     /// [`Engine::failed_actions`](crate::Engine::failed_actions) when it fails for good. A
     /// refused sign-in or a blocked mail service stops everything.
-    async fn round(&self, sync_due: bool) -> Result<()> {
+    async fn round(&self, sync_due: bool, batch: &mut Batch) -> Result<bool> {
         self.jobs_wait_for_sync.store(false, Ordering::SeqCst);
         // Connect before the jobs then: a keyring that is still locked asks the person once in
         // this round, not for the job and again for the sync.
@@ -345,7 +377,10 @@ impl Worker {
             self.sync_works.store(false, Ordering::SeqCst);
             return Err(e);
         }
-        let local = self.local_work().await;
+        if sync_due {
+            batch.draft_failed = false;
+        }
+        let local = self.slice(batch).await;
         if matches!(local, Err(Error::Auth(_) | Error::Blocked { .. })) {
             return local;
         }
@@ -356,9 +391,16 @@ impl Worker {
         if let Err(e) = &local {
             log::warn!("account {}: actions: {e}", self.account.0);
         }
+        // A sync that works after this error shows that the server works.
+        let forgiven = matches!(local, Err(Error::Server { .. }))
+            && self.jobs_wait_for_sync.load(Ordering::SeqCst);
+        batch.failed = local.is_err() && !forgiven;
         let started = self.clock.now_ms();
         let synced = match self.connect().await {
-            Ok(()) => self.sync().await,
+            Ok(()) => {
+                self.jobs_ask_for_sync.store(false, Ordering::SeqCst);
+                self.sync(batch).await
+            }
             Err(e) => {
                 self.sync_works.store(false, Ordering::SeqCst);
                 Err(e)
@@ -373,15 +415,11 @@ impl Worker {
             }
             self.older_work().await;
         }
-        let local = match local {
-            Err(Error::Server { .. })
-                if synced.is_ok() && self.jobs_wait_for_sync.load(Ordering::SeqCst) =>
-            {
-                Ok(())
-            }
-            other => other,
-        };
-        local.and(synced)
+        if forgiven && synced.is_ok() {
+            return Ok(false);
+        }
+        let more = local?;
+        synced.map(|()| more)
     }
 
     /// Asks the source what the server offers, once per sync round, and keeps the answer.
@@ -429,14 +467,6 @@ impl Worker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or(self.poll)
-    }
-
-    /// A batch of local work: the queued jobs, in slices until no job may go. A large change is many slices, and what the person does meanwhile
-    /// waits for one of them.
-    async fn local_work(&self) -> Result<()> {
-        let mut batch = Batch::default();
-        while self.slice(&mut batch).await? {}
-        Ok(())
     }
 
     /// One slice of the local work. `true` when it stopped at a limit: more jobs can be ready.
@@ -512,6 +542,15 @@ impl Worker {
         let mut reported = self.lock_reported();
         reported.mail = Some(new);
         self.show(&mut reported);
+    }
+
+    /// The server answered while the account shows a failure, and the sync goes on.
+    pub(crate) fn report_answer(&self) {
+        let mut reported = self.lock_reported();
+        if let Some(AccountState::Offline(_) | AccountState::Failed(_)) = reported.mail {
+            reported.mail = Some(AccountState::Syncing);
+            self.show(&mut reported);
+        }
     }
 
     /// Why the Outbox does not leave; `None` when it does.
@@ -896,7 +935,7 @@ impl Worker {
             self.emit(Event::ThreadsChanged { account });
         }
         if reconcile {
-            self.signals.wake.notify_one();
+            self.jobs_ask_for_sync.store(true, Ordering::SeqCst);
         }
         result
     }
@@ -909,7 +948,7 @@ impl Worker {
             self.emit(Event::ThreadsChanged { account });
         }
         if sync {
-            self.signals.wake.notify_one();
+            self.jobs_ask_for_sync.store(true, Ordering::SeqCst);
         }
     }
 
