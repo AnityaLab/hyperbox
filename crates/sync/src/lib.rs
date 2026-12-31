@@ -48,6 +48,7 @@ pub use files::{FileOptions, QUIET, private_dir, safe_name};
 pub use invitations::{Invitation, Outcome as InvitationOutcome};
 mod jobs;
 pub use jobs::{FailedJob, MAX_ATTEMPTS};
+mod leftovers;
 mod local;
 pub use local::Moved;
 mod moving;

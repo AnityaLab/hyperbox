@@ -138,6 +138,8 @@ pub(crate) struct Listed {
 pub(crate) struct Fetched {
     pub(crate) uid: u32,
     pub(crate) flags: Option<Flags>,
+    /// `\Deleted`: the message waits for an expunge. Read together with `flags`.
+    pub(crate) marked: bool,
     pub(crate) internal_date: Option<i64>,
     pub(crate) size: Option<u32>,
     pub(crate) gmail_id: Option<u64>,
@@ -636,25 +638,35 @@ impl Session {
         if mailbox.exists == 0 {
             return Ok(from_status.max(1));
         }
-        let command = Command::new("UID FETCH").raw("* (UID)");
-        let answer = match self
-            .run(command, |r| matches!(r, Response::Fetch(..)))
-            .await
-        {
-            Ok(answer) => answer,
+        let highest = match self.highest_uid().await {
+            Ok(highest) => highest,
             Err(Error::Rejected(_)) if self.usable() => return Ok(from_status),
             Err(e) => return Err(e),
         };
-        let highest = answer
+        Ok(highest
+            .map_or(0, |uid| uid.saturating_add(1))
+            .max(from_status))
+    }
+
+    /// The UID of the last message of the open mailbox. `None` when the server names none.
+    async fn highest_uid(&mut self) -> Result<Option<u32>> {
+        let command = Command::new("UID FETCH").raw("* (UID)");
+        let answer = self
+            .run(command, |r| matches!(r, Response::Fetch(..)))
+            .await?;
+        Ok(answer
             .into_iter()
             .filter_map(|r| match r {
                 Response::Fetch(_, attributes) => fetched(attributes).map(|f| f.uid),
                 _ => None,
             })
-            .max();
-        Ok(highest
-            .map_or(0, |uid| uid.saturating_add(1))
-            .max(from_status))
+            .max())
+    }
+
+    /// Whether the server counts messages in the open mailbox and names not even the last one.
+    /// Then an answer without messages does not say that they are gone.
+    pub(crate) async fn hides_mail(&mut self, mailbox: Mailbox) -> Result<bool> {
+        Ok(mailbox.exists > 0 && self.highest_uid().await?.is_none())
     }
 
     /// Opens a mailbox to change it.
@@ -1529,7 +1541,10 @@ fn fetched(attributes: Vec<AttributeValue<'_>>) -> Option<Fetched> {
             AttributeValue::GmailLabels(labels) => {
                 f.gmail_labels = Some(labels.iter().map(|label| unquote(label)).collect());
             }
-            AttributeValue::Flags(list) => f.flags = Some(flags(&list)),
+            AttributeValue::Flags(list) => {
+                f.flags = Some(flags(&list));
+                f.marked = list.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"));
+            }
             AttributeValue::InternalDate(date) => f.internal_date = internal_date(&date),
             AttributeValue::Rfc822Size(size) => f.size = Some(size),
             AttributeValue::BodyStructure(s) => f.structure = Some(s.into_owned()),

@@ -18,7 +18,7 @@ use imap_proto::{BodyStructure, ContentEncoding};
 use crate::cursor::{parse_remote_id, remote_id_of};
 use crate::delete::delete_forever;
 use crate::session::{Budget, Session, says_nonexistent};
-use crate::sync::{Copies, copies_in};
+use crate::sync::{COPY_ITEMS, Copies, copies_in};
 use crate::uidset::UidSet;
 use hyperbox_mime::headers;
 
@@ -134,7 +134,12 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
                 flags,
             });
         }
-        let mut paths = vec![home.clone()];
+        let (mut paths, mut marked) = (Vec::new(), Vec::new());
+        if message.marked {
+            marked.push(home.clone());
+        } else {
+            paths.push(home.clone());
+        }
         let mut complete = true;
         // The sync joins copies by their Message-ID: a message without one has no other copy.
         if let Some(header) = message
@@ -153,8 +158,11 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
                     }
                 };
                 match copies {
-                    Copies::Found(copies) if !copies.is_empty() => {
+                    Copies::Found(copies) if copies.iter().any(|c| !c.marked) => {
                         paths.push(folder.remote_id.clone());
+                    }
+                    Copies::Found(copies) if !copies.is_empty() => {
+                        marked.push(folder.remote_id.clone());
                     }
                     // A closed mailbox does not hold up the answer: the engine keeps the
                     // copies that the store has there.
@@ -169,7 +177,8 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
         if complete {
             changes.push(Change::Folders {
                 remote_id: remote.clone(),
-                folders: paths,
+                // As in the sync: a copy that waits for its expunge counts only alone.
+                folders: if paths.is_empty() { marked } else { paths },
             });
         }
     }
@@ -245,7 +254,14 @@ async fn move_message(
         return Ok(Applied::Unchanged);
     }
 
-    let message_id = message_id_of(session, uid).await?;
+    let (message_id, marked) = message_id_of(session, uid).await?;
+    // Another app deleted this copy and expunges it later. The person wants it here again.
+    if marked && add.contains(&home) {
+        let own = UidSet::from_iter([uid]);
+        session
+            .uid_store(&own, "-FLAGS.SILENT", &["\\Deleted"])
+            .await?;
+    }
     let mut copies: Vec<(String, u32)> = Vec::new();
     let mut leaving_refused = false;
     if leaving.contains(&&home) {
@@ -375,7 +391,7 @@ async fn empty_first<'a>(
     let (mut empty, mut filled) = (Vec::new(), Vec::new());
     for target in targets {
         match copies_in(session, target, &[id]).await? {
-            Copies::Found(found) if !found.is_empty() => filled.push(target),
+            Copies::Found(found) if found.iter().any(|c| !c.marked) => filled.push(target),
             _ => empty.push(target),
         }
     }
@@ -390,35 +406,31 @@ fn unique<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
     items.filter(|item| seen.insert(*item)).collect()
 }
 
-/// The Message-ID of a message in the selected mailbox.
-async fn message_id_of(session: &mut Session, uid: u32) -> Result<Option<String>> {
+/// The Message-ID of a message in the selected mailbox, and whether it waits for an expunge.
+async fn message_id_of(session: &mut Session, uid: u32) -> Result<(Option<String>, bool)> {
     let answer = session
-        .uid_fetch(
-            &uid.to_string(),
-            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
-            None,
-            Budget::Listing,
-        )
+        .uid_fetch(&uid.to_string(), COPY_ITEMS, None, Budget::Listing)
         .await?;
-    Ok(answer
-        .messages
-        .first()
+    let message = answer.messages.first();
+    let id = message
         .and_then(|m| m.header.as_deref())
-        .and_then(headers::message_id))
+        .and_then(headers::message_id);
+    Ok((id, message.is_some_and(|m| m.marked)))
 }
 
 /// A copy of the Message in a mailbox that it does not leave, other than `skip`. Virtual
-/// mailboxes count only with `virtual_too`. Returns `None` only when the server refused
-/// `UID SEARCH HEADER Message-ID`; a mailbox that does not open is skipped.
+/// mailboxes, and copies that wait for their expunge, count only with `every_copy`. Returns
+/// `None` only when the server refused `UID SEARCH HEADER Message-ID`; a mailbox that does not
+/// open is skipped.
 async fn copy_outside(
     session: &mut Session,
     id: &str,
     leaving: &[&String],
     skip: Option<(&String, u32)>,
-    virtual_too: bool,
+    every_copy: bool,
 ) -> Result<Option<bool>> {
     for folder in session.list().await? {
-        if leaving.contains(&&folder.remote_id) || (!virtual_too && is_virtual(folder.role)) {
+        if leaving.contains(&&folder.remote_id) || (!every_copy && is_virtual(folder.role)) {
             continue;
         }
         let copies = match copies_in(session, &folder.remote_id, &[id]).await? {
@@ -426,7 +438,9 @@ async fn copy_outside(
             Copies::Unopened => continue,
             Copies::Refused => return Ok(None),
         };
-        let other = |c: &crate::sync::Copy| skip != Some((&folder.remote_id, c.uid));
+        let other = |c: &crate::sync::Copy| {
+            skip != Some((&folder.remote_id, c.uid)) && (every_copy || !c.marked)
+        };
         if copies.iter().any(other) {
             return Ok(Some(true));
         }

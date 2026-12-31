@@ -45,6 +45,7 @@ mod drafts;
 mod folders;
 mod gmail;
 mod limits;
+mod members;
 mod namespace;
 mod net;
 mod pin;
@@ -494,6 +495,16 @@ impl MailSource for ImapSource {
             let result =
                 sync::search::run(&mut session, query, limit, account_cursor, stored).await;
             Self::settle(&mut slot, session, result)
+        })
+    }
+
+    /// Names only the messages that are gone.
+    fn recheck_members<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<Vec<Change>>> {
+        Box::pin(async move {
+            let mut slot = self.connection.lock().await;
+            let mut c = self.connection(&mut slot).await?;
+            let result = members::gone(&mut c, ids).await;
+            Self::settle(&mut slot, c, result)
         })
     }
 

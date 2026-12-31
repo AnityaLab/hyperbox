@@ -141,6 +141,9 @@ pub struct Script {
     pub refreshes: usize,
     pub rechecks: Vec<Vec<String>>,
     pub rechecked_changes: Vec<Change>,
+    /// `recheck_members` fails with these errors first, in order.
+    pub recheck_errors: VecDeque<Error>,
+    pub recheck_delay: Option<Duration>,
     pub folder_reads: Vec<(String, Option<SyncCursor>)>,
 
     /// Every call: its name and tokio time.
@@ -637,9 +640,19 @@ impl MailSource for Fake {
 
     fn recheck_members<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<Vec<Change>>> {
         Box::pin(async move {
+            let delay = {
+                let mut s = self.script();
+                s.rechecks.push(ids.to_vec());
+                s.recheck_delay
+            };
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             let mut s = self.script();
-            s.rechecks.push(ids.to_vec());
-            Ok(std::mem::take(&mut s.rechecked_changes))
+            match s.recheck_errors.pop_front() {
+                Some(error) => Err(error),
+                None => Ok(std::mem::take(&mut s.rechecked_changes)),
+            }
         })
     }
 
