@@ -122,6 +122,22 @@ Item {
                   const shell = test.shell
                   check(shell.scope === test.account && shell.folderId === test.folderRow("Travel").id,
                         "the folder with the saved name opens, got " + shell.folder)
+                  test.closeWindow()
+              } },
+            { what: "the old window is gone, one with the own name of a nested folder opens", until: () => test.closed === null,
+              then: () => {
+                  place.setValue("lastMailbox", { account: test.account, address: test.address, key: "", folder: "2026" })
+                  test.openWindow()
+              } },
+            { what: "a saved own name opens the nested folder", until: () => test.ready(),
+              then: () => {
+                  const shell = test.shell
+                  check(shell.scope === test.account && shell.folderId === test.folderRow("Travel/2026").id,
+                        "the only folder with the saved own name opens, got " + shell.mailbox + shell.folder)
+                  const rows = ["Work/2026", "Home/2026", "Home", "Work/Home", "Work"]
+                      .map((folder, id) => ({ key: "", id, folder, label: folder.split("/").pop() }))
+                  check(shell.rowNamed(rows, "2026") === undefined, "two folders with this own name: none of them")
+                  check(shell.rowNamed(rows, "Home")?.folder === "Home", "a path comes before an own name")
                   test.window.showMaximized()
               } },
             { what: "the window is maximized", until: () => test.ready() && test.window.visibility === Window.Maximized,

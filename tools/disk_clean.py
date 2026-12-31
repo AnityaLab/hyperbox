@@ -133,8 +133,31 @@ def size(path):
     return total
 
 
+def entries(folder):
+    """Each entry of the folder with its data, without the ones that a build removes meanwhile."""
+    for p in folder.glob("*"):
+        with suppress(FileNotFoundError):
+            yield p, p.lstat()
+
+
+def unit_programs(profile):
+    """Each program in build/<package>/<hash>/out/, where cargo 1.100 puts it, with its data and its target.
+    Not a build script or a library: without it, cargo builds each crate that uses it again."""
+    for record in profile.glob("build/*/*/fingerprint/*.json"):
+        if record.stem.startswith(("bin-", "example-", "test-", "bench-")):
+            unit = record.parents[1]
+            for f, st in entries(unit / "out"):
+                if f.is_file() and not f.suffix:
+                    yield f, st, (unit.parent.name, record.stem)
+
+
+def profile_of(path):
+    """The target/<profile> of a file that prune_target or replaced_copies found."""
+    return path.parents[4] if path.parent.name == "out" else path.parents[1]
+
+
 def prune_target(target, now):
-    """Old test executables in deps/ and old incremental sessions; cargo builds them again if needed."""
+    """Old programs and old incremental sessions; cargo builds them again if needed."""
     victims = []
     for profile in (d for d in target.iterdir() if d.is_dir()):
         deps = profile / "deps"
@@ -144,6 +167,9 @@ def prune_target(target, now):
                 is_exe = f.is_file() and os.access(f, os.X_OK) and f.suffix not in (".so", ".rlib", ".rmeta", ".d")
                 if is_exe and now - st.st_mtime > PRUNE_AGE:
                     victims.append((f, st.st_size))
+        for f, st, _ in unit_programs(profile):
+            if now - st.st_mtime > PRUNE_AGE and st.st_nlink == 1:  # as in replaced_copies
+                victims.append((f, st.st_size))
         inc = profile / "incremental"
         if inc.is_dir():
             for d in inc.iterdir():
@@ -152,24 +178,19 @@ def prune_target(target, now):
     return victims
 
 
-def entries(folder):
-    """Each entry of the folder with its data, without the ones that a build removes meanwhile."""
-    for p in folder.glob("*"):
-        with suppress(FileNotFoundError):
-            yield p, p.lstat()
-
-
 def replaced_copies(target, now, keep):
-    """The programs in deps/ and examples/ and the incremental folders that newer builds replaced: all
-    but the newest `keep` of each target and the newest KEEP_INCREMENTAL of each crate."""
+    """The programs and the incremental folders that newer builds replaced: all but the newest `keep` of
+    each target and the newest KEEP_INCREMENTAL of each crate. One target/ can have both layouts of cargo."""
     victims = []
     for profile in (d for d in target.iterdir() if d.is_dir()):
-        # cargo's record of each build: .fingerprint/<package>-<hash>/<kind and name of the target>.json
+        # cargo's record of each build (before 1.100): .fingerprint/<package>-<hash>/<kind and name of the target>.json
         built = {r.parent.name[-16:]: (r.parent.name[:-17], r.stem) for r in profile.glob(".fingerprint/*/*.json")}
         copies = defaultdict(list)
         for f, st in (*entries(profile / "deps"), *entries(profile / "examples")):
             if f.name[-16:] in built:  # not a library: its name goes on behind the hash
                 copies[built[f.name[-16:]], keep].append((st.st_mtime, f, st))
+        for f, st, built_target in unit_programs(profile):
+            copies[built_target, keep].append((st.st_mtime, f, st))
         for d, st in entries(profile / "incremental"):
             copies[d.name.rpartition("-")[0], KEEP_INCREMENTAL].append((st.st_mtime, d, st))
         for (_, newest), found in copies.items():
@@ -182,7 +203,8 @@ def replaced_copies(target, now, keep):
 
 def delete_build_files(profile, files):
     """False, and nothing deleted, while a build runs. It holds cargo's own lock, so a build that starts
-    now waits and then makes again what it needs."""
+    now waits and then makes again what it needs. Cargo 1.100 has a .cargo-build-lock too, but each build
+    also takes a shared lock on this file."""
     with open(profile / ".cargo-lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -254,7 +276,7 @@ def main():
         for _, p, n in (x for x in plan if x[0] == action):
             print(f"{action:16} {gb(n):>8}  {p}")
     pruned = [(p, n) for action, p, n in plan if action == "prune"]
-    for target, files in groupby(pruned, key=lambda x: x[0].parents[2]):
+    for target, files in groupby(pruned, key=lambda x: profile_of(x[0]).parent):
         sizes = [n for _, n in files]
         print(f"{'prune':16} {gb(sum(sizes)):>8}  {target}  ({len(sizes)} old programs and incremental dirs)")
     print(f"total {gb(sum(n for *_, n in plan))}, free now {gb(shutil.disk_usage(repo).free)}")
@@ -273,7 +295,7 @@ def main():
                 print(f"skipped {p}: {r.stderr.strip()}")
         elif action == "delete target":
             shutil.rmtree(p, ignore_errors=True)
-    for profile, files in groupby((p for p, _ in pruned), key=lambda p: p.parents[1]):
+    for profile, files in groupby((p for p, _ in pruned), key=profile_of):
         if not delete_build_files(profile, files):
             print(f"skipped {profile}: a build runs")
     git("worktree", "prune", cwd=repo)
