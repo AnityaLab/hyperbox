@@ -41,8 +41,8 @@ use hyperbox_core::contract::model::{
 use hyperbox_core::contract::query::Query;
 use hyperbox_core::contract::source::{RemoteFolder, SyncCursor};
 use hyperbox_core::contract::store::{
-    CachedFile, CachedKind, CachedSearch, Count, DraftHeader, Edit, NoticeMessage, ObjectCopy, Page,
-    Store,
+    CachedFile, CachedKind, CachedSearch, Count, DraftHeader, Edit, NoticeMessage, ObjectCopy,
+    Page, Store,
 };
 use hyperbox_core::contract::{Error, Result};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};

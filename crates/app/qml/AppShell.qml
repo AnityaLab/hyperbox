@@ -497,6 +497,13 @@ AppFrame {
             if (root.place === from && !inbox.searching && inbox.rowOf(thread) < 0) root.unarchived = thread
         })
     }
+    // The same after a mark on more than one thread: they stay in the list, or come back with it.
+    function offerUndoMark(mark, changed, undo) {
+        const n = threadCount(changed)
+        const message = mark === "read" ? qsTr("Marked %1 as read").arg(n) : mark === "unread" ? qsTr("Marked %1 as unread").arg(n)
+            : mark === "star" ? qsTr("Starred %1").arg(n) : qsTr("Unstarred %1").arg(n)
+        compose.showToast({ message, icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => MailService.undoAction(undo))
+    }
     // The same after a delete, from every path: Undo puts each message back in its own folders.
     function offerUndoTrash(ids) {
         compose.showToast({ message: qsTr("Moved %1 to Trash").arg(threadCount(ids.length)), icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
@@ -645,6 +652,7 @@ AppFrame {
         target: MailService
         function onNotice(text) { compose.notify(text) }
         function onAccountsJsonChanged() { reader.refreshAccounts() }
+        function onThreadsMarked(mark, changed, undo) { root.offerUndoMark(mark, changed, undo) }
         function onActionCompleted(text) { compose.showToast({message: text, icon: "check"}) }
     }
     Connections {

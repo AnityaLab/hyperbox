@@ -77,8 +77,11 @@ async fn marks(engine: &Engine) -> Vec<Mark> {
 /// How many Messages of each Account are read.
 async fn read(t: &Two) -> [usize; 2] {
     let mail = mail(&t.engine).await;
-    t.accounts
-        .map(|a| mail.iter().filter(|m| m.account == a && m.flags.seen).count())
+    t.accounts.map(|a| {
+        mail.iter()
+            .filter(|m| m.account == a && m.flags.seen)
+            .count()
+    })
 }
 
 fn changed(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<AccountId> {
@@ -142,6 +145,7 @@ async fn a_refusal_of_the_second_account_keeps_the_first_one() {
 
     // Nothing of the second one is left: it does not change later, here or on its server.
     *fails.lock().unwrap() = None;
+    t.engine.wake(t.accounts[1]);
     run_for(10).await;
     assert_eq!(read(&t).await, [3, 0]);
     assert_eq!(t.servers[0].calls("apply").len(), 3);

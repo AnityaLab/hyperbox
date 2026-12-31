@@ -379,7 +379,8 @@ impl Worker {
                     None => false,
                 };
                 // Sending is already complete. Recovery retries the answered flag alone.
-                let answered = s.queue.recover_edit(s.store.as_mut())?.contains(&account) || reminded;
+                let answered =
+                    s.queue.recover_edit(s.store.as_mut())?.contains(&account) || reminded;
                 let trashed = crate::drafts::trash_retired(s).unwrap_or_else(|e| {
                     log::warn!("account {}: the sent draft's server copy: {e}", account.0);
                     Vec::new()

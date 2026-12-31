@@ -109,7 +109,10 @@ impl World {
         let columns = stmt.column_count();
         let row = |r: &rusqlite::Row| {
             let values = (0..columns).map(|i| r.get::<_, rusqlite::types::Value>(i));
-            Ok(format!("{:?}", values.collect::<rusqlite::Result<Vec<_>>>()?))
+            Ok(format!(
+                "{:?}",
+                values.collect::<rusqlite::Result<Vec<_>>>()?
+            ))
         };
         let rows = stmt.query_map([], row).unwrap();
         rows.collect::<rusqlite::Result<_>>().unwrap()
