@@ -24,25 +24,66 @@ const DESTINATIONS: &[(FolderRole, &str)] = &[
     (FolderRole::Trash, "trash"),
 ];
 
-/// Sort key and QML role for a folder the user can move a thread to.
-fn destination(folder: &Folder, account: &Account) -> Option<(usize, &'static str)> {
-    if !folder.rights.add_mail {
-        return None;
-    }
+/// The QML role of a folder that the picker of "Move to folder…" can name, empty for a folder
+/// without a role.
+fn destination(folder: &Folder, account: &Account) -> Option<&'static str> {
     match folder.role {
-        Some(role) => DESTINATIONS
-            .iter()
-            .enumerate()
-            .find(|(_, (r, _))| *r == role)
-            .map(|(order, (_, key))| (order, *key)),
+        Some(role) => {
+            let known = DESTINATIONS.iter().find(|(r, _)| *r == role);
+            known.map(|(_, key)| *key)
+        }
         // Gmail assigns its categories; over IMAP, a `CATEGORY_` name is a mailbox someone made.
         None if account.mail.backend == MailBackend::GmailRest
             && folder.remote_id.starts_with("CATEGORY_") =>
         {
             None
         }
-        None => Some((DESTINATIONS.len(), "")),
+        None if !folder.holds_mail => None,
+        None => Some(""),
     }
+}
+
+/// A folder that the picker can name.
+struct Choice {
+    id: FolderId,
+    /// The names in its path, its own as the last.
+    path: Vec<String>,
+    role: &'static str,
+    /// Why no mail can move to it: `never` for Sent and Drafts, `readOnly`, `unopened`; else empty.
+    off: &'static str,
+}
+
+/// The folders that the picker can name: the ones with a role, then the others in the order of
+/// the sidebar.
+fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) -> Vec<Choice> {
+    let paths = Paths::new(folders);
+    let with_role = DESTINATIONS
+        .iter()
+        .flat_map(|(role, _)| folders.iter().filter(|f| f.role == Some(*role)));
+    let own = mailbox::rows(folders).into_iter().filter_map(|r| r.folder);
+    with_role
+        .chain(own)
+        .filter_map(|f| {
+            let role = destination(f, account)?;
+            let off = if matches!(role, "sent" | "drafts") {
+                "never"
+            } else if !f.rights.add_mail {
+                "readOnly"
+            } else if unopened.contains(&f.id) {
+                "unopened"
+            } else {
+                ""
+            };
+            let path = paths.names(f).into_iter().map(str::to_owned).collect();
+            let id = f.id;
+            Some(Choice {
+                id,
+                path,
+                role,
+                off,
+            })
+        })
+        .collect()
 }
 
 /// What "Delete forever" can take: each Folder with the role Trash or Spam that holds Messages of
@@ -97,14 +138,13 @@ fn provider(account: &Account) -> &str {
 struct AccountFacts {
     account: Account,
     folders: Vec<Folder>,
-    /// The Folders that a thread can move to, in the order of the list: id, path and QML role.
-    choices: Vec<(FolderId, String, &'static str)>,
+    choices: Vec<Choice>,
     /// These facts for QML.
     json: Value,
 }
 
 impl AccountFacts {
-    fn read(store: &dyn Store, account: &Account) -> Result<Self> {
+    fn read(store: &dyn Store, account: &Account, unopened: &HashSet<FolderId>) -> Result<Self> {
         let folders = store.folders(account.id)?;
         let role_id = |role| {
             folders
@@ -112,18 +152,7 @@ impl AccountFacts {
                 .find(|f| f.role == Some(role))
                 .map_or(-1, |f| f.id.0)
         };
-        let paths = Paths::new(&folders);
-        let mut choices: Vec<_> = folders
-            .iter()
-            .filter_map(|f| {
-                destination(f, account).map(|(order, key)| (order, key, paths.of(f), f.id))
-            })
-            .collect();
-        choices.sort_by_cached_key(|(order, _, path, _)| (*order, path.to_lowercase()));
-        let choices = choices
-            .into_iter()
-            .map(|(_, key, path, id)| (id, path.to_string(), key))
-            .collect();
+        let choices = choices(&folders, account, unopened);
         // Archive is off without a Folder to move to; `archiveGone`: the one the person chose
         // left the server, so the tooltip says to choose another.
         let target = archive::target(&account.settings, &folders);
@@ -146,10 +175,17 @@ impl AccountFacts {
         })
     }
 
-    /// The list of Folders for QML; `current`: the thread, or each of the threads, is in it.
-    fn choices(&self, current: impl Fn(FolderId) -> bool) -> Value {
-        let choice = |(id, path, role): &(FolderId, String, &str)| json!({ "id": id, "name": path, "role": role, "current": current(*id) });
+    /// The list of Folders for QML.
+    fn choices(&self) -> Value {
+        let choice =
+            |c: &Choice| json!({ "id": c.id, "path": c.path, "role": c.role, "off": c.off });
         self.choices.iter().map(choice).collect()
+    }
+
+    /// The Folders of the list that hold mail of the thread.
+    fn inside(&self, current: &HashSet<FolderId>) -> Vec<FolderId> {
+        let ids = self.choices.iter().map(|c| c.id);
+        ids.filter(|id| current.contains(id)).collect()
     }
 
     fn holds(&self, current: &HashSet<FolderId>, role: FolderRole) -> bool {
@@ -168,6 +204,9 @@ struct ThreadFacts {
     can_delete: bool,
     bins: Vec<Value>,
     only_in_bins: bool,
+    /// Where the messages that a move can take are: `first` when a move without a `from` takes
+    /// them, and the Folders that they are `in`.
+    mail: Vec<Value>,
 }
 
 impl ThreadFacts {
@@ -181,7 +220,15 @@ impl ThreadFacts {
             .filter_map(|role| of.folders.iter().find(|f| f.role == Some(*role)))
             .map(|f| f.id)
             .collect();
-        let (bins, only_in_bins) = bins(messages, &of.folders, of.account.semantics.no_folder);
+        let labels = of.account.semantics.no_folder;
+        let mut mail: Vec<Value> = Vec::new();
+        for m in hyperbox_sync::movable(metas(), &of.folders, labels) {
+            let place = json!({ "first": m.first, "in": m.folders });
+            if !mail.contains(&place) {
+                mail.push(place);
+            }
+        }
+        let (bins, only_in_bins) = bins(messages, &of.folders, labels);
         Self {
             starred: metas().any(|m| m.flags.starred),
             unread: metas().any(|m| !m.flags.seen),
@@ -191,6 +238,7 @@ impl ThreadFacts {
             current,
             bins,
             only_in_bins,
+            mail,
         }
     }
 }
@@ -211,8 +259,14 @@ fn account_of<'a>(
     accounts.iter().find(|a| a.id == latest.account)
 }
 
-/// The facts of one thread, for its menu. Null when it is gone.
-pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<Value> {
+/// The facts of one thread, for its menu; `unopened`: the Folders that the last sync could not
+/// open. Null when the thread is gone.
+pub fn context(
+    store: &dyn Store,
+    id: ThreadId,
+    accounts: &[Account],
+    unopened: &HashSet<FolderId>,
+) -> Result<Value> {
     let Some(messages) = messages_of(store, id)? else {
         return Ok(Value::Null);
     };
@@ -220,7 +274,7 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
     else {
         return Ok(Value::Null);
     };
-    let of = AccountFacts::read(store, account)?;
+    let of = AccountFacts::read(store, account, unopened)?;
     let thread = ThreadFacts::new(&of, &messages);
     let own = compose::sender::own_addresses(accounts);
     let own: Vec<_> = own.iter().map(String::as_str).collect();
@@ -237,7 +291,7 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
         "starred": thread.starred, "unread": thread.unread,
         "inInbox": thread.in_inbox, "inTrash": of.holds(&thread.current, FolderRole::Trash), "inSpam": thread.in_spam,
         "canDelete": thread.can_delete, "bins": thread.bins, "onlyInBins": thread.only_in_bins,
-        "folders": of.choices(|f| thread.current.contains(&f)),
+        "folders": of.choices(), "in": of.inside(&thread.current), "mail": thread.mail,
     });
     Ok(with(of.json, facts))
 }
@@ -254,6 +308,7 @@ fn with(mut facts: Value, more: Value) -> Value {
 /// caller can stop between them.
 pub struct Selection {
     known: Vec<Account>,
+    unopened: HashSet<FolderId>,
     accounts: Vec<AccountFacts>,
     rows: Vec<Value>,
     /// What is true of each thread so far. `None` before the first.
@@ -264,9 +319,11 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn new(accounts: Vec<Account>) -> Self {
+    /// `unopened`: the Folders that the last sync could not open.
+    pub fn new(accounts: Vec<Account>, unopened: HashSet<FolderId>) -> Self {
         Self {
             known: accounts,
+            unopened,
             accounts: Vec::new(),
             rows: Vec::new(),
             all: None,
@@ -290,16 +347,16 @@ impl Selection {
         let at = match known {
             Some(at) => at,
             None => {
-                self.accounts.push(AccountFacts::read(store, account)?);
+                let facts = AccountFacts::read(store, account, &self.unopened)?;
+                self.accounts.push(facts);
                 self.accounts.len() - 1
             }
         };
         let of = &self.accounts[at];
         let thread = ThreadFacts::new(of, &messages);
-        let choices = of.choices.iter().map(|(id, _, _)| id);
         self.rows.push(json!({
             "id": id, "accountId": of.account.id, "bins": thread.bins,
-            "in": choices.filter(|f| thread.current.contains(f)).collect::<Vec<_>>(),
+            "in": of.inside(&thread.current), "mail": thread.mail,
         }));
 
         let bins: Vec<(FolderId, String)> = thread.bins.iter().filter_map(bin).collect();
@@ -317,7 +374,6 @@ impl Selection {
                 self.bin_roles
                     .retain(|r| bins.iter().any(|(_, role)| role == r));
                 self.bins.retain(|b| bins.contains(b));
-                all.current.retain(|f| thread.current.contains(f));
                 all.starred &= thread.starred;
                 all.unread |= thread.unread;
                 all.in_inbox &= thread.in_inbox;
@@ -364,16 +420,16 @@ impl Selection {
             "archiveGone": self.accounts.iter().any(|a| a.json["archiveGone"] == json!(true)),
             "canDelete": all.can_delete, "bins": bins, "onlyInBins": all.only_in_bins,
             "inboxId": folder("inboxId"), "spamId": folder("spamId"),
-            "folders": one.map_or(json!([]), |a| a.choices(|f| all.current.contains(&f))),
+            "folders": one.map_or(json!([]), AccountFacts::choices),
         });
         // An action on threads of more than one Account needs only the folders with a role.
         let folders = |a: &AccountFacts| -> Value {
             let named = a
                 .choices
                 .iter()
-                .filter(|(_, _, role)| one.is_some() || !role.is_empty());
+                .filter(|c| one.is_some() || !c.role.is_empty());
             named
-                .map(|(id, _, role)| json!({ "id": id, "role": role }))
+                .map(|c| json!({ "id": c.id, "role": c.role }))
                 .collect()
         };
         let accounts: serde_json::Map<String, Value> = self
@@ -457,31 +513,113 @@ mod tests {
     use hyperbox_core::contract::source::{FolderRights, RemoteFolder};
     use hyperbox_store::SqliteStore;
 
-    #[test]
-    fn moves_offer_custom_mailboxes_and_skip_a_folder_that_takes_no_mail() {
-        let account = Account {
-            id: AccountId(1),
-            ..crate::service::google_account("test@example.com".into(), "Work".into(), 1)
-        };
-        let mut folder = Folder {
-            id: FolderId(1),
-            account: account.id,
-            name: "Personal".into(),
-            remote_id: "CATEGORY_Personal".into(),
-            role: None,
+    fn folder(id: i64, name: &str, role: Option<FolderRole>) -> Folder {
+        Folder {
+            id: FolderId(id),
+            account: AccountId(1),
+            name: name.into(),
+            remote_id: name.into(),
+            role,
             parent: None,
             holds_mail: true,
             hidden: false,
             order: None,
             rights: FolderRights::all(),
-        };
-        for role in [None, Some(FolderRole::Sent), Some(FolderRole::Drafts)] {
-            folder.role = role;
-            folder.rights.add_mail = true;
-            assert!(destination(&folder, &account).is_some(), "{role:?}");
-            folder.rights.add_mail = false;
-            assert!(destination(&folder, &account).is_none(), "{role:?}");
         }
+    }
+
+    /// The path, the role and the reason of each folder that the picker can name.
+    fn named(folders: &[Folder], account: &Account, unopened: &[i64]) -> Vec<String> {
+        let unopened = unopened.iter().map(|id| FolderId(*id)).collect();
+        choices(folders, account, &unopened)
+            .into_iter()
+            .map(|c| format!("{}:{}:{}", c.path.join(" > "), c.role, c.off))
+            .collect()
+    }
+
+    #[test]
+    fn the_folders_of_a_move_are_in_the_order_of_the_sidebar_with_their_whole_path() {
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let inside = |parent, folder| Folder {
+            parent: Some(FolderId(parent)),
+            ..folder
+        };
+        let folders = [
+            folder(1, "Folder 10", None),
+            folder(2, "Folder 2", None),
+            inside(2, folder(3, "a/b", None)),
+            folder(4, "Clients", None),
+            inside(4, folder(5, "2026", None)),
+            folder(6, "Trash", Some(FolderRole::Trash)),
+            folder(7, "Inbox", Some(FolderRole::Inbox)),
+            // Over IMAP, someone made this mailbox.
+            folder(8, "CATEGORY_Personal", None),
+        ];
+        assert_eq!(
+            named(&folders, &account, &[]),
+            [
+                "Inbox:inbox:",
+                "Trash:trash:",
+                "CATEGORY_Personal::",
+                "Clients::",
+                "Clients > 2026::",
+                "Folder 2::",
+                "Folder 2 > a/b::",
+                "Folder 10::",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_that_no_mail_can_move_to_says_why() {
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let mut shared = folder(1, "Shared", None);
+        shared.rights.add_mail = false;
+        let mut place = folder(2, "Place", None);
+        place.holds_mail = false;
+        let mut below = folder(3, "Below", None);
+        below.parent = Some(place.id);
+        let folders = [
+            shared,
+            place,
+            below,
+            folder(4, "Broken", None),
+            folder(5, "Sent", Some(FolderRole::Sent)),
+            folder(6, "Drafts", Some(FolderRole::Drafts)),
+        ];
+        assert_eq!(
+            named(&folders, &account, &[4]),
+            [
+                "Sent:sent:never",
+                "Drafts:drafts:never",
+                "Broken::unopened",
+                "Place > Below::",
+                "Shared::readOnly",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thread_says_where_the_messages_that_can_move_are() {
+        let places = [&["INBOX"][..], &["INBOX"], &["Travel"], &["Trash"]];
+        let world = World::new(&places.map(|names| (0, names, true, false)));
+        let id = |name| world.folder(0, name).0;
+        // One thread with all of them.
+        let messages: Vec<_> = world
+            .threads
+            .iter()
+            .flat_map(|t| world.store.thread(*t).unwrap())
+            .collect();
+        let account = &world.accounts[0];
+        let of = AccountFacts::read(&world.store, account, &HashSet::new()).unwrap();
+        assert_eq!(
+            ThreadFacts::new(&of, &messages).mail,
+            [
+                json!({"first": true, "in": [id("INBOX")]}),
+                json!({"first": true, "in": [id("Travel")]}),
+                json!({"first": false, "in": [id("Trash")]}),
+            ]
+        );
     }
 
     #[test]
@@ -533,7 +671,13 @@ mod tests {
             }
             let (thread, _, _) = store.message(last.unwrap()).unwrap();
             assert_eq!(store.thread(thread).unwrap().len(), folders.len());
-            let menu = context(&store, thread, std::slice::from_ref(&account)).unwrap();
+            let menu = context(
+                &store,
+                thread,
+                std::slice::from_ref(&account),
+                &HashSet::new(),
+            )
+            .unwrap();
             assert_eq!(menu["canDelete"], expected, "{folders:?}");
         }
     }
@@ -617,7 +761,13 @@ mod tests {
             }
             let (thread, _, _) = store.message(ids[0]).unwrap();
             assert_eq!(store.thread(thread).unwrap().len(), places.len());
-            let menu = context(&store, thread, std::slice::from_ref(account)).unwrap();
+            let menu = context(
+                &store,
+                thread,
+                std::slice::from_ref(account),
+                &HashSet::new(),
+            )
+            .unwrap();
             let bins: Bins = menu["bins"]
                 .as_array()
                 .unwrap()
@@ -683,7 +833,7 @@ mod tests {
             .unwrap();
             let message = store.upsert_message(&meta, &body).unwrap();
             let (thread, _, _) = store.message(message).unwrap();
-            let menu = context(&store, thread, &[account]).unwrap();
+            let menu = context(&store, thread, &[account], &HashSet::new()).unwrap();
             let id = listed.map_or(-1, |name| {
                 folders.iter().find(|f| f.name == name).unwrap().id.0
             });
@@ -735,7 +885,13 @@ mod tests {
         let (thread, _, _) = store.message(last).unwrap();
         let before = store.thread(thread).unwrap();
 
-        let menu = context(&store, thread, std::slice::from_ref(&account)).unwrap();
+        let menu = context(
+            &store,
+            thread,
+            std::slice::from_ref(&account),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(menu["newest"], last.0);
         assert_eq!(menu["fromAddress"], "a@example.com");
         assert_eq!(menu["unread"], true);
@@ -748,16 +904,18 @@ mod tests {
         assert_eq!(
             menu["folders"],
             json!([
-                {"id": inbox, "name":"Inbox","role":"inbox","current":true},
-                {"id": id("Bills"), "name":"Bills","role":"","current":false},
-                {"id": travel, "name":"Travel","role":"","current":false},
-                {"id": id("2026"), "name":"Travel/2026","role":"","current":false}
+                {"id": inbox, "path": ["Inbox"], "role": "inbox", "off": ""},
+                {"id": id("Sent"), "path": ["Sent"], "role": "sent", "off": "never"},
+                {"id": id("Drafts"), "path": ["Drafts"], "role": "drafts", "off": "never"},
+                {"id": id("Bills"), "path": ["Bills"], "role": "", "off": ""},
+                {"id": travel, "path": ["Travel"], "role": "", "off": ""},
+                {"id": id("2026"), "path": ["Travel", "2026"], "role": "", "off": ""}
             ])
         );
         assert_eq!(unread_targets(&before, first).unwrap(), [last]);
         assert!(unread_targets(&before, MessageId(-1)).is_err());
         assert_eq!(
-            context(&store, ThreadId(-1), &[account]).unwrap(),
+            context(&store, ThreadId(-1), &[account], &HashSet::new()).unwrap(),
             Value::Null
         );
         assert_eq!(store.thread(thread).unwrap(), before);
@@ -822,7 +980,7 @@ mod tests {
         }
 
         fn selection(&self) -> (Value, Value) {
-            let mut selection = Selection::new(self.accounts.clone());
+            let mut selection = Selection::new(self.accounts.clone(), HashSet::new());
             for &id in &self.threads {
                 selection.add(&self.store, id).unwrap();
             }
@@ -890,10 +1048,6 @@ mod tests {
         assert_eq!(facts["accountAddresses"], json!(["me@example.com"]));
         let folders = facts["folders"].as_array().unwrap();
         assert_eq!(folders.len(), 5);
-        for folder in folders {
-            // Only this one holds both.
-            assert_eq!(folder["current"], folder["name"] == "Travel", "{folder}");
-        }
         let inside: Vec<_> = more["rows"]
             .as_array()
             .unwrap()

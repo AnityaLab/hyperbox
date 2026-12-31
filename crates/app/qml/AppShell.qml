@@ -660,7 +660,8 @@ AppFrame {
             root.offerUndo(action === "archive" ? qsTr("Archived %1").arg(n) : qsTr("Moved %1 to Trash").arg(n),
                            action === "archive" ? "check" : "trash", undo, thread, refused, false)
         }
-        function onThreadsMoved(changed, asked, name, undo, thread, refused) {
+        function onThreadsMoved(changed, asked, name, undo, thread, refused, folder, account) {
+            if (changed > 0 && folder >= 0) recentFolders.use(account, folder)
             if (changed === 0) {
                 compose.showToast({ message: qsTr("Already in %1").arg(name), icon: "check" })
                 return
@@ -983,6 +984,11 @@ AppFrame {
             && root.folder === "" && !inbox.searching && (!root.compact || root.page > 0)
     }
     property alias nav: sidebarState.nav
+    readonly property alias recentFolders: recentFolders
+    RecentFolders {
+        id: recentFolders
+        accounts: root.nav.accounts
+    }
     // The sidebar's Outbox: its rows, but a send that counts down or leaves shows itself, not
     // here. A failed or queued one stays.
     readonly property var sidebarOutbox: Object.assign({}, nav.outbox, { count: Math.max(0, compose.outbox.length - compose.sends.quietCount) })

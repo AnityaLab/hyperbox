@@ -1,5 +1,6 @@
 import QtQuick
 import QtTest
+import QtQuick.Templates as T
 import Hyperbox.Ui
 import "support"
 
@@ -24,6 +25,8 @@ Item {
         return null
     }
     function barButton(icon) { return find(bar.contentItem, c => c.tooltipWanted !== undefined && c.icon.name === icon) }
+    // The label of the open tooltip: it must have the room for its text.
+    function shown(text) { return find(test.T.Overlay.overlay, i => i.lineCount !== undefined && i.text === text && i.visible) }
     function over(item) { test.button = item; events.mouseMove(item, item.width / 2, item.height / 2, -1, Qt.NoButton, Qt.NoModifier) }
     function away() { events.mouseMove(test, 2, 2, -1, Qt.NoButton, Qt.NoModifier) }
     function click() { events.mouseClick(button, button.width / 2, button.height / 2, Qt.LeftButton, Qt.NoModifier, -1) }
@@ -31,7 +34,11 @@ Item {
     function stepsFor(b) {
         return [
             { what: "the pointer is over the button", then: () => over(b) },
-            { what: "its tooltip shows", until: () => b.tooltipWanted, then: () => click() },
+            { what: "its tooltip shows", until: () => b.tooltipWanted && shown(b.text) !== null, then: () => {
+                const label = shown(b.text)
+                check(label.width > 0 && label.width === label.implicitWidth, "its text shows: " + label.width)
+                click()
+            } },
             { what: "the click closes it", until: () => test.clicks > 0, then: () => {
                 check(b.hovered && !b.tooltipWanted, "the tooltip is gone after the click")
                 test.clicks = 0
@@ -68,6 +75,13 @@ Item {
     StepDriver {
         id: driver
         steps: stepsFor(icon).concat(stepsFor(wide), [
+            { what: "a tooltip with a long name", then: () => { icon.tooltip = "Clients › " + "Acme ".repeat(40); over(icon) } },
+            { what: "it takes more lines", until: () => shown(icon.tooltip) !== null, then: () => {
+                const label = shown(icon.tooltip)
+                check(label.width === 360 && label.lineCount > 1, "the long name wraps: " + label.width + ", " + label.lineCount)
+                icon.tooltip = ""
+                away()
+            } },
             { what: "the bar opens", then: () => bar.open() },
             { what: "the bar is open", until: () => bar.opened, then: () => over(barButton("star")) },
             { what: "the tooltip of Star", until: () => test.button.tooltipWanted, then: () => click() },

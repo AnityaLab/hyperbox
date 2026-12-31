@@ -118,15 +118,17 @@ fn folders(tone: u8) -> Vec<RemoteFolder> {
             user("Label_3", "Clients/North"),
             user("Label_4", "Invoices"),
             user(mail::CONTRACTS, "Clients/North/Contracts"),
-            user("Label_6", "Clients/North/Contracts/2026"),
-            user("Label_7", "Clients/North/Contracts/2026/Q1"),
-            user("Label_8", "Clients/North/Contracts/2026/Q1/Signed"),
+            user("Label_6", "Clients/North/Contracts/Renewals"),
+            user("Label_7", "Clients/North/Contracts/Renewals/Q1"),
+            user("Label_8", "Clients/North/Contracts/Renewals/Q1/Signed"),
             // As a mailbox that an IMAP server keeps only for the ones inside.
             RemoteFolder {
                 holds_mail: false,
                 ..user("Label_9", "Projects")
             },
             user("Label_10", "Projects/Website"),
+            user("Label_11", "Clients/North/2026"),
+            user("Label_12", "Invoices/2026"),
         ]),
         _ => {}
     }

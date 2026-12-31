@@ -25,7 +25,7 @@ T.Popup {
             [qsTr("Go to Starred"), Keymap.hint("mail.goStarred")], [qsTr("Go to Sent"), Keymap.hint("mail.goSent")], [qsTr("Go to Drafts"), Keymap.hint("mail.goDrafts")],
             [qsTr("Go to Archive"), Keymap.hint("mail.goArchive")]] },
         { title: qsTr("Act"), rows: [
-            [qsTr("Archive"), Keymap.hint("mail.archive")], [qsTr("Move to folder"), Keymap.hint("mail.move")], [qsTr("Star"), Keymap.hint("mail.star")],
+            [qsTr("Archive"), Keymap.hint("mail.archive")], [qsTr("Move to folder…"), Keymap.hint("mail.move")], [qsTr("Star"), Keymap.hint("mail.star")],
             [qsTr("Mark as read or unread"), Keymap.hint("mail.toggleRead")], [qsTr("Delete"), Keymap.hints("mail.delete").join(" ")],
             [qsTr("Select"), Keymap.hint("mail.select")], [qsTr("Undo"), Keymap.hint("app.undo")],
             [qsTr("Show message details"), Keymap.hint("mail.details")], [qsTr("View original"), Keymap.hint("mail.viewOriginal")],

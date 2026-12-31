@@ -128,7 +128,7 @@ Item {
         entries.push(c.inInbox
             ? action("archive", qsTr("Archive"), "archive", Keymap.hint("mail.archive"), archiveReason(c))
             : action("inbox", qsTr("Move to Inbox"), "inbox", Keymap.hint("mail.archive"), c.inboxId < 0 ? qsTr("This account has no Inbox folder.") : ""))
-        entries.push(action("move", qsTr("Move to folder"), "move", Keymap.hint("mail.move"), moveReason))
+        entries.push(action("move", qsTr("Move to folder…"), "move", Keymap.hint("mail.move"), moveReason))
         entries.push(c.starred ? action("unstar", qsTr("Unstar"), "star-fill", Keymap.hint("mail.star")) : action("star", qsTr("Star"), "star", Keymap.hint("mail.star")))
         entries.push(c.unread ? action("read", qsTr("Mark as read"), "mark-read", Keymap.hint("mail.toggleRead")) : action("unread", qsTr("Mark as unread"), "mark-unread", Keymap.hint("mail.toggleRead")))
         if (bulk) {
@@ -363,8 +363,8 @@ Item {
     // The folder that the person looks at, or -1 where the list is not one folder: the engine then
     // finds what each message leaves. A search in an open folder lists only that folder.
     function viewFolder(c) {
-        const holds = f => c.in ? c.in.includes(f.id) : f.current
-        if (shell.folderId >= 0) return c.folders.find(f => f.id === shell.folderId)?.id ?? -1
+        const holds = f => c.in.includes(f.id)
+        if (shell.folderId >= 0) return c.folders.some(f => f.id === shell.folderId) ? shell.folderId : -1
         if (shell.threads.searching) return -1
         if (shell.mailbox === "archive") return shell.scope < 0 ? -1 : c.archiveId
         return c.folders.find(f => f.role === shell.mailbox && holds(f))?.id ?? -1
@@ -378,7 +378,20 @@ Item {
     }
     // A move, for the list's moveThreads. The person can open another folder before it runs, so it
     // holds the one on screen now.
-    function move(c, to, from = viewFolder(c)) { return { id: c.id, to, from, leaves: leaves(c, to, from) } }
+    // A move to the folder on screen brings the rest of the thread there.
+    function move(c, to, from = viewFolder(c)) { return { id: c.id, to, from: from === to ? -1 : from, leaves: leaves(c, to, from) } }
+    // The folders where a move of these threads changes nothing: they hold all that would move.
+    function presentIn(rows) {
+        const common = lists => lists.length === 0 ? [] : lists.reduce((all, list) => all.filter(id => list.includes(id)))
+        return common(rows.map(c => {
+            const from = viewFolder(c)
+            const held = messages => common(messages.map(m => m.in))
+            const newest = c.mail.filter(m => m.first)
+            const here = c.mail.filter(m => m.in.includes(from))
+            const places = held(here.length > 0 ? here : newest).filter(id => id !== from)
+            return held(newest).includes(from) ? places.concat(from) : places
+        }))
+    }
     // `name`: the new folder's. `bulk`: the moves are the selection's, so its rows leave together.
     function runMoves(moves, name, bulk) {
         if (bulk) { shell.removeTogether(moves, "move", { name }); return }
@@ -414,7 +427,11 @@ Item {
         case "selectAll": pageTarget.selectAll(); return
         case "unreadFrom": shell.stopAutoRead(messageThread); MailService.markUnreadFrom(messageThread, m.id); return
         case "fromSender": shell.searchSender(m ? m.sender.email : c.fromAddress); return
-        case "move": picker.facts = c; picker.rows = rowsOf(); picker.bulk = onChecked(ids); picker.query = ""; picker.open(); picker.input.forceActiveFocus(); return
+        case "move": {
+            const rows = rowsOf()
+            picker.show(rows, c, onChecked(ids), presentIn(rows), shell.recentFolders.of(c.accountId))
+            return
+        }
         case "inbox": runMoves(rowsOf().map(row => move(row, row.inboxId)), qsTr("Inbox"), onChecked(ids)); return
         case "spam": runMoves(rowsOf().map(row => move(row, row.spamId)), qsTr("Spam"), onChecked(ids)); return
         case "notSpam": runMoves(rowsOf().map(row => move(row, row.inboxId, row.spamId)), qsTr("Inbox"), onChecked(ids)); return
@@ -541,32 +558,13 @@ Item {
             onTriggered: actions.run(entry.id, actions.menuVia)
         }
     }
-    CommandPalette {
+    MovePicker {
         id: picker
         objectName: "movePicker"
-        property var rows: []
-        // What is true of all the rows: the folders to move to, and the ones that hold each of them.
-        property var facts: null
-        property bool bulk: false
-        title: qsTr("Move to folder")
-        prefix: qsTr("Move to")
-        placeholder: qsTr("Folder name")
-        groups: {
-            if (!facts) return []
-            const c = facts
-            const matching = c.folders.filter(f => f.name.toLowerCase().includes(query.trim().toLowerCase()))
-            const ordinary = matching.filter(f => f.role !== "trash" && f.role !== "spam")
-                .sort((a, b) => a.name.localeCompare(b.name))
-            const special = matching.filter(f => f.role === "spam" || f.role === "trash")
-            function entry(f) {
-                return {label: f.name, icon: f.role === "trash" || f.role === "spam" ? f.role : "folder",
-                        folderId: f.id, current: f.current}
-            }
-            return [{title:c.accountName, items:ordinary.map(entry)}, {title:qsTr("Spam and Trash"), items:special.map(entry)}]
-                .filter(g => g.items.length)
-        }
-        shortcutLink: true
         onShortcutsRequested: { close(); shell.openShortcutSheet("palette") }
-        onActivated: item => actions.runMoves(rows.map(c => actions.move(c, item.folderId)), item.label, bulk)
+        onActivated: item => {
+            const picked = facts.accountId
+            actions.runMoves(rows.map(c => Object.assign(actions.move(c, item.folderId), { picked })), nameOf(item), bulk)
+        }
     }
 }

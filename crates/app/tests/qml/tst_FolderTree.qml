@@ -117,8 +117,8 @@ Item {
             { what: "the command palette", until: () => calm() && names() === "Clients Invoices Projects Travel" && workspace.item.commandPalette.visible, then: () => type("signed") },
             { what: "it finds the folder", until: () => workspace.item.commandPalette.items.some(i => i.label.includes("Signed")), then: () => key(Qt.Key_Return) },
             { what: "each folder around it is open, and its row shows", until: () => calm() && listed("Signed") && current() === "Signed" && !workspace.item.commandPalette.visible, then: () => {
-                is(names(), "Clients North Contracts 2026 2026/Q1 Q1/Signed Invoices Projects Travel", "the lines")
-                is(shell.listPane.titlePath.join("/"), "Clients/North/Contracts/2026/Q1/Signed", "the way in the title")
+                is(names(), "Clients North 2026 Contracts Renewals Renewals/Q1 Q1/Signed Invoices Projects Travel", "the lines")
+                is(shell.listPane.titlePath.join("/"), "Clients/North/Contracts/Renewals/Q1/Signed", "the way in the title")
                 shell.listPane.listView.forceActiveFocus()
                 goFolders()
             } },
@@ -139,7 +139,7 @@ Item {
                 goFolders()
             } },
             { what: "the panel opens over the list", until: () => shell.panelShown && calm() && focused() === "Signed", then: () => arrow("North") },
-            { what: "an arrow leaves it there", until: () => calm() && names() === "Clients North Contracts/2026/Q1/Signed Invoices Projects Travel", then: () => {
+            { what: "an arrow leaves it there", until: () => calm() && names() === "Clients North Contracts/Renewals/Q1/Signed Invoices Projects Travel", then: () => {
                 is(shell.panelShown, true, "the panel is open")
                 is(shell.mailboxTitle, "Signed", "the same list")
                 tap("Projects")

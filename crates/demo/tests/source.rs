@@ -110,15 +110,18 @@ fn folders_are_gmail_like() {
         inside.filter_map(|f| Some((f.name, f.parent?))).collect()
     };
     assert_eq!(nested(folders), [("2026".into(), "Label_1".into())]);
+    // Two folders with one name: only the path tells them apart.
     assert_eq!(
         nested(work),
         [
             ("North", "Label_2"),
             ("Contracts", "Label_3"),
-            ("2026", "Label_5"),
+            ("Renewals", "Label_5"),
             ("Q1", "Label_6"),
             ("Signed", "Label_7"),
-            ("Website", "Label_9")
+            ("Website", "Label_9"),
+            ("2026", "Label_3"),
+            ("2026", "Label_4"),
         ]
         .map(|(name, parent)| (name.to_owned(), parent.to_owned()))
     );

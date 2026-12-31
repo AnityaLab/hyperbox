@@ -82,3 +82,6 @@ Each lesson cost an agent time once. The rule comes first, then the reason.
 - The app rail (AppRail) is in `Main.qml`, not in AppShell or CalendarWeekPage. A test that drives AppShell without Main uses `crates/app/tests/qml/RailedShell.qml`.
 - A loop over a selection must stay O(n): thousands of threads can be checked. One `rowOf` or one `includes` for each of them is n², and stopped the window for more than 20 s with 5,000 threads. Make a `Set` of the ids and look at each row once.
 - A Repeater whose model is a JS array makes all its delegates new when the array changes, also under the pointer (a new tooltip opens). Give it the length as the model, and read the entry by its index.
+- A JS `Map` with string keys is slow in QML: 10,000 `set` calls took 94 ms. Use a plain object, or no cache.
+- A name that `Theme` does not have (`Theme.space5`) gives `undefined` with no warning, and a width made from it is `NaN`: the text is not drawn. Look up each token in `Theme.qml`, and test that a label has `width > 0`.
+- `Theme.highlight` is translucent: two marks over each other are darker than one, and a second text over the same text looks bold. Draw each letter once.

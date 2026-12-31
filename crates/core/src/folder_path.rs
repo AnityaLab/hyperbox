@@ -22,6 +22,14 @@ impl<'a> Paths<'a> {
     }
 
     pub fn of(&self, folder: &Folder) -> String {
+        self.names(folder).join("/")
+    }
+
+    /// The names in the path of the Folder, its own as the last. A name can contain a `/`.
+    pub fn names<'f>(&self, folder: &'f Folder) -> Vec<&'f str>
+    where
+        'a: 'f,
+    {
         let mut names = vec![folder.name.as_str()];
         let mut parent = folder.parent;
         // The contract has no circle. The count only makes sure that this always ends.
@@ -32,7 +40,7 @@ impl<'a> Paths<'a> {
             parent = above.parent;
         }
         names.reverse();
-        names.join("/")
+        names
     }
 
     /// The Folders that a person means with `typed`. In each Account these are the ones with
