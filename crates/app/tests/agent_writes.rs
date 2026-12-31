@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hyperbox::commands;
+use hyperbox::commands::{self, ThreadMark};
 use hyperbox_core::contract::model::{AccountId, FolderRole, ThreadId};
 use hyperbox_core::contract::query::Query;
 use hyperbox_core::contract::session::Session;
@@ -119,12 +119,12 @@ fn organize_offline_survives_a_crash_and_undo_puts_every_thread_back() {
             steps.extend(commands::archive(&engine, threads[0]).await.unwrap());
             steps.extend(commands::trash(&engine, threads[1]).await.unwrap());
             steps.extend(
-                commands::set_starred(&engine, threads[2], true)
+                commands::mark_thread(&engine, threads[2], ThreadMark::Star)
                     .await
                     .unwrap(),
             );
             steps.extend(
-                commands::set_unread(&engine, threads[3], true)
+                commands::mark_thread(&engine, threads[3], ThreadMark::Unread)
                     .await
                     .unwrap(),
             );

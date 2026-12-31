@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
+use crate::edits::Journal;
 use crate::jobs::{self, Job, Taken};
 use crate::outcomes::{Ending, Outcomes};
 use crate::replies::NewWatch;
@@ -18,7 +19,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -216,7 +217,7 @@ pub struct Claimed {
 
 pub struct Queue {
     pub(crate) conn: Connection,
-    pub(crate) edit_pending: bool,
+    pub(crate) journal: Journal,
     /// Permanent deletes that the store does not show yet ([`Queue::recover_deletes`]).
     pub(crate) deletes_pending: bool,
     /// How the Outbox Messages of this run left the Outbox, in memory beside the rows: each
@@ -299,6 +300,9 @@ impl Queue {
             if version < 17 {
                 tx.execute_batch(crate::deletes::SCHEMA).db()?;
             }
+            if version < 18 {
+                tx.execute_batch(crate::edits::SCHEMA_18).db()?;
+            }
             if tx
                 .prepare("PRAGMA foreign_key_check")
                 .db()?
@@ -337,7 +341,7 @@ impl Queue {
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Ok(Self {
             conn,
-            edit_pending: true,
+            journal: Journal::Unwritten,
             deletes_pending: true,
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
@@ -861,7 +865,7 @@ impl Queue {
         account: AccountId,
         append: Option<Job>,
         raw: Vec<u8>,
-        answered: Option<(String, crate::edits::Edit)>,
+        answered: Option<(String, crate::edits::Intent)>,
         now: i64,
         known: &[String],
     ) -> Result<()> {
@@ -877,7 +881,9 @@ impl Queue {
             edit.prepare(&tx, account, &remote)?;
         }
         tx.commit().db()?;
-        self.edit_pending |= prepared;
+        if prepared {
+            self.journal = Journal::Unwritten;
+        }
         self.outcomes.left(id);
         Ok(())
     }

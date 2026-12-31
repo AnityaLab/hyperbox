@@ -63,6 +63,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setUnread"]
         fn set_unread(self: &MailService, thread: f64, unread: bool);
+        /// The same for many Threads in one change. `threads`: their ids as JSON; `mark`: `read`,
+        /// `unread`, `star` or `unstar`. Answers with `threadsMarked` when more than one changed.
+        #[qinvokable]
+        #[cxx_name = "markThreads"]
+        fn mark_threads(self: &MailService, threads: &QString, mark: &QString);
+        /// `changed` Threads got the mark; `undo` is the number for `undoAction`.
+        #[qsignal]
+        #[cxx_name = "threadsMarked"]
+        fn threads_marked(self: Pin<&mut MailService>, mark: QString, changed: i32, undo: i32);
 
         /// Reads the target without opening it or changing its read state.
         #[qinvokable]
@@ -71,6 +80,30 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "threadMenuReady"]
         fn thread_menu_ready(self: Pin<&mut MailService>, thread: f64, json: QString);
+        /// `requestThreadMenu` for a selection: one question for all `threads` (their ids as
+        /// JSON). Returns its number. A later question makes it void.
+        #[qinvokable]
+        #[cxx_name = "requestSelectionMenu"]
+        fn request_selection_menu(self: Pin<&mut MailService>, threads: &QString) -> i32;
+        /// The answer to the last `requestSelectionMenu`. `facts` holds what is true of all the
+        /// threads, or null when they are gone; `rows` the facts of each thread
+        /// (`menu_actions::Selection`).
+        #[qsignal]
+        #[cxx_name = "selectionMenuReady"]
+        fn selection_menu_ready(
+            self: Pin<&mut MailService>,
+            request: i32,
+            facts: QString,
+            rows: QString,
+        );
+        /// Asks which of the `threads` (ids as JSON) have mail only in Trash and Spam. Answers
+        /// with `onlyInBinsReady`: a JSON object of each id with true or false.
+        #[qinvokable]
+        #[cxx_name = "requestOnlyInBins"]
+        fn request_only_in_bins(self: &MailService, threads: &QString);
+        #[qsignal]
+        #[cxx_name = "onlyInBinsReady"]
+        fn only_in_bins_ready(self: Pin<&mut MailService>, json: QString);
         /// Back to the Inbox after an archive (Undo of "Send and archive"). A refusal is a notice.
         #[qinvokable]
         #[cxx_name = "unarchiveThread"]
@@ -80,7 +113,7 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "undoTrash"]
         fn undo_trash(self: &MailService, thread: f64);
-        /// Undo of the action with this number (`threadsMoved`), once: every Thread it changed. A
+        /// Undo of the action with this number (`threadsMoved`, `threadsMarked`), once: every Thread it changed. A
         /// refusal is one notice, and the other Threads still come back.
         #[qinvokable]
         #[cxx_name = "undoAction"]
@@ -388,17 +421,20 @@ pub mod qobject {
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use hyperbox_core::contract::Error;
-use hyperbox_core::contract::model::{AccountId, FlagChanges, MessageId, ThreadId};
+use hyperbox_core::contract::model::{Account, AccountId, FlagChanges, MessageId, ThreadId};
+use hyperbox_core::contract::store::Store;
+use hyperbox_core::contract::{Error, Result};
 use hyperbox_sync::{AccountState, Event, OutboxState};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::commands;
+use crate::commands::{self, ThreadMark};
 use crate::menu_actions;
 use crate::service::{Service, SyncWindow, service};
 use account_state::{Since, accounts_text, state_texts};
@@ -406,6 +442,8 @@ use account_state::{Since, accounts_text, state_texts};
 pub struct MailServiceRust {
     menu_sequence: u64,
     menu_requests: HashMap<ThreadId, u64>,
+    /// The number of the last question for a selection. The work for an older one stops.
+    selection_menu: Arc<AtomicI32>,
     accounts_json: QString,
     now_ms: f64,
     status: QString,
@@ -421,6 +459,7 @@ impl Default for MailServiceRust {
         Self {
             menu_sequence: 0,
             menu_requests: HashMap::new(),
+            selection_menu: Arc::default(),
             accounts_json: QString::from(accounts_text(s).as_str()),
             now_ms: s.now.map_or(0.0, |t| t as f64 * 1000.0),
             status: QString::from(status),
@@ -522,6 +561,39 @@ impl cxx_qt::Initialize for qobject::MailService {
     }
 }
 
+/// The ids of Threads, from the JSON of QML.
+fn thread_ids(json: &str) -> Result<Vec<ThreadId>> {
+    serde_json::from_str(json).map_err(|e| Error::Invalid(format!("threads: {e}")))
+}
+
+/// Takes the facts of many Threads (`threads`: their ids as JSON) into what `new` makes, in
+/// slices, so that the reader gets the store between them. `None` when it is not `wanted` any
+/// more.
+async fn read_threads<T: Send + 'static>(
+    threads: &str,
+    new: impl FnOnce(Vec<Account>) -> T,
+    add: fn(&mut T, &dyn Store, ThreadId) -> Result<()>,
+    wanted: impl Fn() -> bool,
+) -> Result<Option<T>> {
+    let s = service();
+    let mut facts = new(s.accounts());
+    for slice in thread_ids(threads)?.chunks(commands::READ_SLICE) {
+        if !wanted() {
+            return Ok(None);
+        }
+        let slice = slice.to_vec();
+        facts = s
+            .read(move |store| {
+                for id in slice {
+                    add(&mut facts, store, id)?;
+                }
+                Ok(facts)
+            })
+            .await?;
+    }
+    Ok(Some(facts))
+}
+
 /// What the person reads when the server kept mail that they deleted forever. A refusal of
 /// Hyperbox is a sentence with the next step; one of the server is in its own words.
 fn delete_refused(error: &Error) -> String {
@@ -603,16 +675,107 @@ impl qobject::MailService {
     }
 
     fn set_starred(&self, thread: f64, starred: bool) {
-        self.run(thread, move |s, id| async move {
-            commands::set_starred(&s.engine, id, starred)
-                .await
-                .map(drop)
-        });
+        self.mark(
+            thread,
+            if starred {
+                ThreadMark::Star
+            } else {
+                ThreadMark::Unstar
+            },
+        );
     }
 
     fn set_unread(&self, thread: f64, unread: bool) {
+        self.mark(
+            thread,
+            if unread {
+                ThreadMark::Unread
+            } else {
+                ThreadMark::Read
+            },
+        );
+    }
+
+    fn mark(&self, thread: f64, mark: ThreadMark) {
         self.run(thread, move |s, id| async move {
-            commands::set_unread(&s.engine, id, unread).await.map(drop)
+            commands::mark_thread(&s.engine, id, mark).await.map(drop)
+        });
+    }
+
+    fn mark_threads(&self, threads: &QString, mark: &QString) {
+        let (threads, name) = (threads.to_string(), mark.to_string());
+        let qt = self.qt_thread();
+        self.change(async move {
+            let threads = thread_ids(&threads)?;
+            let mark = serde_json::from_value(Value::from(name.as_str()))
+                .map_err(|e| Error::Invalid(format!("mark: {e}")))?;
+            let s = service();
+            let marked = commands::mark_threads(&s.engine, threads, mark).await?;
+            // One Thread changes without a word, as with its own button.
+            if marked.changed > 1 {
+                let undo = s.undo_log.keep(marked.undo);
+                let changed = i32::try_from(marked.changed).unwrap_or(i32::MAX);
+                let _ = qt.queue(move |service| {
+                    service.threads_marked(QString::from(name.as_str()), changed, undo);
+                });
+            }
+            marked.error.map_or(Ok(()), Err)
+        });
+    }
+
+    fn request_selection_menu(self: Pin<&mut Self>, threads: &QString) -> i32 {
+        let latest = Arc::clone(&self.selection_menu);
+        let number = latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let threads = threads.to_string();
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let wanted = || latest.load(Ordering::Relaxed) == number;
+            let read = read_threads(
+                &threads,
+                menu_actions::Selection::new,
+                |all, store, id| all.add(store, id),
+                wanted,
+            );
+            let (facts, rows, error) = match read.await {
+                Ok(None) => return,
+                Ok(Some(all)) => {
+                    let (facts, rows) = all.finish();
+                    (facts.to_string(), rows.to_string(), None)
+                }
+                Err(e) => ("null".into(), "null".into(), Some(e.to_string())),
+            };
+            let _ = qt.queue(move |mut service| {
+                if service.selection_menu.load(Ordering::Relaxed) != number {
+                    return;
+                }
+                if let Some(error) = error {
+                    service.as_mut().notice(QString::from(error.as_str()));
+                }
+                let (facts, rows) = (facts.as_str().into(), rows.as_str().into());
+                service.selection_menu_ready(number, facts, rows);
+            });
+        });
+        number
+    }
+
+    fn request_only_in_bins(&self, threads: &QString) {
+        let threads = threads.to_string();
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let read = read_threads(
+                &threads,
+                menu_actions::OnlyInBins::new,
+                |found, store, id| found.add(store, id),
+                || true,
+            );
+            match read.await {
+                Ok(found) => {
+                    let json = found.map_or(Value::Null, |f| f.finish()).to_string();
+                    let _ =
+                        qt.queue(move |service| service.only_in_bins_ready(json.as_str().into()));
+                }
+                Err(e) => log::warn!("the search did not read its selection: {e}"),
+            }
         });
     }
 
@@ -860,7 +1023,7 @@ impl qobject::MailService {
     /// `accountUpdated`.
     fn change_sending<F>(&self, account: f64, change: impl FnOnce(&'static Service) -> F)
     where
-        F: Future<Output = Result<(), Error>> + Send + 'static,
+        F: Future<Output = Result<()>> + Send + 'static,
     {
         let qt = self.qt_thread();
         let work = change(service());
@@ -968,7 +1131,7 @@ impl qobject::MailService {
     fn run<F, Fut>(&self, thread: f64, action: F)
     where
         F: FnOnce(&'static Service, ThreadId) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = hyperbox_core::contract::Result<()>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
         if thread < 0.0 {
             return;
@@ -979,7 +1142,7 @@ impl qobject::MailService {
     /// Runs a change of the person's; a refusal is a notice.
     fn change<Fut>(&self, work: Fut)
     where
-        Fut: std::future::Future<Output = hyperbox_core::contract::Result<()>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
         let qt = self.qt_thread();
         service().spawn_change(async move {

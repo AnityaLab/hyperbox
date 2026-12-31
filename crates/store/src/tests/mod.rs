@@ -9,6 +9,7 @@ mod accounts_29;
 mod bodies;
 mod calendar;
 mod contacts;
+mod edits;
 mod files;
 mod folders;
 mod search;
