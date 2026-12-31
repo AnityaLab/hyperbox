@@ -21,5 +21,6 @@ mod refused_mail;
 mod setup;
 mod shared;
 mod smtp;
+mod tree;
 mod unopened;
 mod watch;
