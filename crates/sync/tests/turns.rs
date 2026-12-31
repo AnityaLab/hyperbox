@@ -347,9 +347,7 @@ async fn a_page_that_works_does_not_end_the_failure_of_the_changes() {
     run_for(1).await;
     wait_in_queue(&t, (1001..=1100).map(archive));
     let error = Error::Offline("the connection for changes was refused".into());
-    let mut script = t.fake.script();
-    script.apply_answers = (0..5000).map(|_| Err(error.clone())).collect();
-    drop(script);
+    t.fake.script().apply_answers = (0..5000).map(|_| Err(error.clone())).collect();
     for n in 20..60 {
         t.fake.page(vec![inbox(n)], &format!("p{n}"), n % 5 != 4);
     }
