@@ -4,6 +4,10 @@
 //! Google's page does not say what `batchModify` does with a Message that is gone, so both are
 //! right here: Gmail refuses the whole request (the search for that Message goes on in halves),
 //! or it leaves the Message out without a word (the history of the next sync names it as deleted).
+//! A Message that still exists and that Gmail left out without a word stays wrong in the app until
+//! its Folder opens or a full sync, because the history does not name it. No report of this is
+//! known.
+//!
 //! The page also does not say that `TRASH` works as an added label, so the first trash of many
 //! Messages is checked ([`TrashBatch`]).
 

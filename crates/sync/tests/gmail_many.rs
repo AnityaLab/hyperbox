@@ -11,6 +11,7 @@ use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::model::{FlagChanges, FolderId, MessageId, ThreadId};
 use hyperbox_core::contract::session::Session;
+use hyperbox_core::contract::source::Action;
 use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Mark};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -268,4 +269,45 @@ async fn undo_while_the_change_goes_out() {
     settled(&t, &gmail).await;
     assert_eq!(state(&t).await, before);
     t.engine.shutdown().await;
+}
+
+/// Puts a change of Messages 1 to `n` into the queue in one step, and the Messages at Gmail.
+fn wait_in_queue(t: &Setup, gmail: &FakeMailbox, n: u32, change: fn(String) -> Action) {
+    let mut queue = Connection::open(t.dir.path().join("queue.sqlite3")).unwrap();
+    let tx = queue.transaction().unwrap();
+    for n in 1..=n {
+        let id = format!("m{n}");
+        let labels = ["INBOX", "UNREAD"].map(str::to_owned);
+        gmail.mailbox().messages.insert(id.clone(), labels.into());
+        let job = serde_json::json!({ "Apply": change(id.clone()) }).to_string();
+        tx.execute(
+            "INSERT INTO actions (account, remote_id, job) VALUES (?, ?, ?)",
+            rusqlite::params![t.account.0, id, job],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// The wait for the quota, 50 units at 80 a second, does not keep the groups small.
+#[tokio::test(flavor = "multi_thread")]
+async fn thousands_of_changes_are_a_few_requests() {
+    let star = |remote_id| Action::SetFlags {
+        remote_id,
+        changes: STARRED,
+    };
+    let trash = |remote_id| Action::Trash { remote_id };
+    for change in [star as fn(String) -> Action, trash] {
+        let (t, gmail) = synced(1).await;
+        wait_in_queue(&t, &gmail, 5000, change);
+        gmail.mailbox().delay = Duration::from_millis(150);
+        connect(&t, &gmail);
+        until(async || waiting(&t) == 0).await;
+        let sizes = gmail.mailbox().batches.clone();
+        assert!(sizes.len() <= 20 && sizes.contains(&1000), "{sizes:?}");
+        let state = server(&gmail);
+        let done = |l: &Vec<String>| l.iter().any(|l| l == "STARRED" || l == "TRASH");
+        assert!(state.len() == 5000 && state.values().all(done));
+        t.engine.shutdown().await;
+    }
 }

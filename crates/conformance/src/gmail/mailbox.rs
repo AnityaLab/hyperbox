@@ -70,6 +70,8 @@ pub struct Mailbox {
     /// Method and path below `users/me/`.
     pub requests: Vec<String>,
     pub units: u64,
+    /// The Messages in each `batchModify`.
+    pub batches: Vec<usize>,
     /// Every POST and DELETE.
     changes: usize,
     history: Vec<Value>,
@@ -130,6 +132,7 @@ impl Mailbox {
     pub fn count_from_now(&mut self) {
         self.requests.clear();
         self.units = 0;
+        self.batches.clear();
         self.changes = 0;
     }
 
@@ -219,6 +222,7 @@ impl Mailbox {
             ("POST", ["messages", "batchModify"]) => {
                 let ids = request.body["ids"].as_array().into_iter().flatten();
                 let ids: Vec<&str> = ids.filter_map(Value::as_str).collect();
+                self.batches.push(ids.len());
                 (50, self.modify(&ids, &request.body, true))
             }
             ("POST", ["messages", id, "modify"]) => (5, self.modify(&[id], &request.body, false)),
