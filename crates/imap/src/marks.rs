@@ -251,7 +251,7 @@ impl Stores {
             } else {
                 split(part, send).await
             };
-            for (at, answer) in members.by_ref().zip(answers) {
+            for (answer, at) in answers.into_iter().zip(members.by_ref()) {
                 results[at] = Some(answer);
             }
             if let Some(stop) = shared.lock().await.1.take() {
@@ -359,9 +359,7 @@ async fn mark_named(
     for (path, uidvalidity, mut members) in places.into_list() {
         match open_mailbox(session, &path, uidvalidity, true).await {
             Ok(mailbox) => {
-                stores
-                    .send(session, mailbox, &mut members, results)
-                    .await?;
+                stores.send(session, mailbox, &mut members, results).await?;
             }
             // Only this mailbox is gone, closed or busy.
             Err(
@@ -409,9 +407,7 @@ async fn mark_copies(
                 && mailbox.uidvalidity == *uidvalidity
             {
                 let mut answers = vec![None; results.len()];
-                stores
-                    .send(session, mailbox, members, &mut answers)
-                    .await?;
+                stores.send(session, mailbox, members, &mut answers).await?;
             }
             places.pop();
         }

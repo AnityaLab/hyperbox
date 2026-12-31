@@ -119,10 +119,7 @@ pub(crate) async fn missing(
 
 /// The UIDs in the open mailbox of those of `ids` that it has. `None` when the server names its
 /// messages only in part.
-async fn uids_of(
-    session: &mut Session,
-    ids: &BTreeSet<u64>,
-) -> Result<Option<HashMap<u64, u32>>> {
+async fn uids_of(session: &mut Session, ids: &BTreeSet<u64>) -> Result<Option<HashMap<u64, u32>>> {
     let asked: Vec<u64> = ids.iter().copied().collect();
     let mut hits = Vec::new();
     for ids in asked.chunks(SEARCHED_IDS) {

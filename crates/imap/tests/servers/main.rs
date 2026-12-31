@@ -9,6 +9,7 @@ mod kept;
 mod limits;
 mod long_sets;
 mod mail_gone;
+mod marks;
 mod message_id_index;
 mod moves;
 mod no_uidnext;
