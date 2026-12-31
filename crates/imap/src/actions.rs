@@ -10,25 +10,33 @@ use crate::gmail;
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use hyperbox_core::contract::model::{FlagChanges, FolderRole};
+use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::{Action, Applied, Change};
 use hyperbox_core::contract::{Error, Result};
 use imap_proto::{BodyStructure, ContentEncoding};
 
 use crate::cursor::{parse_remote_id, remote_id_of};
 use crate::delete::delete_forever;
-use crate::session::{Budget, Session, says_nonexistent};
+use crate::marks::{self, CopyMarks};
+use crate::session::{Budget, Mailbox, Session, says_nonexistent};
 use crate::sync::{COPY_ITEMS, Copies, copies_in};
 use crate::uidset::UidSet;
 use hyperbox_mime::headers;
 
 /// Does the action and says what became of the Message's `remote_id` (see [`move_message`]).
 /// A flag change and a Gmail label change keep the id.
-pub(crate) async fn apply(session: &mut Session, action: &Action) -> Result<Applied> {
+pub(crate) async fn apply(
+    session: &mut Session,
+    copies: &mut CopyMarks,
+    action: &Action,
+) -> Result<Applied> {
     match action {
-        Action::SetFlags { remote_id, changes } => set_flags(session, remote_id, changes)
-            .await
-            .map(|()| Applied::Unchanged),
+        Action::SetFlags { remote_id, changes } => {
+            marks::mark(session, copies, &[(remote_id, *changes)])
+                .await
+                .pop()
+                .expect("one result for one mark")
+        }
         Action::Move {
             remote_id,
             add,
@@ -183,35 +191,6 @@ pub(crate) async fn recheck(session: &mut Session, ids: &[String]) -> Result<Vec
         }
     }
     Ok(changes)
-}
-
-/// STORE only the flags that changed, so a change made elsewhere stays.
-async fn set_flags(session: &mut Session, remote_id: &str, changes: &FlagChanges) -> Result<()> {
-    let mut add = Vec::new();
-    let mut remove = Vec::new();
-    for (change, flag) in [
-        (changes.seen, "\\Seen"),
-        (changes.starred, "\\Flagged"),
-        (changes.answered, "\\Answered"),
-    ] {
-        match change {
-            Some(true) => add.push(flag),
-            Some(false) => remove.push(flag),
-            None => {}
-        }
-    }
-    if add.is_empty() && remove.is_empty() {
-        return Ok(());
-    }
-    let (_, uid) = open(session, remote_id, true).await?;
-    let set = UidSet::from_iter([uid]);
-    if !add.is_empty() {
-        session.uid_store(&set, "+FLAGS.SILENT", &add).await?;
-    }
-    if !remove.is_empty() {
-        session.uid_store(&set, "-FLAGS.SILENT", &remove).await?;
-    }
-    Ok(())
 }
 
 /// Which copies `move_message` takes, and what it does when a mailbox in `remove` refuses
@@ -691,7 +670,6 @@ pub(crate) async fn open(
     remote_id: &str,
     write: bool,
 ) -> Result<(String, u32)> {
-    let not_found = || Error::NotFound("no mailbox holds the message".into());
     if session.gmail()
         && let Some(id) = gmail::id(remote_id)
     {
@@ -700,6 +678,21 @@ pub(crate) async fn open(
             .ok_or_else(not_found);
     }
     let (path, uidvalidity, uid) = parse_remote_id(remote_id).ok_or_else(not_found)?;
+    open_mailbox(session, path, uidvalidity, write).await?;
+    Ok((path.to_owned(), uid))
+}
+
+pub(crate) fn not_found() -> Error {
+    Error::NotFound("no mailbox holds the message".into())
+}
+
+/// [`open`] for the mailbox of an id.
+pub(crate) async fn open_mailbox(
+    session: &mut Session,
+    path: &str,
+    uidvalidity: u32,
+    write: bool,
+) -> Result<Mailbox> {
     let opened = if write {
         session.select(path).await
     } else {
@@ -725,7 +718,7 @@ pub(crate) async fn open(
     if mailbox.uidvalidity != uidvalidity {
         return Err(not_found());
     }
-    Ok((path.to_owned(), uid))
+    Ok(mailbox)
 }
 
 /// Whether the mailbox that the server did not open is gone. Only NONEXISTENT (RFC 5530) or a
