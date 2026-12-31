@@ -394,7 +394,7 @@ async fn mail_that_waits_for_its_expunge_is_only_in_the_trash() {
 }
 
 /// The store of the account, for a folder page that asks for no header again.
-struct AllStored;
+pub(crate) struct AllStored;
 
 impl StoredMessages for AllStored {
     fn existing<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<HashSet<String>>> {

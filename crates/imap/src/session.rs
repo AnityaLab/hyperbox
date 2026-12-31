@@ -9,7 +9,7 @@
 //!
 //! Every command passes the account's limits first, and every answer line counts its bytes.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -176,6 +176,8 @@ pub(crate) struct Session {
     /// The mailbox of the last successful SELECT or EXAMINE. STATUS is not used on it
     /// (RFC 3501 §6.3.10).
     selected: Option<String>,
+    /// What SELECT said about `selected`. `None` after EXAMINE: that one cannot change mail.
+    writable: Option<Mailbox>,
     /// The last STATUS answer of each mailbox, for a server whose EXAMINE has no UIDNEXT.
     statuses: HashMap<String, Mailbox>,
     /// The last command got a FETCH or VANISHED line that could not be read.
@@ -256,6 +258,7 @@ impl Session {
             namespaces: None,
             qresync: false,
             selected: None,
+            writable: None,
             statuses: HashMap::new(),
             unreadable: false,
             refusal: None,
@@ -292,6 +295,7 @@ impl Session {
                 gmail_folders: None,
                 namespaces: None,
                 selected: None,
+                writable: None,
                 statuses: HashMap::new(),
                 unreadable: false,
                 refusal: None,
@@ -678,6 +682,14 @@ impl Session {
             .map_err(ReplyError::into_error)
     }
 
+    /// [`Self::select`], without a command when that mailbox is open to change it.
+    pub(crate) async fn keep_selected(&mut self, path: &str) -> Result<Mailbox> {
+        match self.writable {
+            Some(mailbox) if self.selected.as_deref() == Some(path) => Ok(mailbox),
+            _ => self.select(path).await,
+        }
+    }
+
     /// [`Self::select`], or `None` in the cases of [`Self::try_examine`].
     pub(crate) async fn try_select(&mut self, path: &str) -> Result<Option<Mailbox>> {
         match self.open_mailbox("SELECT", path).await {
@@ -756,6 +768,7 @@ impl Session {
     ) -> std::result::Result<Mailbox, ReplyError> {
         // A failed SELECT or EXAMINE leaves no mailbox selected (RFC 3501 §6.3.1).
         self.selected = None;
+        self.writable = None;
         let mut command = Command::new(verb).string(path);
         if self.condstore() {
             command = command.raw("(CONDSTORE)");
@@ -802,6 +815,9 @@ impl Session {
             return Err(ReplyError::Busy(format!(
                 "{verb} {path}: the server gave no UIDVALIDITY"
             )));
+        }
+        if verb == "SELECT" {
+            self.writable = Some(mailbox);
         }
         Ok(mailbox)
     }
@@ -1022,7 +1038,7 @@ impl Session {
         &mut self,
         set: &UidSet,
         change: &str,
-        flags: &[&str],
+        flags: &[impl Borrow<str>],
     ) -> Result<()> {
         let list = format!("({})", flags.join(" "));
         let command = Command::new("UID STORE")
@@ -1032,45 +1048,26 @@ impl Session {
         self.run(command, |_| false).await.map(drop)
     }
 
-    /// Gmail labels are untrusted modified UTF-7 mailbox names. Quote each name.
-    pub(crate) async fn store_labels(
+    /// UID COPY of messages of the selected mailbox. Returns the new UIDs, when the server names
+    /// them (UIDPLUS).
+    pub(crate) async fn uid_copy(&mut self, set: &UidSet, to: &str) -> Result<Option<Landed>> {
+        self.transfer("UID COPY", set, to).await
+    }
+
+    /// UID MOVE (RFC 6851). Returns what [`Session::uid_copy`] returns.
+    pub(crate) async fn uid_move(&mut self, set: &UidSet, to: &str) -> Result<Option<Landed>> {
+        self.transfer("UID MOVE", set, to).await
+    }
+
+    async fn transfer(
         &mut self,
-        uid: u32,
-        change: &str,
-        names: &[String],
-    ) -> Result<()> {
-        let mut labels = Vec::with_capacity(names.len());
-        for name in names {
-            if !name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-                return Err(Error::Rejected("Invalid Gmail label name".into()));
-            }
-            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-            labels.push(format!(r#""{escaped}""#));
-        }
-        let command = Command::new("UID STORE")
-            .raw(uid.to_string())
-            .raw(change)
-            .raw(format!("({})", labels.join(" ")));
-        self.run(command, |_| false).await.map(drop)
-    }
-
-    /// UID COPY. Returns the copy's UIDVALIDITY and UID from COPYUID (UIDPLUS), when the
-    /// server gives it and `set` is one message.
-    pub(crate) async fn uid_copy(&mut self, set: &UidSet, to: &str) -> Result<Option<(u32, u32)>> {
-        let command = Command::new("UID COPY").raw(set.to_string()).string(to);
-        self.run(command, is_copyuid).await.map(|a| copyuid(&a))
-    }
-
-    /// Moves with MOVE (RFC 6851), or COPY, `\Deleted` and expunge. Returns what
-    /// [`Session::uid_copy`] returns.
-    pub(crate) async fn uid_move(&mut self, set: &UidSet, to: &str) -> Result<Option<(u32, u32)>> {
-        if self.has("MOVE") {
-            let command = Command::new("UID MOVE").raw(set.to_string()).string(to);
-            return self.run(command, is_copyuid).await.map(|a| copyuid(&a));
-        }
-        let copied = self.uid_copy(set, to).await?;
-        self.delete(set).await?;
-        Ok(copied)
+        verb: &'static str,
+        set: &UidSet,
+        to: &str,
+    ) -> Result<Option<Landed>> {
+        let command = Command::new(verb).raw(set.to_string()).string(to);
+        let answer = self.run(command, is_copyuid).await?;
+        Ok(copyuid(&answer, set))
     }
 
     /// Removes messages from the selected mailbox: `\Deleted`, then UID EXPUNGE (UIDPLUS).
@@ -1720,25 +1717,61 @@ fn is_copyuid(response: &Response<'_>) -> bool {
     )
 }
 
-/// The destination UIDVALIDITY and the first destination UID of a COPYUID.
-fn copyuid(answer: &[Response<'_>]) -> Option<(u32, u32)> {
-    answer.iter().find_map(|r| match r {
+/// Where COPYUID says that messages are now (RFC 4315).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Landed {
+    pub(crate) uidvalidity: u32,
+    /// Each old UID with its new one.
+    pub(crate) uids: Vec<(u32, u32)>,
+}
+
+/// The COPYUID of an answer to a command for the `asked` messages. `None` when it is missing or
+/// when it does not name each message once: a wrong pair would name another message.
+fn copyuid(answer: &[Response<'_>], asked: &UidSet) -> Option<Landed> {
+    let mut codes = answer.iter().filter_map(|r| match r {
         Response::Data {
             outcome:
                 Outcome {
-                    code: Some(ResponseCode::CopyUid(uidvalidity, _, destination)),
+                    code: Some(ResponseCode::CopyUid(uidvalidity, source, destination)),
                     ..
                 },
             ..
-        } => {
-            let uid = match destination.first()? {
-                UidSetMember::Uid(uid) => *uid,
-                UidSetMember::UidRange(range) => *range.start(),
-            };
-            Some((*uidvalidity, uid))
-        }
+        } => Some((*uidvalidity, source, destination)),
         _ => None,
+    });
+    let (uidvalidity, source, destination) = codes.next()?;
+    if uidvalidity == 0 || codes.next().is_some() {
+        return None;
+    }
+    let most = asked.iter().count();
+    let (source, destination) = (listed(source, most)?, listed(destination, most)?);
+    let distinct = |uids: &[u32]| uids.iter().collect::<BTreeSet<_>>().len() == uids.len();
+    let valid = source.len() == destination.len()
+        && source.iter().all(|&uid| asked.contains(uid))
+        && distinct(&source)
+        && distinct(&destination);
+    valid.then(|| Landed {
+        uidvalidity,
+        uids: source.into_iter().zip(destination).collect(),
     })
+}
+
+/// The UIDs of a COPYUID set in its order, or `None` when there are more than `most`: a range of
+/// a broken server can name four billion. A range always counts up.
+fn listed(set: &[UidSetMember], most: usize) -> Option<Vec<u32>> {
+    let mut uids = Vec::new();
+    for member in set {
+        let (a, b) = match member {
+            UidSetMember::Uid(uid) => (*uid, *uid),
+            UidSetMember::UidRange(range) => (*range.start(), *range.end()),
+        };
+        let (first, last) = (a.min(b), a.max(b));
+        if first == 0 || (last - first) as usize >= most - uids.len() {
+            return None;
+        }
+        uids.extend(first..=last);
+    }
+    Some(uids)
 }
 
 fn is_capabilities(response: &Response<'_>) -> bool {
@@ -1746,7 +1779,7 @@ fn is_capabilities(response: &Response<'_>) -> bool {
 }
 
 /// INBOX is case-insensitive; other names are compared as they are.
-fn same_mailbox(a: &str, b: &str) -> bool {
+pub(crate) fn same_mailbox(a: &str, b: &str) -> bool {
     a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
 }
 
@@ -1788,10 +1821,13 @@ fn is_throttled(text: &str) -> bool {
 
 /// `error`, the text of a refused command (see [`check`]), says that the mailbox does not exist.
 pub(crate) fn says_nonexistent(error: &str) -> bool {
-    error
-        .split_once(": ")
-        .and_then(|(_, text)| code(text))
-        .is_some_and(|code| code.eq_ignore_ascii_case("NONEXISTENT"))
+    has_code(error, &["NONEXISTENT"])
+}
+
+/// `error`, the text of a refused command (see [`check`]), has one of the response `codes`.
+pub(crate) fn has_code(error: &str, codes: &[&str]) -> bool {
+    let code = error.split_once(": ").and_then(|(_, text)| code(text));
+    code.is_some_and(|code| codes.iter().any(|c| code.eq_ignore_ascii_case(c)))
 }
 
 fn unexpected(line: &[u8]) -> Error {
@@ -1805,6 +1841,65 @@ fn unexpected(line: &[u8]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pairs of a COPYUID in the answer to a command for the `asked` UIDs.
+    fn pairs(code: &str, asked: std::ops::RangeInclusive<u32>) -> Option<Vec<(u32, u32)>> {
+        let line = format!("* OK [COPYUID {code}] done\r\n");
+        let (_, answer) = Response::parse(line.as_bytes()).ok()?;
+        copyuid(&[answer], &asked.collect()).map(|landed| landed.uids)
+    }
+
+    #[test]
+    fn copyuid_pairs_the_uids_in_their_order() {
+        let all = Some(vec![(1, 10), (2, 11), (3, 12)]);
+        assert_eq!(pairs("9 1:3 10:12", 1..=3), all);
+        assert_eq!(pairs("9 1,2:3 10:11,12", 1..=3), all);
+        // A range has no direction (RFC 3501), but the order of a list counts.
+        assert_eq!(pairs("9 3:1 12:10", 1..=3), all);
+        assert_eq!(
+            pairs("9 3,1 10,12", 1..=3),
+            Some(vec![(3, 10), (1, 12)]),
+            "fewer than asked"
+        );
+    }
+
+    #[test]
+    fn a_copyuid_that_does_not_fit_gives_no_pair() {
+        for code in [
+            "0 1:3 10:12",
+            "9 1:3 10:11",
+            "9 1:2 10:12",
+            "9 1:3 10:13",
+            "9 1:3 10,10,11",
+            "9 1,1,2 10:12",
+            "9 2:4 10:12",
+            "9 0:2 10:12",
+            "9 1:4294967295 1:4294967295",
+            "9 1:3 1:4294967295",
+            "9 1:3 4294967295:1",
+            "9 1:3 1:2,4294967290:4294967295",
+        ] {
+            assert_eq!(pairs(code, 1..=3), None, "{code}");
+        }
+        let two = "* OK [COPYUID 9 1:2 10:11] done\r\n";
+        let answers = [two; 2].map(|line| Response::parse(line.as_bytes()).unwrap().1);
+        assert_eq!(copyuid(&answers, &(1..=2).collect()), None);
+    }
+
+    #[test]
+    fn copyuid_survives_garbage() {
+        for input in crate::fuzz::inputs(b"* OK [COPYUID 0123456789:,*] \r\n", 5000) {
+            let mut line = b"* OK [COPYUID ".to_vec();
+            line.extend(&input);
+            line.extend(b"] done\r\n");
+            if let Ok((_, answer)) = Response::parse(&line)
+                && let Some(landed) = copyuid(&[answer], &(1..=9).collect())
+            {
+                assert!(landed.uids.len() <= 9);
+                assert!(landed.uids.iter().all(|(old, _)| (1..=9).contains(old)));
+            }
+        }
+    }
 
     #[test]
     fn survives_garbage_from_the_server() {
