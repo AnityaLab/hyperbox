@@ -5,8 +5,10 @@ use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::{Applied, Change, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 
+use crate::actions::not_found;
 use crate::cursor::State;
 use crate::delete;
+use crate::marks::Stores;
 use crate::session::{Budget, Command, Fetched, Session};
 use crate::uidset::UidSet;
 
@@ -82,10 +84,7 @@ pub(crate) async fn locate(
 ) -> Result<Option<(String, u32)>> {
     let (found, unopened) = find(session, id, write).await?;
     if found.is_none() && !unopened.is_empty() {
-        return Err(Error::Server {
-            message: "A Gmail mailbox could not be searched".into(),
-            retry_after: None,
-        });
+        return Err(not_searched());
     }
     Ok(found.map(|(path, _, uid)| (path, uid)))
 }
@@ -110,32 +109,116 @@ pub(crate) async fn missing(
         if session.try_examine(&path).await?.is_none() {
             return Ok(None);
         }
-        let asked: Vec<u64> = left.iter().copied().collect();
-        for ids in asked.chunks(SEARCHED_IDS) {
-            let last = ids.len() - 1;
-            let keys = ids.iter().enumerate().map(|(i, id)| match i == last {
-                true => format!("X-GM-MSGID {id}"),
-                false => format!("OR X-GM-MSGID {id} "),
-            });
-            let search = Command::search().raw(keys.collect::<String>());
-            let hits: UidSet = session.uid_search(search).await?.into_iter().collect();
-            if hits.is_empty() {
-                continue;
-            }
-            let answer = session
-                .uid_fetch(&hits.to_string(), "(UID X-GM-MSGID)", None, Budget::Listing)
-                .await?;
-            let named = answer.messages.iter().filter(|m| hits.contains(m.uid));
-            let named: HashMap<u32, u64> = named
-                .filter_map(|m| m.gmail_id.map(|id| (m.uid, id)))
-                .collect();
-            if named.len() != hits.iter().count() {
-                return Ok(None);
-            }
-            left.retain(|id| !named.values().any(|named| named == id));
-        }
+        let Some(found) = uids_of(session, &left).await? else {
+            return Ok(None);
+        };
+        left.retain(|id| !found.contains_key(id));
     }
     Ok(Some(left))
+}
+
+/// The UIDs in the open mailbox of those of `ids` that it has. `None` when the server names its
+/// messages only in part.
+async fn uids_of(
+    session: &mut Session,
+    ids: &BTreeSet<u64>,
+) -> Result<Option<HashMap<u64, u32>>> {
+    let asked: Vec<u64> = ids.iter().copied().collect();
+    let mut hits = Vec::new();
+    for ids in asked.chunks(SEARCHED_IDS) {
+        let last = ids.len() - 1;
+        let keys = ids.iter().enumerate().map(|(i, id)| match i == last {
+            true => format!("X-GM-MSGID {id}"),
+            false => format!("OR X-GM-MSGID {id} "),
+        });
+        let search = Command::search().raw(keys.collect::<String>());
+        hits.extend(session.uid_search(search).await?);
+    }
+    let hits: UidSet = hits.into_iter().collect();
+    if hits.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let answer = session
+        .uid_fetch(&hits.to_string(), "(UID X-GM-MSGID)", None, Budget::Listing)
+        .await?;
+    let named = answer.messages.iter().filter(|m| hits.contains(m.uid));
+    let named: HashMap<u32, u64> = named
+        .filter_map(|m| m.gmail_id.map(|id| (m.uid, id)))
+        .collect();
+    let complete = named.len() == hits.iter().count();
+    Ok(complete.then(|| named.into_iter().map(|(uid, id)| (id, uid)).collect()))
+}
+
+/// Marks many messages: one set in each mailbox that has some of them. Each of `ids` comes with
+/// its place in `results`. An error ends it for every message without a result.
+pub(crate) async fn mark(
+    session: &mut Session,
+    mut ids: Vec<(u64, usize)>,
+    stores: &Stores,
+    results: &mut [Option<Result<Applied>>],
+) -> Result<()> {
+    let mut folders = session.gmail_folders().await?.to_vec();
+    let mut refreshed = false;
+    let mut unsearched;
+    loop {
+        unsearched = false;
+        folders.sort_by_key(search_order);
+        for folder in &folders {
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let Some(mailbox) = session.try_select(&folder.remote_id).await? else {
+                unsearched = true;
+                continue;
+            };
+            let asked = ids.iter().map(|(id, _)| *id).collect();
+            let found = match uids_of(session, &asked).await {
+                Ok(found) => found,
+                Err(e) => {
+                    session.refused(e).await?;
+                    None
+                }
+            };
+            let Some(found) = found else {
+                unsearched = true;
+                continue;
+            };
+            let here = ids.extract_if(.., |(id, _)| found.contains_key(id));
+            let mut members: Vec<(u32, usize)> = here.map(|(id, at)| (found[&id], at)).collect();
+            stores.send(session, mailbox, &mut members, results).await?;
+        }
+        // As in `find`.
+        let previous = session.gmail_folders().await?.to_vec();
+        folders = session.list().await?;
+        if refreshed || folders == previous {
+            break;
+        }
+        refreshed = true;
+    }
+    for (_, at) in ids {
+        results[at] = Some(Err(match unsearched {
+            true => not_searched(),
+            false => not_found(),
+        }));
+    }
+    Ok(())
+}
+
+/// All Mail has most messages, Trash and Spam have the rest. The other mailboxes count when one
+/// of these is hidden from IMAP.
+fn search_order(folder: &RemoteFolder) -> u8 {
+    match folder.role {
+        Some(FolderRole::All) => 0,
+        Some(FolderRole::Trash | FolderRole::Spam) => 1,
+        _ => 2,
+    }
+}
+
+fn not_searched() -> Error {
+    Error::Server {
+        message: "A Gmail mailbox could not be searched".into(),
+        retry_after: None,
+    }
 }
 
 /// The first mailbox that has the message, with its UIDVALIDITY and the UID there, and the
@@ -148,11 +231,7 @@ async fn find(
     let mut folders = session.gmail_folders().await?.to_vec();
     let mut refreshed = false;
     loop {
-        folders.sort_by_key(|f| match f.role {
-            Some(FolderRole::All) => 0,
-            Some(FolderRole::Trash | FolderRole::Spam) => 1,
-            _ => 2,
-        });
+        folders.sort_by_key(search_order);
         let mut unopened = Vec::new();
         for folder in folders {
             let path = folder.remote_id;

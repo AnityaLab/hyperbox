@@ -123,6 +123,8 @@ pub(crate) struct Mailbox {
     pub(crate) exists: u32,
     /// `None` when the server or this mailbox has no CONDSTORE (`NOMODSEQ`).
     pub(crate) highest_modseq: Option<u64>,
+    /// SELECT opened it only to read.
+    pub(crate) read_only: bool,
 }
 
 /// A mailbox in the LIST answer.
@@ -737,6 +739,7 @@ impl Session {
                 uidnext,
                 exists,
                 highest_modseq,
+                read_only: false,
             }),
             _ => None,
         };
@@ -771,6 +774,7 @@ impl Session {
             uidnext: 0,
             exists: 0,
             highest_modseq: None,
+            read_only: false,
         };
         let mut has_count = false;
         for response in &answer {
@@ -783,6 +787,7 @@ impl Session {
                     Some(ResponseCode::UidValidity(v)) => mailbox.uidvalidity = v,
                     Some(ResponseCode::UidNext(n)) => mailbox.uidnext = n,
                     Some(ResponseCode::HighestModSeq(m)) => mailbox.highest_modseq = Some(m),
+                    Some(ResponseCode::ReadOnly) => mailbox.read_only = true,
                     _ => {}
                 },
                 _ => {}
