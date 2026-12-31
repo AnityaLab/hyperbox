@@ -46,6 +46,7 @@ enum Waiting {
     HeldMoves,
     Deletes,
     Rechecks,
+    Finished,
 }
 
 impl World {
@@ -89,6 +90,10 @@ impl World {
                 ),
             ],
             Waiting::Rechecks => vec![rows("'flags', 1", "action_reconcile")],
+            Waiting::Finished => vec![rows(
+                &format!("'{}', 0, '[1,2]'", json(&star).unwrap()),
+                "finished (account, remote_id, action, gone, folders)",
+            )],
         };
         let conn = &self.s.queue.conn;
         conn.execute_batch("BEGIN").unwrap();
@@ -144,8 +149,15 @@ fn steps_per_row(kind: Waiting, f: impl Fn(&mut World)) -> f64 {
 
 #[test]
 fn a_page_does_not_read_the_waiting_changes_of_other_messages() {
-    let page = |w: &mut World| drop(w.save((1..=50).map(inbox).collect()));
-    for kind in [Waiting::Changes, Waiting::Rechecks] {
+    let page = |w: &mut World| {
+        let page = (1..=50).map(inbox).collect();
+        let page = parse_page(w.account, page, &w.folders, Read::Changes, 0);
+        // All finished changes can go on top of it.
+        let (after, more) = (0, true);
+        let asked = Asked { after, more };
+        save(&mut w.s, w.account, page, asked, None, false, true).unwrap();
+    };
+    for kind in [Waiting::Changes, Waiting::Rechecks, Waiting::Finished] {
         let each = steps_per_row(kind, page);
         assert!(each < 0.1, "{each} steps for each {kind:?}");
     }
@@ -158,11 +170,13 @@ fn a_page_does_not_read_the_waiting_changes_of_other_messages() {
 
 #[test]
 fn a_sweep_does_not_read_the_waiting_changes_of_other_messages() {
-    let each = steps_per_row(Waiting::Changes, |w| {
-        let ids: Vec<String> = (0..500).map(|i| format!("x{i}")).collect();
-        sweep_chunk(&mut w.s, w.account, &ids, &[], 0).unwrap();
-    });
-    assert!(each < 0.1, "{each} steps for each change");
+    for kind in [Waiting::Changes, Waiting::Finished] {
+        let each = steps_per_row(kind, |w| {
+            let ids: Vec<String> = (0..500).map(|i| format!("x{i}")).collect();
+            sweep_chunk(&mut w.s, w.account, &ids, &[], 0).unwrap();
+        });
+        assert!(each < 0.1, "{each} steps for each {kind:?}");
+    }
 }
 
 #[test]

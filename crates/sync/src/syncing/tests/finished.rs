@@ -363,6 +363,38 @@ fn a_finished_permanent_delete_does_not_come_back() {
     }
 }
 
+/// Gmail keeps the id, so the queue only knows that the server did the delete.
+#[test]
+fn a_finished_permanent_delete_does_not_come_back_in_an_old_page() {
+    let mut w = on(&gmail_account(), &gmail_folders());
+    w.save(vec![copy("m1", 1, &["TRASH"], Flags::default())]);
+    w.delete("m1");
+    w.recover();
+    w.done();
+    w.recover();
+    let mut asked = w.asked();
+    asked.more = true;
+    for changes in forms("m1", 1, &["TRASH"], Flags::default()) {
+        w.save_asked(changes, asked);
+        assert_eq!(w.shown("m1"), None);
+    }
+}
+
+/// An Outlook email is in one Folder, so a finished move also takes it out of the Folder where
+/// another device put it before.
+#[test]
+fn a_finished_move_gives_an_outlook_email_one_folder() {
+    let mut w = outlook();
+    w.save(vec![inbox(1)]);
+    let asked = w.asked();
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    w.done();
+    for changes in forms("m1", 1, &["Travel"], Flags::default()) {
+        w.save_asked(changes, asked);
+        assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
+    }
+}
+
 /// Folder after folder: the Message was not in the Archive yet, and not in the Inbox any more.
 #[test]
 fn a_look_that_missed_the_moving_message_does_not_delete_it() {
@@ -537,6 +569,21 @@ fn only_a_later_sync_that_opened_the_folder_forgets_a_change() {
     // The numbers go on, also after a restart.
     w.restart();
     assert_eq!(w.start(), 3);
+}
+
+/// All Accounts wait for one step.
+#[test]
+fn finished_changes_go_in_steps() {
+    let w = world();
+    w.fill(Waiting::Finished, 2500);
+    let step = |w: &World, from| {
+        let next = (w.s.queue).forget_finished(w.account, from, 2400, &[]);
+        next.unwrap()
+    };
+    assert_eq!((step(&w, 0), w.kept()), (Some(1000), 1500));
+    assert_eq!((step(&w, 1000), w.kept()), (Some(2000), 500));
+    assert_eq!((step(&w, 2000), w.kept()), (Some(2400), 100));
+    assert_eq!(step(&w, 2400), None);
 }
 
 #[test]

@@ -200,7 +200,7 @@ impl Queue {
         let rows: Vec<(i64, String, String, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT id, remote_id, action, gone FROM finished
+                "SELECT id, remote_id, action, gone FROM finished INDEXED BY finished_by_message
                  WHERE account = ? AND remote_id IN (SELECT value FROM json_each(?)) AND id > ?
                  ORDER BY id",
             )
@@ -233,7 +233,7 @@ impl Queue {
     ) -> Result<HashSet<String>> {
         self.conn
             .prepare_cached(
-                "SELECT DISTINCT remote_id FROM finished
+                "SELECT DISTINCT remote_id FROM finished INDEXED BY finished_by_message
                  WHERE account = ? AND remote_id IN (SELECT value FROM json_each(?)) AND id > ?",
             )
             .db()?

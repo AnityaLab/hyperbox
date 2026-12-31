@@ -262,8 +262,8 @@ impl Worker {
     }
 
     /// Asks the server for the Messages whose state a finished job left open
-    /// (`Queue::settle_action`) or covered (`crate::finished`), and saves it. The server cannot tell about the `unopened`
-    /// Folders, so a Message stays in them.
+    /// (`Queue::settle_action`) or covered (`crate::finished`), and saves it. The server cannot
+    /// tell about the `unopened` Folders, so a Message stays in them.
     async fn recheck(&self, unopened: &[FolderId]) -> Result<()> {
         let account = self.account;
         let (rechecks, asked) = self
@@ -1736,7 +1736,8 @@ fn own_addresses(store: &dyn Store, account: AccountId) -> HashSet<String> {
 }
 
 /// Deletes these stored Messages, except the ones that got a job since the list was made, also one
-/// that ended after it (`listed`: the last finished change then). A Message in one of the `unopened` Folders stays there. Returns whether it removed any.
+/// that ended after it (`listed`: the last finished change then). A Message in one of the
+/// `unopened` Folders stays there. Returns whether it removed any.
 pub(crate) fn sweep_chunk(
     s: &mut State,
     account: AccountId,
