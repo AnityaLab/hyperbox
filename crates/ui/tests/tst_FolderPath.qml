@@ -14,6 +14,8 @@ Item {
     function labels(item, out = []) {
         for (const c of item.children) {
             if (!c.visible) continue
+            // Each slice of a part has a label with the whole name.
+            if (c.objectName === "folderPathPart") { out.push(labels(c, [])[0]); continue }
             if (c.elide !== undefined && c.text !== undefined) out.push(c)
             else labels(c, out)
         }
@@ -21,7 +23,7 @@ Item {
     }
     function find(item, name, out = []) {
         for (const c of item.children) {
-            if (c.objectName === name) out.push(c)
+            if (c.visible && c.objectName === name) out.push(c)
             find(c, name, out)
         }
         return out
@@ -60,8 +62,12 @@ Item {
 
                 const marks = test.find(marked, "folderPathMark")
                 test.check(marks.length === 3, "three marks: " + marks.length)
+                const parent = test.labels(test.find(marked, "folderPathPart")[1])[0]
+                test.check(Qt.colorEqual(parent.color, Theme.fg), "the marked letters of a parent have the text color")
+                const own = test.find(marked, "folderPathPart")[3]
+                test.check(test.labels(own).length === 3, "a slice for each change of mark")
                 const word = test.find(arabic, "folderPathMark")[0]
-                test.check(word.x + word.width / 2 > word.parent.width / 2, "the start of an Arabic name is at its right")
+                test.check(word.mapToItem(arabic, word.width / 2, 0).x > (arabic.width + test.find(arabic, "folderPathPart")[0].width) / 2, "the start of an Arabic name is at its right")
 
                 path.width = path.implicitWidth - 1
                 marked.width = marked.implicitWidth - 1

@@ -27,6 +27,7 @@ Item {
     property var moved: []
     // In the subject of the first one.
     property string word: ""
+    property real clicked: 0
     property var win: null
 
     function idOf(remoteId) { return work?.rows.find(r => r.remoteId === remoteId)?.id ?? -1 }
@@ -73,6 +74,7 @@ Item {
                 test.moved = [0, 1, 2].map(i => shell.threads.threadId(i))
                 test.word = shell.rowHeader(test.moved[0]).subject.split(" ")[0]
                 test.click(test.row(test.moved[0]))
+                test.clicked = Date.now()
             } },
             { what: "a thread is open", until: () => test.current(test.moved[0]), then: () => { view.forceActiveFocus(); test.key(Qt.Key_V) } },
             { what: "Move", until: () => picker.opened, then: () => {
@@ -98,7 +100,8 @@ Item {
               then: () => { shell.go(test.work.id, "inbox"); pane.search.text = test.word } },
 
             // From a search.
-            { what: "a search", until: () => shell.threads.searching && !shell.threads.folderLoading && test.row(test.moved[0]) !== null, then: () => test.click(test.row(test.moved[0])) },
+            // The same thread clicked again at once is a double click.
+            { what: "a search", until: () => Date.now() - test.clicked > Application.styleHints.mouseDoubleClickInterval && shell.threads.searching && !shell.threads.folderLoading && test.row(test.moved[0]) !== null, then: () => test.click(test.row(test.moved[0])) },
             { what: "a thread of the search", until: () => test.current(test.moved[0]), then: () => { view.forceActiveFocus(); test.key(Qt.Key_V) } },
             { what: "Move in a search", until: () => picker.opened, then: () => {
                 same(recent(picker), ["Invoices/2026"], "the present folder is not in Recent")

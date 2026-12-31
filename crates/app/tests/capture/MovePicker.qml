@@ -94,7 +94,12 @@ Item {
         timeout: 20000
         steps: [
             { what: "the demo", until: () => test.shell !== null && test.shell.nav.accounts.length === 3 && test.shell.threads.threadCount > 0,
-              then: () => test.shell.go(test.shell.nav.accounts.find(a => a.name === "Work").id, "inbox") },
+              then: () => {
+                  // The app keeps its first size inside the screen of the offscreen platform.
+                  test.main.width = test.size[0]
+                  test.main.height = test.size[1]
+                  test.shell.go(test.shell.nav.accounts.find(a => a.name === "Work").id, "inbox")
+              } },
             { what: "the Inbox of Work", until: () => test.shell.mailbox === "inbox" && !test.shell.threads.folderLoading && test.shell.localRead && test.shell.threads.threadCount === 3, then: () => {
                 if (test.state_ === "done") {
                     for (const i of [1, 2]) test.shell.threads.toggleChecked(i)
