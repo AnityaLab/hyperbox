@@ -981,7 +981,7 @@ impl Engine {
         &self,
         f: impl FnOnce(&dyn Store) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        self.inner.db.call(move |s| f(s.store.as_ref())).await
+        self.inner.db.read(f).await
     }
 
     /// The bytes of one attachment of a Message (`part` as in its `AttachmentInfo`), from the
@@ -1020,6 +1020,10 @@ impl Engine {
     /// what changed and why the rest did not.
     pub async fn mark(&self, marks: Vec<Mark>) -> Result<Marked> {
         let (accounts, marked) = self.inner.db.call(move |s| local::mark(s, marks)).await?;
+        if let Err(e) = self.inner.db.publish_edits().await {
+            // The journal keeps the rest, and the next call publishes it.
+            log::warn!("the jobs of a large change wait: {e}");
+        }
         for &account in &accounts {
             self.changed(account);
         }

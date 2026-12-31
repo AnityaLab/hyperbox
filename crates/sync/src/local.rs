@@ -60,8 +60,8 @@ pub struct Marked {
     pub error: Option<Error>,
 }
 
-/// Changes many Messages of any Accounts, each Account in one write of the store. Returns the
-/// Accounts that changed too. The flags count as they are now, not as they were when the caller
+/// Changes many Messages of any Accounts, each Account in one write of the store
+/// ([`crate::queue::Queue::write_edits`]). Returns the Accounts that changed too. The flags count as they are now, not as they were when the caller
 /// read the Message. A Message that is gone is left out; `Error::NotFound` when none is left.
 pub fn mark(s: &mut State, marks: Vec<Mark>) -> Result<(Vec<AccountId>, Marked)> {
     let State { store, queue } = s;
@@ -107,7 +107,7 @@ pub fn mark(s: &mut State, marks: Vec<Mark>) -> Result<(Vec<AccountId>, Marked)>
     if asked > 0 && gone == asked {
         return Err(Error::NotFound("These messages are gone.".into()));
     }
-    let (accounts, error) = queue.edit_all(store, edits)?;
+    let (accounts, error) = queue.write_edits(store, edits)?;
     let changed = accounts.iter().filter_map(|a| messages.remove(a));
     let messages = changed.flatten().collect();
     Ok((accounts, Marked { messages, error }))

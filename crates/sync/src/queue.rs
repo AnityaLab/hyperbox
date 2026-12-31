@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
+use crate::edits::Journal;
 use crate::jobs::{self, Job, Taken};
 use crate::outcomes::{Ending, Outcomes};
 use crate::replies::NewWatch;
@@ -216,7 +217,7 @@ pub struct Claimed {
 
 pub struct Queue {
     pub(crate) conn: Connection,
-    pub(crate) edit_pending: bool,
+    pub(crate) journal: Journal,
     /// Permanent deletes that the store does not show yet ([`Queue::recover_deletes`]).
     pub(crate) deletes_pending: bool,
     /// How the Outbox Messages of this run left the Outbox, in memory beside the rows: each
@@ -339,7 +340,7 @@ impl Queue {
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Ok(Self {
             conn,
-            edit_pending: true,
+            journal: Journal::Unwritten,
             deletes_pending: true,
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
@@ -879,7 +880,9 @@ impl Queue {
             edit.prepare(&tx, account, &remote)?;
         }
         tx.commit().db()?;
-        self.edit_pending |= prepared;
+        if prepared {
+            self.journal = Journal::Unwritten;
+        }
         self.outcomes.left(id);
         Ok(())
     }
