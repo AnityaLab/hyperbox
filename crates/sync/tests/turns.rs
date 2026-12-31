@@ -517,6 +517,8 @@ async fn moved_emails_are_found_right_after_a_large_change() {
     fake.page((1..=200).map(inbox).collect(), "c1", false);
     fake.script().ids = Ids::Unknown;
     fake.script().apply_delay = Some(CHANGE);
+    // Without it, syncs without end would let no time pass, and the test would not end.
+    fake.script().sync_delay = Some(CHANGE);
     let t = setup(imap_account(), fake).await;
     t.start();
     run_for(1).await;
