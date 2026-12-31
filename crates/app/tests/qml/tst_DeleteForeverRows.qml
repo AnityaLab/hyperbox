@@ -46,12 +46,11 @@ Item {
     readonly property var parted: thread(9, "Outlook", [{ id: 4, role: "trash", messages: [90, 91], others: true }])
     // As MailService.requestSelectionMenu: the bins that each of the threads has. One of them has no
     // mail outside the Trash and Spam, so Delete is not for all.
-    function selection(bins, more) {
+    function both(bins, more) {
         return Object.assign({ count: 2, bins, canDelete: false, accountId: 1, accountAddresses: ["me@example.com"], inboxId: 1, spamId: 3, folders: [] }, more)
     }
     // The Trash of the account and one of a shared folder have the same message.
     readonly property var twice: thread(11, "Work", [{ id: 4, role: "trash", messages: [110], others: true }, { id: 5, role: "trash", messages: [110, 111], others: true }])
-
     ReaderActions { id: actions; shell: test; stack: null; onMoved: ids => test.gone = ids }
 
     function same(what, got, wanted) {
@@ -81,13 +80,13 @@ Item {
         const trash = { mailbox: "trash" }, junk = { mailbox: "spam" }, search = { mailbox: "inbox", searching: true }
         offers("the Trash", trash, trashed, "deleteForever")
         offers("Spam", junk, spam, "deleteForever")
-        offers("many in the Trash", trash, selection([{ id: 4, role: "trash" }], { onlyInBins: false }), "deleteForever")
-        offers("a thread that left the Trash", trash, selection([], { onlyInBins: false }), "")
+        offers("many in the Trash", trash, both([{ id: 4, role: "trash" }], { onlyInBins: false }), "deleteForever")
+        offers("a thread that left the Trash", trash, both([], { onlyInBins: false }), "")
         offers("a thread of the Inbox with mail in the Trash", { mailbox: "inbox" }, parted, "delete")
         offers("a folder that shows mail of the Trash", { folderId: 9 }, parted, "delete")
         offers("a folder that shows mail that is also in the Trash alone", { folderId: 9 }, trashed, "")
-        offers("a search, all in the Trash and Spam", search, selection([], { onlyInBins: true }), "deleteForever")
-        offers("a search, one with other mail", search, selection([{ id: 4, role: "trash" }], { onlyInBins: false }), "")
+        offers("a search, all in the Trash and Spam", search, both([], { onlyInBins: true }), "deleteForever")
+        offers("a search, one with other mail", search, both([{ id: 4, role: "trash" }], { onlyInBins: false }), "")
         offers("a search from the Trash", { mailbox: "trash", searching: true }, parted, "delete")
 
         asks("one", trash, [trashed], "Delete this thread forever?", "It will be removed from Gmail and cannot be restored.")
