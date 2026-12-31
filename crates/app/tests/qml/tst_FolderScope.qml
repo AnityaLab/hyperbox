@@ -133,7 +133,7 @@ Item {
                 test.inTravel("a move")
                 test.keys(Qt.Key_Z)
             } },
-            { what: "Undo of the move", until: () => test.only(test.trips) && test.current(test.trips[0]), then: () => {
+            { what: "Undo of the move", until: () => test.only(test.trips) && test.current(test.trips[0]) && actions.current !== null, then: () => {
                 test.thread = test.trips[0]
                 check(!actions.current.starred, "a thread without a star")
                 test.keys(Qt.Key_S)
