@@ -76,6 +76,7 @@ Item {
     }
     Component.onCompleted: {
         stale = true
+        sized = flickable.height > 0
         refresh()
     }
 
@@ -178,9 +179,9 @@ Item {
     // most: a pointer can rest there for hours.
     property var held: ({})
     readonly property bool holding: Object.keys(held).length > 0
+    property int longestWait: 10000
     Timer {
-        id: patience
-        interval: 10000
+        interval: tree.longestWait
         running: tree.holding
         onTriggered: {
             tree.held = {}
@@ -333,7 +334,7 @@ Item {
 
     // ---- The scroll.
     property bool scrolling: false
-    property bool sized: flickable.height > 0
+    property bool sized: false
     function scrollTo(y) {
         scrolling = true
         scroller.stop()
@@ -584,7 +585,8 @@ Item {
     // ---- The keys. The tree is one Tab stop: the line with the focus, else the open mailbox.
     property string focusId
     property bool inside: false
-    readonly property string tabStop: focusId !== "" ? focusId : order.has(selected) ? selected : lines.find(stops)?.id ?? ""
+    // The focus comes back to the choice, not to the line that had it before.
+    readonly property string tabStop: inside && order.has(focusId) ? focusId : order.has(selected) ? selected : lines.find(stops)?.id ?? ""
     onTabStopChanged: place()
 
     function focusLine(id, scroll = true, reason = Qt.TabFocusReason) {

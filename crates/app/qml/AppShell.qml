@@ -1244,6 +1244,7 @@ AppFrame {
     KeyAction { action: "mail.goSent"; enabled: root.mailKeys; onActivated: root.goHere("sent") }
     KeyAction { action: "mail.goDrafts"; enabled: root.mailKeys; onActivated: root.goHere("drafts") }
     KeyAction { action: "mail.goArchive"; enabled: root.mailKeys; onActivated: root.go(root.scope, "archive") }
+    KeyAction { action: "mail.goFolders"; enabled: root.mailKeys; onActivated: root.focusFolders() }
     Instantiator {
         model: 9
         delegate: KeyAction {
@@ -1750,6 +1751,12 @@ AppFrame {
             overlay.open()
         }
     }
+    // The focus goes to the folders; a panel that does not show opens first.
+    function focusFolders() {
+        if (docked && sidebarExpanded || compact && page === 0) return sidebar.focusCurrent(Qt.ShortcutFocusReason)
+        toggleSidebar(Qt.ShortcutFocusReason)
+        if (docked) sidebar.focusCurrent(Qt.ShortcutFocusReason)
+    }
     // The docked sidebar's width that people chose (its handle), kept between runs. It shows wider
     // than sidebar-width only while the list and the reader keep their least widths beside it.
     property real sidebarWidth: Theme.sidebarWidth
@@ -2249,6 +2256,7 @@ AppFrame {
         }
         resizable: readerBeside || readerBelow
         title: inbox.searching ? qsTr("Search") : root.mailboxTitle
+        titlePath: inbox.searching ? [] : root.folderRow?.path ?? []
         meta: inbox.searching ? (inbox.threadCount === 1 ? qsTr("1 result") : qsTr("%1 results").arg(inbox.threadCount)) : ""
         model: root.draftsView ? draftRows : root.outboxView ? outboxRows : inbox
         swipeActions: true

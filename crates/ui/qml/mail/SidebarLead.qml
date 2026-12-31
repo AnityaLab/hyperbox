@@ -40,7 +40,7 @@ Item {
     FolderPath {
         id: path
         anchors { right: sign.left; top: parent.top }
-        width: (root.share > 0 ? root.full : root.width) - sign.width
+        width: Math.max(0, (root.share > 0 ? root.full : root.width) - sign.width)
         quietColor: Theme.fgSubtle
         color: Theme.fgSubtle
         parts: root.parts

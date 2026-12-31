@@ -7,7 +7,8 @@ import Hyperbox.Ui
 // ellipsis, then the last.
 //     FolderPath { parts: ["Clients", "Acme", "2026"]; marks: [[], [], [[0, 4]]] }
 // `marks`: for each part the [from, to] ranges to mark (mark.hb-mark: the highlight fill, radius
-// 2 px, 1 px wider at each side). The names come from a server: they are never read as markup.
+// 2 px, 1 px wider at each side, with the full text color). The names come from a server: they are
+// never read as markup.
 Item {
     id: root
 
@@ -66,6 +67,17 @@ Item {
         return shown
     }
 
+    function slices(part, name) {
+        const out = []
+        let at = 0
+        for (const [from, to] of marks[part] ?? []) {
+            if (from > at) out.push({ from: at, to: from, marked: false })
+            out.push({ from, to, marked: true })
+            at = to
+        }
+        return at < name.length ? out.concat({ from: at, to: name.length, marked: false }) : out
+    }
+
     FontMetrics {
         id: metrics
         font.family: root.style?.font.family ?? ""
@@ -97,31 +109,44 @@ Item {
                 Item {
                     objectName: "folderPathPart"
                     width: piece.shown.width
-                    height: label.height
+                    height: root.implicitHeight
                     clip: piece.shown.cut
 
-                    // Behind the whole name, not between pieces of it: joined letters stay joined.
+                    // A slice for each change of mark. Each has the whole name, cut to its letters:
+                    // joined letters stay joined, and a mark has its own text color.
                     Repeater {
-                        model: root.marks[piece.shown.part] ?? []
-                        delegate: Rectangle {
+                        model: root.slices(piece.shown.part, piece.name)
+                        delegate: Item {
+                            id: slice
                             required property var modelData
-                            readonly property real from: metrics.advanceWidth(piece.name.slice(0, modelData[0]))
-                            readonly property real to: metrics.advanceWidth(piece.name.slice(0, modelData[1]))
-                            objectName: "folderPathMark"
-                            x: (label.effectiveHorizontalAlignment === Text.AlignRight ? label.width - to : from) - 1
-                            width: to - from + 2
+                            readonly property real from: metrics.advanceWidth(piece.name.slice(0, modelData.from))
+                            readonly property real to: modelData.to < piece.name.length ? metrics.advanceWidth(piece.name.slice(0, modelData.to)) : Math.max(from, label.width)
+                            x: label.effectiveHorizontalAlignment === Text.AlignRight ? label.width - to : from
+                            width: to - from
                             height: label.height
-                            radius: 2
-                            color: Theme.highlight
+
+                            Rectangle {
+                                objectName: "folderPathMark"
+                                visible: slice.modelData.marked
+                                anchors { fill: parent; leftMargin: -1; rightMargin: -1 }
+                                radius: 2
+                                color: Theme.highlight
+                            }
+                            Item {
+                                anchors.fill: parent
+                                clip: slice.width < label.width
+
+                                Label {
+                                    id: label
+                                    x: -slice.x
+                                    width: piece.shown.width
+                                    style: root.style
+                                    color: slice.modelData.marked || piece.shown.part === root.names.length - 1 ? root.color : root.quietColor
+                                    elide: piece.shown.cut ? Text.ElideRight : Text.ElideNone
+                                    text: piece.name
+                                }
+                            }
                         }
-                    }
-                    Label {
-                        id: label
-                        width: parent.width
-                        style: root.style
-                        color: piece.shown.part === root.names.length - 1 ? root.color : root.quietColor
-                        elide: piece.shown.cut ? Text.ElideRight : Text.ElideNone
-                        text: piece.name
                     }
                 }
             }
