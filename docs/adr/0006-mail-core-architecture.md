@@ -315,6 +315,12 @@ The queue can give many equal changes to a provider in one call. Before v26 each
 - **`Priority::Bulk`** is a large job that takes turns with the sync. The queue gives `Now` for a small group and `Bulk` for a large one.
 - **A source finds the bad email itself.** When one request for many emails gets one refusal, the source sends it again in halves (`hyperbox_core::groups::split`). A server error or a lost connection is no refusal, and it ends the search.
 
+### Flag changes over IMAP
+- `ImapSource` sends one `UID STORE` for the UIDs of a mailbox, in parts that fit in a command line (`crates/imap/src/marks.rs`). It opens each mailbox once and checks its UIDVALIDITY once. It gives the connection free after each 1,000 changes.
+- **A mark goes to each own copy.** First comes the copy that the `remote_id` names, then the other own copies. The copies in the folders of a team or of another person stay. A copy that refuses does not make the mark fail. When the connection ends before the copies have the mark, the answer is the error, so the queue sends it again.
+- **The state of the last sync names the copies**, so they cost no search. A search for the copies of 5,000 emails in 20 mailboxes is more than 6,000 commands, because one search takes 16 Message-IDs. The queue sends its jobs before the first sync after a start, when the source has no state. The source then keeps the marks of the copies in memory, and the next sync sends them. A second stop before that sync loses only the marks of these copies.
+- **Gmail** has one copy with the flags for all labels. One search finds 50 emails, first in All Mail, then in Spam and Trash.
+
 ### The groups of the queue
 - The oldest job that may go is the first one of a group. The next jobs with the same change join it, at most 1,000. A job with an error of its own, a permanent delete, a Sent copy and a `Moved` marker go alone. An email is never in a group twice, because a job waits for the earlier jobs of its email.
 - **The size is learned** (`crates/sync/src/pace.rs`), because the queue does not know if a source sends one request for a group or one for each email. The first group is one change, and the second one is at most 5, as many as fit in half a second. Then the size grows fourfold after a full group in less than half a second, and halves after a group that took more than one second. The time that is left in the slice also limits a group. So a folder that opens still waits for about 2 seconds.
