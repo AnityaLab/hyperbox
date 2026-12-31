@@ -6,9 +6,9 @@ import Hyperbox.Ui
 // Every shortcut on one sheet, opened with ? from anywhere and from the command palette's footer:
 //     ShortcutSheet { id: shortcuts }
 //     shortcuts.open()
-// Grouped Navigate, Act, Write, Format (the composer's text keys), as the Shortcuts artboard. The
-// keys are the keymap's (built in and the person's own), so the sheet shows what the keys do. Esc
-// closes it and gives the focus back.
+// Grouped Navigate, Act, Write, Format (the composer's text keys) and Folders, as the Shortcuts and
+// Folders artboards. The keys are the keymap's (built in and the person's own), so the sheet shows
+// what the keys do. Esc closes it and gives the focus back.
 T.Popup {
     id: control
 
@@ -42,7 +42,11 @@ T.Popup {
             [qsTr("Numbered list"), Keymap.hint("editor.numberedList")], [qsTr("Bulleted list"), Keymap.hint("editor.bulletedList")],
             [qsTr("Quote"), Keymap.hint("editor.quote")], [qsTr("Increase indent"), Keymap.hint("editor.indent")],
             [qsTr("Decrease indent"), Keymap.hint("editor.outdent")], [qsTr("Remove formatting"), Keymap.hint("editor.clearFormatting")],
-            [qsTr("Paste as text"), Keymap.hint("editor.pasteAsText")]] }
+            [qsTr("Paste as text"), Keymap.hint("editor.pasteAsText")]] },
+        // The arrow keys belong to the panel while it has the focus, as in every tree.
+        { title: qsTr("Folders"), rows: [
+            [qsTr("Go to folders"), Keymap.hint("mail.goFolders")], [qsTr("Open / close a folder"), "→ ←"],
+            [qsTr("Open / close all"), "Shift → ←"]] }
     ]
 
     // Two actions' first keys side by side ("J K").

@@ -10,6 +10,9 @@ T.Control {
     id: root
 
     property string title
+    // The path of a folder inside other folders, from the top to the folder: it takes the title's
+    // place, with quiet parents.
+    property var titlePath: []
     // One account's mailbox: its mark and name above the title (.hb-listpane__scope).
     property string scopeName
     property int scopeTone: 0
@@ -170,7 +173,7 @@ T.Control {
     // groups) and `tail`: what is in view, from the top of the rows' area.
     function places() {
         const parts = {}
-        const items = { title: titleLabel, count: countLabel, search, refresh: refreshButton, view: viewButton,
+        const items = { title: titlePath.length > 1 ? pathLabel : titleLabel, count: countLabel, search, refresh: refreshButton, view: viewButton,
                         chips: chipRow, afterHead, footStart, footEnd }
         for (const name in items) {
             const item = items[name]
@@ -401,8 +404,20 @@ T.Control {
                     }
                     // In a narrow row the count gives up its width first: the title keeps at least
                     // 64 px, never one letter (a 360 px window with the window buttons has room for 72).
+                    FolderPath {
+                        id: pathLabel
+                        objectName: "listTitlePath"
+                        visible: root.titlePath.length > 1
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: Math.min(Math.ceil(implicitWidth), 64)
+                        Layout.maximumWidth: Math.ceil(implicitWidth)
+                        style: Theme.text.heading
+                        parts: root.titlePath
+                        Accessible.role: Accessible.Heading
+                    }
                     Label {
                         id: titleLabel
+                        visible: !pathLabel.visible
                         Layout.fillWidth: true
                         Layout.minimumWidth: Math.min(Math.ceil(implicitWidth), 64)
                         Layout.maximumWidth: Math.ceil(implicitWidth)

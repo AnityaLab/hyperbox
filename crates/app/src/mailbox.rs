@@ -2,7 +2,7 @@
 //! query on the store, and the sidebar's list of an Account's Folders. Pure functions; the
 //! bridge objects (`ThreadListModel`, `Mailboxes`) run them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use hyperbox_core::archive;
 use hyperbox_core::contract::model::{Account, AccountId, Folder, FolderId, FolderRole};
@@ -170,6 +170,28 @@ pub struct Row<'a> {
     /// 0 at the top level; 1 for a sub-folder, and so on.
     pub depth: usize,
     pub counted: Counted,
+    /// The row that this one is inside of; `None` at the top level.
+    pub parent: Option<Parent>,
+    /// The names from the top level to this row (a name can have a "/").
+    pub path: Vec<String>,
+}
+
+/// The row that a Folder is inside of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Parent {
+    /// The key of a mailbox.
+    Mailbox(&'static str),
+    Folder(FolderId),
+}
+
+impl Parent {
+    /// The name of that row in `Mailboxes.json`: the key, or the id of the Folder.
+    pub fn row(self) -> String {
+        match self {
+            Parent::Mailbox(key) => key.into(),
+            Parent::Folder(id) => id.0.to_string(),
+        }
+    }
 }
 
 /// The mailboxes every Account has, in sidebar order: key, label, icon, count.
@@ -192,53 +214,99 @@ const CATEGORIES: [&str; 4] = [
     "CATEGORY_FORUMS",
 ];
 
+/// Whether a Folder is one of Gmail's categories.
+pub fn is_category(f: &Folder) -> bool {
+    CATEGORIES.contains(&f.remote_id.as_str())
+}
+
+/// The mailbox that a Folder with this role is, or `None` when it has no row (Important).
+fn mailbox_of(role: FolderRole) -> Option<&'static str> {
+    Some(match role {
+        FolderRole::Inbox => "inbox",
+        FolderRole::Sent => "sent",
+        FolderRole::Drafts => "drafts",
+        FolderRole::Archive => "archive",
+        FolderRole::Spam => "spam",
+        FolderRole::Trash => "trash",
+        _ => return None,
+    })
+}
+
 /// The sidebar rows of an Account: its mailboxes, its Gmail categories, then its own Folders,
 /// each one under its parent. Folders with the same parent are in the order of the provider, and
-/// those without a place in it follow A to Z. Folders with a role are the mailboxes above
-/// (Important stays hidden), so a Folder inside one of them is at the top level.
+/// those without a place in it follow A to Z. Folders with a role are the mailboxes, so a Folder
+/// inside one of them is under that mailbox; inside one without a row (Important) it is at the
+/// top level.
 pub fn rows(folders: &[Folder]) -> Vec<Row<'_>> {
-    let mut rows: Vec<Row> = MAILBOXES
+    let mut own: Vec<&Folder> = folders
         .iter()
-        .map(|&(key, label, icon, counted)| Row {
+        .filter(|f| f.role.is_none() && !is_category(f))
+        .collect();
+    own.sort_by_cached_key(|f| {
+        let place = (f.order.is_none(), f.order);
+        (place, natural(&f.name), f.name.clone(), f.id.0)
+    });
+    let mut parents: HashMap<FolderId, Parent> =
+        own.iter().map(|f| (f.id, Parent::Folder(f.id))).collect();
+    parents.extend(folders.iter().filter_map(|f| {
+        let key = mailbox_of(f.role?)?;
+        Some((f.id, Parent::Mailbox(key)))
+    }));
+    let mut inside: HashMap<Option<Parent>, Vec<&Folder>> = HashMap::new();
+    for f in own {
+        let parent = f.parent.and_then(|id| parents.get(&id).copied());
+        inside.entry(parent).or_default().push(f);
+    }
+
+    let mut rows = Vec::new();
+    for (key, label, icon, counted) in MAILBOXES {
+        let row = Row {
             key,
             folder: None,
             label: label.into(),
             icon,
             depth: 0,
             counted,
-        })
-        .collect();
+            parent: None,
+            path: vec![label.into()],
+        };
+        let path = row.path.clone();
+        rows.push(row);
+        add_inside(&mut rows, &mut inside, Some(Parent::Mailbox(key)), &path);
+    }
     for id in CATEGORIES {
         if let Some(f) = folders.iter().find(|f| f.remote_id == id) {
-            rows.push(folder_row(f, 0, Counted::None));
+            rows.push(folder_row(f, Counted::None, None, &[]));
         }
     }
-    let mut own: Vec<&Folder> = folders
-        .iter()
-        .filter(|f| f.role.is_none() && !CATEGORIES.contains(&f.remote_id.as_str()))
-        .collect();
-    own.sort_by_cached_key(|f| {
-        let place = (f.order.is_none(), f.order);
-        (place, natural(&f.name), f.name.clone(), f.id.0)
-    });
-    let shown: HashSet<FolderId> = own.iter().map(|f| f.id).collect();
-    let mut inside: HashMap<Option<FolderId>, Vec<&Folder>> = HashMap::new();
-    for f in own {
-        let parent = f.parent.filter(|id| shown.contains(id));
-        inside.entry(parent).or_default().push(f);
-    }
-    // The last one is the next row, so the Folders inside one come right after it.
-    let mut next: Vec<(&Folder, usize)> = Vec::new();
-    let mut open = |next: &mut Vec<_>, parent, depth| {
-        let children = inside.remove(&parent).unwrap_or_default();
-        next.extend(children.into_iter().rev().map(|f| (f, depth)));
-    };
-    open(&mut next, None, 0);
-    while let Some((f, depth)) = next.pop() {
-        rows.push(folder_row(f, depth, Counted::Unread));
-        open(&mut next, Some(f.id), depth + 1);
-    }
+    add_inside(&mut rows, &mut inside, None, &[]);
     rows
+}
+
+/// Adds the Folders inside `parent`, each one with those inside it right after it.
+fn add_inside<'a>(
+    rows: &mut Vec<Row<'a>>,
+    inside: &mut HashMap<Option<Parent>, Vec<&'a Folder>>,
+    parent: Option<Parent>,
+    path: &[String],
+) {
+    // The last one is the next row.
+    let mut next = Vec::new();
+    let mut open = |next: &mut Vec<_>, parent, path: &[String]| {
+        let children = inside.remove(&parent).unwrap_or_default();
+        next.extend(
+            children
+                .into_iter()
+                .rev()
+                .map(|f| (f, parent, path.to_vec())),
+        );
+    };
+    open(&mut next, parent, path);
+    while let Some((f, parent, path)) = next.pop() {
+        let row = folder_row(f, Counted::Unread, parent, &path);
+        open(&mut next, Some(Parent::Folder(f.id)), &row.path);
+        rows.push(row);
+    }
 }
 
 /// The key that puts names A to Z, with `a` beside `A` and "2" before "10": each character, and
@@ -262,14 +330,22 @@ fn natural(name: &str) -> Vec<(char, usize, String)> {
     key
 }
 
-fn folder_row(f: &Folder, depth: usize, counted: Counted) -> Row<'_> {
+/// The row of a Folder inside `parent`, whose path is `above`.
+fn folder_row<'a>(
+    f: &'a Folder,
+    counted: Counted,
+    parent: Option<Parent>,
+    above: &[String],
+) -> Row<'a> {
     Row {
         key: "",
         folder: Some(f),
         label: f.name.clone(),
         icon: "folder",
-        depth,
+        depth: above.len(),
         counted,
+        parent,
+        path: [above, std::slice::from_ref(&f.name)].concat(),
     }
 }
 
@@ -310,7 +386,7 @@ mod tests {
     fn own(folders: &[Folder]) -> Vec<(String, usize)> {
         rows(folders)
             .into_iter()
-            .skip(MAILBOXES.len())
+            .filter(|r| r.folder.is_some())
             .map(|r| (r.label, r.depth))
             .collect()
     }
@@ -478,13 +554,46 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_inside_a_mailbox_is_at_the_top_level_with_its_own_folders() {
+    fn a_folder_inside_a_mailbox_is_right_under_it() {
         let folders = [
-            folder(1, "INBOX", "Inbox", Some(FolderRole::Inbox)),
+            folder(1, "INBOX", "INBOX", Some(FolderRole::Inbox)),
             inside(1, folder(2, "INBOX.Work", "Work", None)),
             inside(2, folder(3, "INBOX.Work.2026", "2026", None)),
+            folder(4, "Bin", "Bin", Some(FolderRole::Trash)),
+            inside(4, folder(5, "Bin/Old", "Old", None)),
         ];
-        assert_eq!(own(&folders), [("Work".into(), 0), ("2026".into(), 1)]);
+        let shown: Vec<_> = rows(&folders)
+            .into_iter()
+            .map(|r| (r.path.join(" > "), r.depth, r.parent))
+            .collect();
+        let inbox = Some(Parent::Mailbox("inbox"));
+        let work = Some(Parent::Folder(FolderId(2)));
+        assert_eq!(
+            shown[..4],
+            [
+                ("Inbox".into(), 0, None),
+                ("Inbox > Work".into(), 1, inbox),
+                ("Inbox > Work > 2026".into(), 2, work),
+                ("Starred".into(), 0, None)
+            ]
+        );
+        assert_eq!(
+            shown[8..],
+            [
+                ("Trash".into(), 0, None),
+                ("Trash > Old".into(), 1, Some(Parent::Mailbox("trash")))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_inside_a_folder_without_a_row_is_at_the_top_level() {
+        let folders = [
+            folder(1, "IMPORTANT", "Important", Some(FolderRole::Important)),
+            inside(1, folder(2, "x", "Work", None)),
+        ];
+        assert_eq!(own(&folders), [("Work".into(), 0)]);
+        assert_eq!(rows(&folders).last().unwrap().parent, None);
     }
 
     #[test]

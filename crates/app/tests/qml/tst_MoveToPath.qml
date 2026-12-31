@@ -22,8 +22,8 @@ Item {
 
     readonly property var stored: JSON.parse(boxes.json)
     readonly property var work: stored.accounts.find(a => a.name === "Work")
-    readonly property real north: idOf("Label_5")
-    readonly property real invoices: idOf("Label_6")
+    readonly property real north: idOf("Label_11")
+    readonly property real invoices: idOf("Label_12")
     readonly property real clients: idOf("Label_2")
     property var moved: []
     // In the subject of the first one.
