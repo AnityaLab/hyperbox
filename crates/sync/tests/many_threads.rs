@@ -227,6 +227,37 @@ async fn archive_and_delete_mean_the_same_as_always_on_each_account_type() {
     }
 }
 
+/// Gmail over IMAP archives to All Mail, which holds each Message: the undo gives the Inbox back
+/// and takes nothing out of All Mail.
+#[tokio::test(start_paused = true)]
+async fn the_undo_of_an_archive_leaves_all_mail_whole() {
+    let all_mail = "[Gmail]/All Mail";
+    let fake = Fake::new(vec![
+        folder("INBOX", "Inbox", Some(FolderRole::Inbox)),
+        folder(all_mail, "All Mail", Some(FolderRole::All)),
+    ]);
+    let mail = vec![
+        message(1, 1, "INBOX", false),
+        message(2, 1, "INBOX, [Gmail]/All Mail", false),
+    ];
+    fake.page(mail, "c1", false);
+    let t = setup(imap_account(), fake).await;
+    t.start();
+    run_for(1).await;
+    let archive = Change::Archive(threads(&t.engine).await[0]);
+    let done = one(&t.engine, archive.clone()).await.unwrap();
+    run_for(5).await;
+    assert_eq!(
+        here(&t).await,
+        ["0001 [Gmail]/All Mail", "0002 [Gmail]/All Mail"]
+    );
+    one(&t.engine, undo(&archive, done)).await.unwrap();
+    run_for(5).await;
+    let both = ["0001 INBOX [Gmail]/All Mail", "0002 INBOX [Gmail]/All Mail"];
+    assert_eq!(here(&t).await, both);
+    assert_eq!(there(&t), both);
+}
+
 /// IMAP, Outlook and Fastmail have no archive without a folder for it.
 #[tokio::test(start_paused = true)]
 async fn an_account_without_an_archive_folder_refuses() {
