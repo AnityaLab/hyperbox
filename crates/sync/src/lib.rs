@@ -58,6 +58,7 @@ pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
 mod outbox_lane;
 mod outcomes;
 pub use outcomes::{OutboxEnd, OutboxOutcome, SyncedCopy};
+mod pace;
 mod previews;
 pub use previews::OutboxPreview;
 mod queue;
@@ -643,6 +644,7 @@ impl Engine {
             sync_works: std::sync::atomic::AtomicBool::new(true),
             jobs_wait_for_sync: Default::default(),
             jobs_wait_for_keyring: Default::default(),
+            pace: Default::default(),
             refused: Default::default(),
             unopened: Default::default(),
         });
