@@ -45,6 +45,7 @@ pub use drafts::{DiscardedEditor, DraftLocation, EditorDraft};
 mod edits;
 mod files;
 mod finished;
+mod folder_changes;
 mod invitations;
 pub use files::{FileOptions, QUIET, private_dir, safe_name};
 pub use invitations::{Invitation, Outcome as InvitationOutcome};
@@ -333,6 +334,13 @@ pub enum Event {
     DeleteRefused {
         account: AccountId,
         error: Error,
+    },
+    /// The server refused for good to hide the Folder `name` (or to show it, `hidden: false`):
+    /// it is back as before. One event for one [`Engine::set_hidden`].
+    FolderRefused {
+        account: AccountId,
+        name: String,
+        hidden: bool,
     },
     /// A service of the Account is blocked (contract v14d): it waits for
     /// [`Engine::retry_service`]. The other services go on. `help` is the provider's page for
@@ -1757,6 +1765,25 @@ impl Engine {
             r.worker.signals.wake.notify_one();
         }
         Ok(())
+    }
+
+    /// Hides Folders of an Account from the folder list, or shows them again: at once in the
+    /// store, then on the server. Gives the Folders that changed, for an undo.
+    pub async fn set_hidden(
+        &self,
+        account: AccountId,
+        folders: Vec<FolderId>,
+        hidden: bool,
+    ) -> Result<Vec<FolderId>> {
+        let changed = self
+            .inner
+            .db
+            .call(move |s| folder_changes::hide(s, account, &folders, hidden))
+            .await?;
+        if !changed.is_empty() {
+            self.changed(account);
+        }
+        Ok(changed)
     }
 
     /// A local change: the lists reload, and the Account's loop sends it.

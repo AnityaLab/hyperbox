@@ -1540,8 +1540,9 @@ impl Session {
             .collect())
     }
 
-    /// Sends the commands together and gives the answer of each, or its refusal. A server answers in the order of the commands when a line does not tell which one it
-    /// belongs to (RFC 3501 5.5), so a line is of the first command without its tagged end.
+    /// Sends the commands together and gives the answer of each, or its refusal. A server answers
+    /// in the order of the commands when a line does not tell which one it belongs to (RFC 3501
+    /// 5.5), so a line is of the first command without its tagged end.
     async fn grouped(
         &mut self,
         commands: Vec<Command>,

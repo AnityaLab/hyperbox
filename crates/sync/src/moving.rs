@@ -326,6 +326,8 @@ fn work(s: &State, account: AccountId) -> Result<Option<&'static str>> {
             Some("a send")
         } else if has("SELECT EXISTS(SELECT 1 FROM draft_mirrors WHERE account = ? AND pending)")? {
             Some("draft copies")
+        } else if has("SELECT EXISTS(SELECT 1 FROM folder_changes WHERE account = ?)")? {
+            Some("a folder change")
         } else {
             None
         },

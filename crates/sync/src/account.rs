@@ -490,6 +490,7 @@ impl Worker {
         self.signals.take_kick();
         let _guard = self.signals.page_gate.lock().await;
         self.retire_drafts().await?;
+        self.send_folder_changes().await?;
         let more = self.flush_queue(batch).await?;
         if more && batch.draft_failed {
             return Ok(more);
@@ -554,7 +555,7 @@ impl Worker {
         }
     }
 
-    /// The next due server draft or queued job, while the mail service is not blocked.
+    /// The next due server draft, folder change or queued job, while the mail service is not blocked.
     pub(crate) async fn next_local_work(&self) -> Result<Option<i64>> {
         let account = self.account;
         if self.is_blocked(Service::Mail) {
@@ -564,12 +565,13 @@ impl Worker {
         self.db
             .call(move |s| {
                 let jobs = s.queue.next_job_due(account)?;
+                let folders = s.queue.next_folder_change_due(account)?;
                 let drafts = if drafts {
                     s.queue.next_draft_due(account)?
                 } else {
                     None
                 };
-                Ok(drafts.into_iter().chain(jobs).min())
+                Ok([jobs, folders, drafts].into_iter().flatten().min())
             })
             .await
     }
