@@ -494,6 +494,31 @@ async fn a_mark_before_the_first_sync_reaches_the_copies_with_it() {
     assert!(seen(&mut world.imap.lock(), "Projects").contains(&10));
 }
 
+/// After a large move and the next sync, a mark reaches the copies at their new places.
+#[tokio::test]
+async fn a_mark_after_a_large_move_reaches_each_copy() {
+    let (world, ids) = copies(300).await;
+    let extra = ["UIDPLUS", "MOVE"].map(String::from);
+    world.imap.lock().capabilities.extend(extra);
+    let source = world.source();
+    let (_, cursor) = sync_all(&source, None, 5000).await;
+    let archive = |id: &String| Action::Move {
+        remote_id: id.clone(),
+        add: vec!["Archive".into()],
+        remove: vec!["INBOX".into()],
+    };
+    let moved = bulk(&source, &ids.iter().map(archive).collect::<Vec<_>>()).await;
+    assert!(moved.iter().all(Result::is_ok), "{moved:?}");
+    sync_all(&source, Some(cursor), 5000).await;
+    // The Message has the name of the copy that did not move.
+    all_fine(&bulk(&source, &read("Projects", 105, 8..=307)).await);
+    let mut s = world.imap.lock();
+    assert!(s.uids("INBOX").is_empty());
+    assert_eq!(seen(&mut s, "Archive").len(), 300);
+    assert_eq!(seen(&mut s, "Projects"), (8..=307).collect::<Vec<_>>());
+    assert_eq!(seen(&mut s, TEAM), [0; 0]);
+}
+
 /// Emails that only an opened folder brought: its answer has the copies too.
 #[tokio::test]
 async fn a_folder_page_knows_the_copies() {

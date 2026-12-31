@@ -366,8 +366,21 @@ async fn a_cut_does_not_lose_or_double_emails_that_are_alike() {
             sync_all(&source, None, 100).await;
             world.imap.lock().cut_next(step, 0);
             let actions: Vec<Action> = (1..=4).map(archive).collect();
-            finish(&source, &actions).await;
-            let s = world.imap.lock();
+            let results = finish(&source, &actions).await;
+            let mut s = world.imap.lock();
+            for (result, name) in results.iter().zip(["none", "aaa", "bbb", "bbb"]) {
+                let Ok(Applied::Renamed(id)) = result else {
+                    continue;
+                };
+                let uid: u32 = id.strip_prefix("Archive/102:").unwrap().parse().unwrap();
+                let mut messages = s.mailbox("Archive").messages.iter();
+                let raw = &messages.find(|m| m.uid == uid).unwrap().raw;
+                let text = String::from_utf8_lossy(raw);
+                assert!(
+                    text.contains(name),
+                    "{capabilities:?} {step}: {id} is not {name}"
+                );
+            }
             let of = |path: &str| {
                 let mailbox = s.mailboxes.iter().find(|m| m.path == path).unwrap();
                 let mut raw: Vec<_> = mailbox.messages.iter().map(|m| m.raw.clone()).collect();
@@ -381,6 +394,48 @@ async fn a_cut_does_not_lose_or_double_emails_that_are_alike() {
             println!("{capabilities:?} {step}: {} emails", archived.len());
         }
     }
+}
+
+/// Another app takes one of two equal emails out of the target before the search for the new
+/// ids: the one that is left can be either.
+#[tokio::test]
+async fn one_of_two_equal_emails_in_the_target_is_no_answer() {
+    let world = World::new(MOVE_ONLY).await;
+    for _ in 0..2 {
+        let raw = message("same@example.com", "aaa");
+        world.imap.lock().append("INBOX", &raw, DAY1, &[]);
+    }
+    let source = world.source();
+    sync_all(&source, None, 100).await;
+    let (release, paused) = tokio::sync::oneshot::channel();
+    world.imap.lock().pause = Some(("EXAMINE Archive".into(), paused));
+    let actions = [archive(1), archive(2)];
+    let other_app = async {
+        while world.imap.lock().pause.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        world.imap.lock().expunge("Archive", 1);
+        release.send(()).unwrap();
+    };
+    let (results, ()) = tokio::join!(bulk(&source, &actions), other_app);
+    assert_eq!(results, [Ok(Applied::Unknown), Ok(Applied::Unknown)]);
+}
+
+/// The server moves some of the emails and is then too busy for the others.
+#[tokio::test]
+async fn a_busy_answer_after_half_of_a_move_keeps_that_half() {
+    let world = inbox(QRESYNC, 10).await;
+    refuse(&mut world.imap.lock(), 6, "NO [UNAVAILABLE] later");
+    world.imap.lock().partial_moves = true;
+    let source = world.source();
+    let actions: Vec<Action> = (1..=10).map(archive).collect();
+    let results = bulk(&source, &actions).await;
+    assert_eq!(right_ids(&world, &results[..5]), 0);
+    assert!(results[5..].iter().all(stopped), "{results:?}");
+    world.imap.lock().refused_uids.clear();
+    let rest = finish(&source, &actions[5..]).await;
+    assert!(rest.iter().all(Result::is_ok), "{rest:?}");
+    all_once_in(&world, "Archive", 10);
 }
 
 fn refuse(s: &mut Server, uid: u32, answer: &str) {
@@ -426,13 +481,26 @@ async fn one_gone_and_one_refused_email_do_not_hold_back_the_others() {
 }
 
 #[tokio::test]
-async fn a_target_that_is_gone_is_asked_for_once() {
+async fn a_target_that_takes_no_email_is_asked_once() {
     for capabilities in [QRESYNC, PLAIN] {
         let world = inbox(capabilities, 1000).await;
         let actions: Vec<Action> = (1..=1000).map(|uid| move_to("Gone", uid)).collect();
         let results = bulk(&world.source(), &actions).await;
         assert!(results.iter().all(Result::is_err));
         assert!(!results.iter().any(stopped), "{:?}", results[0]);
+        all_once_in(&world, "INBOX", 1000);
+        let sent = commands(&world.imap.lock()).len();
+        assert!(sent <= 12, "{sent} commands");
+
+        // The target is there, and nobody can put an email in it.
+        let world = inbox(capabilities, 1000).await;
+        for uid in 1..=1000 {
+            refuse(&mut world.imap.lock(), uid, "NO [NOPERM] not here");
+        }
+        let actions: Vec<Action> = (1..=1000).map(archive).collect();
+        let results = bulk(&world.source(), &actions).await;
+        let rejected = |r: &Result<Applied>| matches!(r, Err(Error::Rejected(_)));
+        assert!(results.iter().all(rejected), "{:?}", results[0]);
         all_once_in(&world, "INBOX", 1000);
         let sent = commands(&world.imap.lock()).len();
         assert!(sent <= 12, "{sent} commands");
@@ -624,6 +692,27 @@ async fn a_copy_that_came_after_the_sync_stays() {
     let (calls, _) = sync_all(&source, Some(cursor), 100).await;
     let shown = format!("{:?}", calls.concat());
     assert!(shown.contains("Work"), "{shown}");
+}
+
+/// A copy that Hyperbox made after the last sync goes too: the state of that sync does not have it.
+#[tokio::test]
+async fn a_copy_that_hyperbox_made_goes_too() {
+    for capabilities in [QRESYNC, PLAIN] {
+        let world = inbox(capabilities, 3).await;
+        world.imap.lock().add_mailbox("Work", &[], 201);
+        let source = world.source();
+        sync_all(&source, None, 100).await;
+        let copy = Action::Move {
+            remote_id: "INBOX/101:2".into(),
+            add: vec!["Work".into()],
+            remove: Vec::new(),
+        };
+        assert_eq!(bulk(&source, &[copy]).await, [Ok(Applied::Unchanged)]);
+        assert_eq!(places(&world)[&original(2)], ["INBOX", "Work"]);
+        let actions: Vec<Action> = (1..=3).map(trash).collect();
+        assert_eq!(right_ids(&world, &bulk(&source, &actions).await), 0);
+        all_once_in(&world, "Trash", 3);
+    }
 }
 
 /// The Undo of a large archive: the new ids go back, and each email is in INBOX once.
