@@ -889,10 +889,16 @@ async fn the_last_folder_of_an_email() {
 #[tokio::test(start_paused = true)]
 async fn the_folders_that_hold_the_whole_thread() {
     for (mail, whole) in [
-        (vec!["INBOX, Travel", "Sent, Travel"], Some("Travel")),
-        (vec!["INBOX, Travel", "Sent"], Some("")),
+        (vec!["INBOX, Travel", "Sent, Travel"], Some("INBOX, Travel")),
+        // A sent answer is in no Inbox.
+        (vec!["INBOX, Travel", "Sent"], Some("INBOX")),
+        (vec!["INBOX, Travel", "Travel"], Some("Travel")),
+        (vec!["Travel", "Sent, Travel"], Some("Travel")),
         // A new folder is not for these two.
-        (vec!["INBOX, Travel", "Drafts", "Trash"], Some("INBOX, Travel")),
+        (
+            vec!["INBOX, Travel", "Drafts", "Trash"],
+            Some("INBOX, Travel"),
+        ),
         (vec!["Drafts"], None),
         (vec!["Trash", "Sent"], None),
         (vec!["Spam"], None),

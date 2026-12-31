@@ -1597,9 +1597,7 @@ impl qobject::ThreadListModel {
             name: asked.name,
             added: asked.added,
         };
-        let work = |s: &'static Service| {
-            commands::file_threads(&s.engine, asked.threads, filing)
-        };
+        let work = |s: &'static Service| commands::file_threads(&s.engine, asked.threads, filing);
         self.act(left, work, move |model, done| {
             model.threads_filed(told, done.changed, done.undo, done.first, done.refused);
         });

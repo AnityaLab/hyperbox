@@ -333,9 +333,8 @@ fn folders(t: &ThreadFacts, add: &[FolderId], remove: &[FolderId]) -> Result<Pla
     };
     let (add, remove) = (find(add)?, find(remove)?);
     let one_folder = t.account().mail.backend == MailBackend::Graph;
-    let gets = |m: &MessageMeta| {
-        !one_folder && files(place(m, &own_folders(m, &t.mailbox.folders)))
-    };
+    let gets =
+        |m: &MessageMeta| !one_folder && files(place(m, &own_folders(m, &t.mailbox.folders)));
     let leaves = |m: &MessageMeta| remove.iter().any(|f| m.folders.contains(&f.id));
     let messages = t.messages.iter().filter(|m| leaves(m) || gets(m));
     folder_change(t, messages, &add, &remove, false)
@@ -390,8 +389,8 @@ fn files(place: Option<Place>) -> bool {
 }
 
 /// The Folders that already hold each Message of a Thread that [`Change::Folders`] would add:
-/// adding the Thread to one of them changes nothing. `None` when the Thread is no mail to file:
-/// it is in Trash or Spam, or a draft.
+/// adding the Thread to one of them changes nothing for the person. `None` when the Thread is no
+/// mail to file: it is in Trash or Spam, or a draft.
 pub fn filed<'a>(
     messages: impl IntoIterator<Item = &'a MessageMeta>,
     folders: &'a [Folder],
@@ -401,11 +400,19 @@ pub fn filed<'a>(
     if any(Place::Deleted) && !any(Place::Kept) {
         return None;
     }
-    let mut mail = mail.iter().filter(|(.., place)| files(Some(*place)));
-    let (first, ..) = mail.next()?;
-    let rest: Vec<_> = mail.collect();
-    let held = |id: &&FolderId| rest.iter().all(|(m, ..)| m.folders.contains(id));
-    Some(first.folders.iter().filter(held).copied().collect())
+    let mail: Vec<_> = mail.iter().filter(|(.., p)| files(Some(*p))).collect();
+    if mail.is_empty() {
+        return None;
+    }
+    let sent = |own: &[&Folder]| own.iter().any(|f| f.role == Some(FolderRole::Sent));
+    let held = |f: &&Folder| {
+        let inside = |m: &MessageMeta| m.folders.contains(&f.id);
+        // A sent answer is in no Inbox, and its Thread is still in the Inbox.
+        let whole = |own: &[&Folder]| f.role == Some(FolderRole::Inbox) && sent(own);
+        mail.iter().any(|(m, ..)| inside(m))
+            && mail.iter().all(|(m, own, _)| inside(m) || whole(own))
+    };
+    Some(folders.iter().filter(held).map(|f| f.id).collect())
 }
 
 /// [`Change::Move`]: the Messages in `from`, or without one (a search) those of the first [`Place`]. A `from` that no Message can leave,

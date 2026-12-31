@@ -150,7 +150,7 @@ Item {
             { what: "three threads", until: () => shell.threads.checkedCount === 3, then: () => test.click(test.row(test.all[0]), Qt.RightButton) },
             { what: "the menu of a selection", until: () => test.item("add") !== null, then: () => test.click(test.item("add")) },
             { what: "Add to for three", until: () => test.picking(), then: () => {
-                same(actions.picker.items.filter(i => i.current).map(i => i.label), [], "Legal has one of them, and a sent answer is not in the Inbox")
+                same(actions.picker.items.filter(i => i.current).map(i => i.label), ["Inbox"], "only the folder that has all three")
                 test.pick("legal")
             } },
             { what: "two of three changed", until: () => test.said("Added 2 threads to Legal"), then: () => {

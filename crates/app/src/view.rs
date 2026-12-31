@@ -168,7 +168,10 @@ fn chips(
     let leaf = |f: &Folder| paths.names(f).last().map(|name| name.to_lowercase());
     let chip = |f: &Folder| {
         let path: Vec<String> = paths.names(f).into_iter().map(str::to_owned).collect();
-        let same = folders.iter().filter(|other| leaf(other) == leaf(f)).count();
+        let same = folders
+            .iter()
+            .filter(|other| leaf(other) == leaf(f))
+            .count();
         let name = match path.last() {
             Some(own) if same < 2 => own.clone(),
             _ => path.join(" › "),
@@ -535,7 +538,11 @@ mod tests {
             (&[&[3]], [&["Inbox"], &["Inbox!"], &["Inbox-"]]),
             (
                 &[&[1, 2]],
-                [&["Legal", "Travel"], &["Legal", "Travel"], &["Legal-", "Travel-"]],
+                [
+                    &["Legal", "Travel"],
+                    &["Legal", "Travel"],
+                    &["Legal-", "Travel-"],
+                ],
             ),
             // One email is only in Legal, the other one only in the Inbox: an archive moves it.
             (
@@ -549,7 +556,11 @@ mod tests {
             (&[&[1, 5]], [&["Legal"], &["Legal"], &["Legal-"]]),
             (
                 &[&[1, 4]],
-                [&["Trash-", "Legal-"], &["Trash-", "Legal-"], &["Trash-", "Legal-"]],
+                [
+                    &["Trash-", "Legal-"],
+                    &["Trash-", "Legal-"],
+                    &["Trash-", "Legal-"],
+                ],
             ),
             (&[&[7], &[5]], [&["Spam-"], &["Spam-"], &["Spam-"]]),
             // A new answer to a deleted email.

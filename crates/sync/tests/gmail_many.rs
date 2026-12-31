@@ -335,17 +335,29 @@ async fn a_label_for_many_threads_waits_for_the_connection() {
         .collect();
     assert_eq!(changes.len(), 1000);
     let results = t.engine.change(changes).await.unwrap();
-    assert!(results.iter().all(|r| matches!(r, Ok(moved) if moved.len() == 1)));
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(moved) if moved.len() == 1))
+    );
     t.setup.engine.shutdown().await;
 
     let queue = t.dir.path().join("queue.sqlite3");
     t.setup.engine = Engine::open(file_store(&t._files), queue, DEFAULT_UNDO_WINDOW)
         .await
         .unwrap();
-    assert!(!server(&gmail).values().any(|l| l.contains(&"Label_1".into())));
+    assert!(
+        !server(&gmail)
+            .values()
+            .any(|l| l.contains(&"Label_1".into()))
+    );
     connect(&t, &gmail);
     settled(&t, &gmail).await;
-    assert!(server(&gmail).values().all(|l| l.contains(&"Label_1".into())));
+    assert!(
+        server(&gmail)
+            .values()
+            .all(|l| l.contains(&"Label_1".into()))
+    );
     let sizes = gmail.mailbox().batches.clone();
     assert!(sizes.len() <= 40, "{sizes:?}");
     t.engine.shutdown().await;

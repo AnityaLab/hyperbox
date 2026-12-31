@@ -1005,7 +1005,12 @@ mod tests {
         let inbox = &["INBOX"][..];
         let both = &["INBOX", "Travel"][..];
         for (mail, labels, can_add, filed) in [
-            (vec![(0, both, true, true)], true, true, vec!["INBOX", "Travel"]),
+            (
+                vec![(0, both, true, true)],
+                true,
+                true,
+                vec!["INBOX", "Travel"],
+            ),
             (vec![(0, both, true, true)], false, false, vec![]),
             (vec![(0, &["Trash"], true, true)], true, false, vec![]),
             (vec![(0, &["Spam"], true, true)], true, false, vec![]),
