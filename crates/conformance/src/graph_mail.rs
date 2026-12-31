@@ -44,7 +44,8 @@
 //!   `send`, `permanentDelete`): see `write.rs`. A folder list shows a hidden folder only with
 //!   `includeHiddenFolders=true`, and takes `$filter=displayName eq '…'`;
 //!   `GET /me/mailFolders/{id}/messages` takes `$filter=internetMessageId eq '…'`, and
-//!   without it lists the folder's messages in pages (`$top`, `$skip`).
+//!   without it lists the folder's messages in pages (`$top`, `$skip`), or its unread ones with
+//!   `$filter=receivedDateTime ge {time} and isRead eq false` and `$orderby=receivedDateTime`.
 //! - A `POST` without `Content-Length` (and not chunked) is a 411 `LengthRequired`, as Graph
 //!   answers it before it reads the token (checked on graph.microsoft.com, 2026-12-14).
 //! - Faults: queued answers (a 429 with `Retry-After`, a 503) for the next requests, whatever
@@ -64,6 +65,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 mod write;
 
 pub use crate::graph::{Expiry, Fault, ROOT, Seen, TOKEN};
+use crate::jmap::cut;
+use crate::listing::{ListPages, Refusal};
 
 /// A token the fake takes for mail, but without `Mail.Send`.
 pub const NO_SEND_TOKEN: &str = "fake-graph-token-no-send";
@@ -253,6 +256,8 @@ pub struct MailState {
     /// The next this many drafts from MIME are refused: 400 `ErrorInvalidRequest` (`write.rs`).
     pub refused_creates: usize,
     pub seen: Vec<Seen>,
+    /// The requests for a page of a folder's message list.
+    pub lists: ListPages<MailState>,
     rounds: Vec<Round>,
     /// Delta tokens: the folder, the version and the round's received edge.
     deltas: HashMap<String, (String, u64, Option<String>)>,
@@ -539,8 +544,22 @@ impl Respond for Responder {
             }
             return template;
         }
-        let (status, headers, mut body) =
-            answer(&mut state, request, &prefer, header("authorization"));
+        let path = request.url.path();
+        let lists = request.method.as_str() == "GET"
+            && path.contains("/mailFolders/")
+            && path.ends_with("/messages");
+        let refusal = if lists { state.lists.ask() } else { None };
+        let (status, headers, mut body) = match refusal.map(Refusal::status) {
+            Some(Some((status, wait))) => {
+                let wait = wait.map(|seconds| ("Retry-After", seconds.to_string()));
+                (status, wait.into_iter().collect(), json!({}))
+            }
+            Some(None) => return cut(ResponseTemplate::new(200)),
+            None => answer(&mut state, request, &prefer, header("authorization")),
+        };
+        if lists && let Some(change) = state.lists.change() {
+            change(&mut state);
+        }
         if !prefer.contains(r#"IdType="ImmutableId""#) {
             mutable_ids(&mut body);
         }
@@ -742,8 +761,19 @@ fn messages_with_id(state: &MailState, folder: &str, query: &HashMap<String, Str
         return error(404, "ErrorItemNotFound");
     };
     let folder = resolved.id.as_str();
-    if !query.contains_key("$filter") {
-        return message_list(state, folder, query);
+    match query.get("$filter") {
+        None => return message_list(state, folder, query, false),
+        Some(filter) if filter.starts_with("receivedDateTime ge ") => {
+            // Graph refuses an order whose property is not the first one of the filter.
+            let ordered = query
+                .get("$orderby")
+                .is_some_and(|o| o == "receivedDateTime");
+            return match filter.ends_with(" and isRead eq false") && ordered {
+                true => message_list(state, folder, query, true),
+                false => error(400, "InefficientFilter"),
+            };
+        }
+        Some(_) => {}
     }
     let Some(wanted) = query
         .get("$filter")
@@ -804,9 +834,14 @@ fn messages_with_id(state: &MailState, folder: &str, query: &HashMap<String, Str
 }
 
 /// A page of a folder's message list: live messages in `folder`, newest
-/// first when `$orderby=receivedDateTime desc`, from `$skip`, at most `$top` (10 when it is
+/// first when `$orderby=receivedDateTime desc` (oldest first without `desc`), from `$skip`, at most `$top` (10 when it is
 /// missing, capped by `max_page`); the next link carries the query with the next `$skip`.
-fn message_list(state: &MailState, folder: &str, query: &HashMap<String, String>) -> Reply {
+fn message_list(
+    state: &MailState,
+    folder: &str,
+    query: &HashMap<String, String>,
+    unread_only: bool,
+) -> Reply {
     let selects = |field: &str| {
         query
             .get("$select")
@@ -829,11 +864,13 @@ fn message_list(state: &MailState, folder: &str, query: &HashMap<String, String>
         .messages
         .values()
         .filter(|m| m.folder == folder && !m.deleted)
+        .filter(|m| !unread_only || m.json["isRead"] == false)
         .collect();
-    if query.get("$orderby").map(String::as_str) == Some("receivedDateTime desc") {
-        all.sort_by_key(|m| {
-            std::cmp::Reverse(m.json["receivedDateTime"].as_str().unwrap_or("").to_owned())
-        });
+    let received = |m: &FakeMessage| m.json["receivedDateTime"].as_str().unwrap_or("").to_owned();
+    match query.get("$orderby").map(String::as_str) {
+        Some("receivedDateTime desc") => all.sort_by_key(|m| std::cmp::Reverse(received(m))),
+        Some("receivedDateTime") => all.sort_by_key(|m| received(m)),
+        _ => {}
     }
     let keep_headers = selects("internetMessageHeaders");
     let value: Vec<Value> = all

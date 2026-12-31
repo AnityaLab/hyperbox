@@ -85,6 +85,12 @@ impl Recent {
         Arc::clone(&self.landed)
     }
 
+    /// The id before the moves of each copy that has one ([`Self::landed`]).
+    pub(crate) fn origins(&self) -> HashMap<&str, &str> {
+        let landed = self.landed.iter();
+        landed.map(|(old, new)| (&**new, &**old)).collect()
+    }
+
     pub(crate) fn is_alone(&self, remote_id: &str) -> bool {
         self.alone.contains(remote_id) && !self.copied.contains(remote_id)
     }
@@ -1297,7 +1303,7 @@ impl Source<'_> {
             if let Some(places) = twins.get_mut(identity) {
                 let one = places.len() == 1 && seen[identity] == 1;
                 if let Some(place) = places.pop() {
-                    copied.0.insert(uid, End::Done(Some(place).filter(|_| one)));
+                    copied.0.insert(uid, End::Done(one.then_some(place)));
                 }
             }
         }

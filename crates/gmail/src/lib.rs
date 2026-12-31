@@ -445,6 +445,14 @@ impl MailSource for GmailSource {
         Box::pin(sync::folder_page(&self.api, folder, from, limit))
     }
 
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(sync::folder_ids(&self.api, folder, unread_only))
+    }
+
     fn older<'a>(
         &'a self,
         from: Option<&'a SyncCursor>,

@@ -351,6 +351,18 @@ The queue can give many equal changes to a provider in one call. Before v26 each
 - **A failure ends with the first page that works**, not with the last job. It stays while the jobs of the same round fail, so the state does not go to and fro.
 - **The limiter** (`crates/net/src/limiter.rs`) has a lane for `Priority::Bulk`. When the sync and a large change both wait, the lane that spent fewer units goes first, so each one gets half of the rate. A lane that waits alone gets all of it. A large change leaves a quarter of the burst for the next request of the person.
 
+## Contract v27 (2026-12-31, owner-approved)
+A folder can have more emails than the app has. Before v27 the app could change only the emails that a sync brought.
+- **`MailSource::folder_ids(folder, unread_only)`** gives the ids of all emails of a folder on the server, or of its unread ones. An id is the one that a sync gives the email, and it is in the list once. It changes nothing on the server. The default is `Rejected`.
+- **The complete list or an error.** An error on any page is the error of the call, and there is no list. A folder that the server does not have is `NotFound`. An email that comes or goes during the call can be in the list or not. An email that is there the whole time is in the list.
+- The requests go in the lane of large jobs, so a click of the person goes first between two pages. The engine makes no other read of the account during the call, as for the other reads.
+
+How each source keeps an email from being missed when another one leaves between two pages:
+- **IMAP** has no pages: `UID SEARCH` names all emails in one answer. With `ESEARCH` (RFC 4731) the answer is a short set. The source checks the set against its count, and sends a plain search when they do not agree. When a search names fewer emails than the mailbox has, a `UID FETCH` of the UIDs completes it. An email with copies has the id from the state of the last sync, also when Hyperbox moved a copy after that sync. Before the first sync after a start the source has no state, so an email with a copy in another folder can have the id of the copy.
+- **Gmail API**: pages of 500. Google does not say what a page token points at. When the history id changed during a list of several pages, the source lists again, at most 3 times, and joins the lists. In a mailbox that changes during each of the 3 lists, an email could still be missed when a page token is a position; no report of this is known.
+- **JMAP**: pages of up to 5,000 that go on from the last id (`anchor`), not from a position. When that email left, the list starts again and keeps the ids so far.
+- **Microsoft Graph**: pages of 1,000 from the oldest email, with `$skip`. Each page starts with the last email of the page before. When another email is there, the list starts again and keeps the ids so far. A list that starts again 5 times is an error, also for JMAP.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.

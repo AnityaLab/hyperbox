@@ -386,6 +386,114 @@ pub(crate) async fn folder_page(
     })
 }
 
+/// How many times [`folder_ids`] starts again when the last Email of a page leaves the list.
+const STARTS: usize = 5;
+/// Ids in one page of [`folder_ids`]. A server that gives fewer says so or gives the total.
+const IDS: usize = 5000;
+
+/// The ids of all Emails in a mailbox, or of its unread ones. A page continues after the last id of
+/// the page before, so mail that comes or goes meanwhile moves no other Email between the pages.
+/// When that last Email itself left the list, the list starts again and the ids so far stay.
+pub(crate) async fn folder_ids(api: &Api, folder: &str, unread_only: bool) -> Result<Vec<String>> {
+    if !is_id(folder) {
+        return Err(Error::Invalid("not a JMAP mailbox id".into()));
+    }
+    let account = api.session_in(Lane::Bulk).await?.account.clone();
+    let mailbox = || Call {
+        name: "Mailbox/get",
+        args: json!({ "accountId": account, "ids": [folder], "properties": ["id"] }),
+    };
+    let mut filter = json!({ "inMailbox": folder });
+    if unread_only {
+        filter["notKeyword"] = json!("$seen");
+    }
+    let mut ids = HashSet::new();
+    let mut starts = 0;
+    let mut anchor: Option<String> = None;
+    let mut anchors = HashSet::new();
+    loop {
+        let mut args = json!({
+            "accountId": account,
+            "filter": filter,
+            "sort": [{ "property": "receivedAt", "isAscending": false }],
+            "collapseThreads": false,
+            "calculateTotal": true,
+            "limit": IDS,
+        });
+        let mut calls = Vec::new();
+        match &anchor {
+            Some(anchor) => {
+                args["anchor"] = json!(anchor);
+                args["anchorOffset"] = json!(1);
+            }
+            None => {
+                args["position"] = json!(0);
+                calls.push(mailbox());
+            }
+        }
+        calls.push(Call {
+            name: "Email/query",
+            args,
+        });
+        let answers = match api.call_in(&calls, Lane::Bulk).await {
+            Err(Error::CursorExpired(message)) => {
+                starts += 1;
+                if starts == STARTS {
+                    return Err(Error::Server {
+                        message,
+                        retry_after: None,
+                    });
+                }
+                anchor = None;
+                anchors.clear();
+                continue;
+            }
+            Err(Error::Rejected(refused)) if anchor.is_none() => {
+                exists(&api.call_in(&[mailbox()], Lane::Bulk).await?.remove(0))?;
+                return Err(Error::Rejected(refused));
+            }
+            answers => answers?,
+        };
+        if anchor.is_none() {
+            exists(&answers[0])?;
+        }
+        let answer = answers.last().ok_or_else(error::unreadable)?;
+        let page = answer.get("ids").and_then(Value::as_array);
+        let page = page.ok_or_else(error::unreadable)?;
+        let number = |key: &str| answer.get(key).and_then(Value::as_u64);
+        let last = page.last().map(id).transpose()?;
+        for value in page {
+            ids.insert(id(value)?);
+        }
+        let read_all = match (number("position"), number("total")) {
+            (Some(position), Some(total)) => position + page.len() as u64 >= total,
+            _ => false,
+        };
+        match last {
+            Some(last) if !read_all => {
+                if !anchors.insert(last.clone()) {
+                    return Err(error::unreadable());
+                }
+                anchor = Some(last);
+            }
+            // Without a total, an empty page is the end.
+            None if !read_all && number("total").is_some() => return Err(error::unreadable()),
+            _ => return Ok(ids.into_iter().collect()),
+        }
+    }
+}
+
+/// `NotFound` when `answer`, a `Mailbox/get` of one mailbox, does not have it.
+fn exists(answer: &Value) -> Result<()> {
+    let list = answer.get("list").and_then(Value::as_array);
+    match list.ok_or_else(error::unreadable)?.is_empty() {
+        true => Err(Error::NotFound(
+            "the JMAP server has no such mailbox".into(),
+        )),
+        false => Ok(()),
+    }
+}
+
 /// The current state of the Emails `ids` (`MailSource::recheck_members`): the flags and
 /// folders of each one the server has, `Deleted` for each one its own `notFound` names.
 pub(crate) async fn recheck(api: &Api, ids: &[String]) -> Result<Vec<Change>> {

@@ -70,6 +70,9 @@ pub struct Server {
     /// with `command` gets this answer. An answer that starts with `* BYE` closes the
     /// connection.
     pub failures: Vec<(String, usize, String)>,
+    /// `(command, change)`: another client's change right before the next command that starts
+    /// with `command`.
+    pub before: Option<(String, Change)>,
     /// Hold one matching command on its socket until the test releases the reply.
     pub pause: Option<(String, tokio::sync::oneshot::Receiver<()>)>,
     pub connections: usize,
@@ -86,6 +89,8 @@ pub struct Server {
     /// A SEARCH that finds nothing answers only its tagged OK, with no `* SEARCH` line
     /// (iCloud).
     pub search_omits_empty: bool,
+    /// The answer to a search with `RETURN`, after its tag and `UID`, in the place of the right one.
+    pub extended_answer: Option<String>,
     /// Uppercase search keys (e.g. `"OR"`, `"HEADER"`, `"UID"`, `"SINCE"`) that `UID SEARCH`
     /// refuses with `search_refusal`.
     pub reject_search_keys: Vec<String>,
@@ -142,6 +147,8 @@ pub struct Server {
     /// Mailboxes that SELECT opens only to read.
     pub read_only: Vec<String>,
 }
+
+type Change = Box<dyn FnOnce(&mut Server) + Send>;
 
 impl Server {
     pub fn mailbox(&mut self, path: &str) -> &mut Mailbox {
@@ -317,8 +324,10 @@ impl FakeImap {
             most_open: 0,
             sent: 0,
             pause: None,
+            before: None,
             offer_starttls: true,
             search_omits_empty: false,
+            extended_answer: None,
             reject_search_keys: Vec::new(),
             search_refusal: "BAD invalid command or parameters".into(),
             inject_after_starttls: None,
@@ -503,6 +512,10 @@ where
             let mut server = server.lock().unwrap();
             server.log.push(logged.clone());
             let upper = logged.to_uppercase();
+            let next = server.before.take_if(|(c, _)| upper.starts_with(&*c));
+            if let Some((_, change)) = next {
+                change(&mut server);
+            }
             let i = server
                 .failures
                 .iter()
@@ -861,7 +874,12 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
         _ if conn.selected.is_none() => out += &format!("{tag} BAD select a mailbox first\r\n"),
         "UID FETCH" => out += &fetch(server, conn, tag, rest),
         "UID SEARCH" => {
-            if uses_rejected_key(rest, &server.reject_search_keys) {
+            // RFC 4731: `RETURN (ALL COUNT)` before the keys.
+            let extended = word(rest, 0) == "RETURN";
+            let rest = if extended { &rest[2..] } else { rest };
+            if extended && !server.capabilities.iter().any(|c| c == "ESEARCH") {
+                out += &format!("{tag} BAD unknown search key\r\n");
+            } else if uses_rejected_key(rest, &server.reject_search_keys) {
                 out += &format!("{tag} {}\r\n", server.search_refusal);
             } else {
                 let path = conn.selected.clone().unwrap();
@@ -873,7 +891,14 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                     .filter(|m| search_all(rest, m, max))
                     .map(|m| m.uid.to_string())
                     .collect();
-                if !(uids.is_empty() && server.search_omits_empty) {
+                if extended {
+                    let mut found = format!("COUNT {}", uids.len());
+                    if !uids.is_empty() {
+                        found += &format!(" ALL {}", uids.join(","));
+                    }
+                    let found = server.extended_answer.as_ref().unwrap_or(&found);
+                    out += &format!("* ESEARCH (TAG \"{tag}\") UID {found}\r\n");
+                } else if !(uids.is_empty() && server.search_omits_empty) {
                     out += &format!("* SEARCH {}\r\n", uids.join(" "))
                         .replace("SEARCH \r\n", "SEARCH\r\n");
                 }

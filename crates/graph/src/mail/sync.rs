@@ -634,7 +634,7 @@ impl GraphMail {
         Err(self.folder_page_error(&answer).await)
     }
 
-    async fn folder_page_error(&self, answer: &hyperbox_net::Answer) -> error::Error {
+    pub(super) async fn folder_page_error(&self, answer: &hyperbox_net::Answer) -> error::Error {
         if answer.status == StatusCode::NOT_FOUND
             && !error::is_item_not_found(answer.status, &answer.body)
         {

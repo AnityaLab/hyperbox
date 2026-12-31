@@ -6,7 +6,7 @@
 //!   the client sends them to this server.
 //! - `POST /jmap/api/`: `Mailbox/query` (pages by `position` and `limit`, with
 //!   [`JmapState::query_state`]; a `role` filter) and `Mailbox/get` over
-//!   [`JmapState::mailboxes`]; `Email/get`, `Email/query` (newest first, `after`, `before` and `inMailbox`,
+//!   [`JmapState::mailboxes`]; `Email/get`, `Email/query` (newest first, `after`, `before`, `notKeyword` and `inMailbox`,
 //!   `position` or `anchor` paging, `calculateTotal`) and `Email/changes` over
 //!   [`JmapState::emails`] and its change log ([`FakeJmap::add_email`],
 //!   [`FakeJmap::update_email`], [`FakeJmap::destroy_email`]); `Email/set` updates of
@@ -43,6 +43,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::listing::ListPages;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
@@ -115,6 +116,10 @@ pub struct JmapState {
     /// The time before each API answer.
     pub delay: Duration,
     sets: usize,
+    /// The requests with an `Email/query`.
+    pub lists: ListPages<JmapState>,
+    /// An `Email/query` in a mailbox that is not there finds nothing. `false`: it is an error.
+    pub gone_is_empty: bool,
     /// The highest `limit` of an `Email/query`.
     pub max_query: Option<usize>,
     /// Raw messages by blob id.
@@ -277,6 +282,8 @@ impl FakeJmap {
             set_faults: HashMap::new(),
             delay: Duration::ZERO,
             sets: 0,
+            lists: ListPages::default(),
+            gone_is_empty: false,
             max_query: None,
             blobs: HashMap::new(),
             download_redirect: None,
@@ -497,6 +504,17 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
     if let Some(SetFault::Refused(fault)) = fault {
         return refused(&fault);
     }
+    let lists = calls.iter().any(|call| call[0] == "Email/query");
+    if lists && let Some(refusal) = state.lists.ask() {
+        return match refusal.status() {
+            Some((status, retry_after)) => refused(&Fault {
+                status,
+                retry_after,
+                body: json!({}),
+            }),
+            None => cut(ResponseTemplate::new(200)),
+        };
+    }
     if let Some(raw) = &state.raw_api {
         return ResponseTemplate::new(200).set_body_raw(raw.clone(), "application/json");
     }
@@ -540,11 +558,18 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
             "methodResponses": responses,
             "sessionState": session_state,
         }));
+    if lists && let Some(change) = state.lists.change() {
+        change(state);
+    }
     match fault {
-        // Not the length of the body: hyper panics (in a debug build) and the connection ends.
-        Some(SetFault::Cut) => answer.insert_header("content-length", "1000000"),
+        Some(SetFault::Cut) => cut(answer),
         _ => answer,
     }
+}
+
+/// Not the length of the body: hyper panics (in a debug build) and the connection ends.
+pub(crate) fn cut(answer: ResponseTemplate) -> ResponseTemplate {
+    answer.insert_header("content-length", "1000000")
 }
 
 /// `args` with each result reference (`"#ids": {resultOf, name, path}`, RFC 8620 §3.7)
@@ -692,6 +717,11 @@ fn method(
                 time(&args["filter"]["before"]),
             );
             let mailbox = args["filter"]["inMailbox"].as_str();
+            let without = args["filter"]["notKeyword"].as_str();
+            let known = |id: &str| state.mailboxes.iter().any(|m| m["id"] == id);
+            if !state.gone_is_empty && mailbox.is_some_and(|id| !known(id)) {
+                return Err("invalidArguments".into());
+            }
             let mut found: Vec<&Value> = state
                 .emails
                 .iter()
@@ -700,6 +730,7 @@ fn method(
                     after.is_none_or(|a| at >= a)
                         && before.is_none_or(|b| at < b)
                         && mailbox.is_none_or(|m| e["mailboxIds"][m] == true)
+                        && without.is_none_or(|k| e["keywords"][k] != true)
                 })
                 .collect();
             // Newest first; the later added first among equal times.

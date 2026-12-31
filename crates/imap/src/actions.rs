@@ -397,6 +397,15 @@ pub(crate) async fn open_mailbox(
     uidvalidity: u32,
     write: bool,
 ) -> Result<Mailbox> {
+    let mailbox = open_path(session, path, write).await?;
+    if mailbox.uidvalidity != uidvalidity {
+        return Err(not_found());
+    }
+    Ok(mailbox)
+}
+
+/// Opens a mailbox by its path. `NotFound` when the server does not have it any more.
+pub(crate) async fn open_path(session: &mut Session, path: &str, write: bool) -> Result<Mailbox> {
     let opened = if write {
         session.select(path).await
     } else {
@@ -404,9 +413,9 @@ pub(crate) async fn open_mailbox(
     };
     // An answer too large is the server's fault.
     // A mailbox that is there and does not open says nothing about its message.
-    let mailbox = match opened {
+    match opened {
         Err(Error::Rejected(refused)) if session.usable() => {
-            return Err(if is_gone(session, path, &refused).await? {
+            Err(if is_gone(session, path, &refused).await? {
                 not_found()
             } else if write {
                 Error::Server {
@@ -415,14 +424,10 @@ pub(crate) async fn open_mailbox(
                 }
             } else {
                 Error::Rejected(refused)
-            });
+            })
         }
-        other => other?,
-    };
-    if mailbox.uidvalidity != uidvalidity {
-        return Err(not_found());
+        other => other,
     }
-    Ok(mailbox)
 }
 
 /// Whether the mailbox that the server did not open is gone. Only NONEXISTENT (RFC 5530) or a
