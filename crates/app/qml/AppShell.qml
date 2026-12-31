@@ -672,6 +672,8 @@ AppFrame {
     SendToast {
         id: toast
         parent: inverse ? T.Overlay.overlay : root.readerArea
+        // Above the selection bar, which has the same place (ActionBar README "Toast").
+        y: (parent ? parent.height : 0) - height - Theme.space6 - (!inverse && actionBar.visible ? actionBar.height + Theme.space2 : 0)
     }
     // The sends' motion over the window: the composer's fold into the pill and back, the
     // countdown, and the path of each send to its card or its pill.

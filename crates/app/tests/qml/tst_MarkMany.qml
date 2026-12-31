@@ -74,6 +74,7 @@ Item {
             { what: "three threads are checked", until: () => test.choosing(3), then: () => test.press("mark-unread") },
             { what: "all three are unread", until: () => test.said("Marked 3 threads as unread") && test.are("unread", true), then: () => {
                 test.check(test.choosing(3), "they stay checked")
+                test.check(shell.toast.y + shell.toast.height < shell.actionBar.y, "the toast is above the bar")
                 test.key(Qt.Key_S)
             } },
             { what: "all three have a star", until: () => test.said("Starred 3 threads") && test.are("starred", true), then: () => test.pressZ() },
