@@ -68,10 +68,12 @@ pub struct Script {
     /// changes it.
     pub server: BTreeMap<String, Remote>,
     pub ids: Ids,
-    /// The server has labels (Gmail): a delete takes the whole Message, with its other labels, and
-    /// the trash keeps them, except the Inbox. A label does not list what is in the trash or Spam.
+    /// The server has labels (Gmail): a delete takes the whole Message, with its other labels.
     /// Else (IMAP, JMAP) a copy in another Folder stays.
     pub labels: bool,
+    /// A Message in the trash keeps its labels, except the Inbox, as on Gmail. A label does not
+    /// list what is in the trash or Spam.
+    pub trash_keeps_labels: bool,
     /// `connect` says the server can only diff (`DeltaKind::FullDiff`); else it has a history.
     pub full_diff: bool,
     /// Moves that gave a Message a new id: (old, new).
@@ -97,8 +99,8 @@ pub struct Script {
     pub folders: Vec<RemoteFolder>,
     /// Answers to `sync`, in order. When none is left: no changes, the same cursor.
     pub pages: VecDeque<Result<Changes>>,
-    /// The next `sync` answers with the Messages for which this is true, as the server has them
-    /// when it answers.
+    /// The next `sync` answers with its moves and the Messages for which this is true, as the
+    /// server has them when it answers.
     pub sync_now: Option<fn(&Remote) -> bool>,
     /// While set, every call fails with this error (offline, sign-in expired).
     pub down: Option<Error>,
@@ -444,7 +446,7 @@ impl Script {
                     .iter()
                     .find(|f| f.role == Some(FolderRole::Trash));
                 let trash = trash.map(|f| f.remote_id.clone());
-                if self.labels {
+                if self.trash_keeps_labels {
                     m.folders
                         .retain(|f| f != "INBOX" && Some(f) != trash.as_ref());
                 } else {
@@ -596,8 +598,11 @@ impl MailSource for Fake {
                 return Ok(s.by_cursor.remove(i).1);
             }
             if let Some(wanted) = s.sync_now.take() {
+                let moved = s.rename_changes();
+                let messages = s.messages(wanted).into_iter();
+                let others = messages.filter(|m| !moved.contains(m));
                 return Ok(Changes {
-                    changes: s.messages(wanted),
+                    changes: moved.iter().cloned().chain(others).collect(),
                     cursor: since.cloned().unwrap_or(SyncCursor("now".into())),
                     more: false,
                     unopened: Vec::new(),
@@ -814,7 +819,8 @@ impl MailSource for Fake {
                 if let Some(error) = s.list_errors.pop_front() {
                     return Err(error);
                 }
-                let hidden = |m: &Remote| s.labels && !s.is_bin(folder) && s.is_deleted(m);
+                let hidden =
+                    |m: &Remote| s.trash_keeps_labels && !s.is_bin(folder) && s.is_deleted(m);
                 let stars = s
                     .folders
                     .iter()

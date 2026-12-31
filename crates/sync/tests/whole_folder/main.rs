@@ -149,6 +149,7 @@ impl World {
             let mut s = fake.script();
             s.groups = true;
             s.labels = kind == Kind::Gmail;
+            s.trash_keeps_labels = s.labels;
             if kind == Kind::Imap {
                 s.ids = Ids::Copyuid;
             }
@@ -179,6 +180,14 @@ impl World {
     /// The process ends now: what is in the files at this moment is all that is left.
     async fn kill(&mut self) {
         let dir = tempfile::tempdir().unwrap();
+        // No write is in progress in a copy. The queue first: the store then has at most the write
+        // that comes after the last one of the queue, as in a real stop.
+        let locks = ["queue.sqlite3", "mail.sqlite3"].map(|name| {
+            let file = rusqlite::Connection::open(self.dir.path().join(name)).unwrap();
+            file.busy_timeout(Duration::from_secs(10)).unwrap();
+            file.execute_batch("BEGIN IMMEDIATE").unwrap();
+            file
+        });
         for file in std::fs::read_dir(self.dir.path()).unwrap() {
             let file = file.unwrap();
             // SQLite makes the shared memory again from the log.
@@ -186,6 +195,7 @@ impl World {
                 std::fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
             }
         }
+        drop(locks);
         self.engine.shutdown().await;
         self.engine = open_store(&dir).await.unwrap();
         self.dir = dir;

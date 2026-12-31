@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::delta::{self, Places};
 use crate::finished;
 use crate::jobs::{self, Job, Marker, Queued, Target};
+use crate::local::Mailbox;
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -927,7 +928,7 @@ impl Settling<'_> {
     fn places(&mut self) -> Result<&Places> {
         let places = match self.places.take() {
             Some(places) => places,
-            None => Places::new(&self.store.folders(self.account)?),
+            None => Mailbox::of(self.store, self.account)?.places(),
         };
         Ok(self.places.insert(places))
     }

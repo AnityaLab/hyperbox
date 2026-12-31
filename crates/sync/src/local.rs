@@ -13,7 +13,7 @@ use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 
 use crate::db::State;
-use crate::delta;
+use crate::delta::{self, Places};
 use crate::edits::{Intent, Projection};
 
 pub fn set_flags(s: &mut State, id: MessageId, changes: FlagChanges) -> Result<Changed> {
@@ -801,6 +801,10 @@ impl Mailbox {
             account: account(store, id)?,
             folders: store.folders(id)?,
         })
+    }
+
+    pub fn places(&self) -> Places {
+        Places::new(&self.folders, self.account.semantics.no_folder)
     }
 
     pub fn role(&self, role: FolderRole) -> Option<&Folder> {

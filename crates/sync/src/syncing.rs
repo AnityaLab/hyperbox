@@ -20,6 +20,7 @@ use crate::departed;
 use crate::finished::{self, Asked};
 use crate::jobs::Marker;
 use crate::leftovers;
+use crate::local::Mailbox;
 use crate::outcomes::Landed;
 use crate::queue::Older;
 
@@ -1085,7 +1086,8 @@ fn save(
     };
     let rechecks = s.queue.rechecks_of(account, &remotes)?;
     let mut observed = Vec::new();
-    let folder_list = s.store.folders(account)?;
+    let mailbox = Mailbox::of(s.store.as_ref(), account)?;
+    let folder_list = &mailbox.folders;
     let inbox = folder_list
         .iter()
         .find(|f| f.role == Some(FolderRole::Inbox))
@@ -1101,7 +1103,7 @@ fn save(
     // Only an Account that sent Messages in the last day looks for their copies.
     let sought = s.queue.outcomes.looks_for(account);
     let mut landed: Vec<MessageId> = Vec::new();
-    let places = delta::Places::new(&folder_list);
+    let places = mailbox.places();
     let on_top =
         |remote_id: &str| -> &[Action] { pending.get(remote_id).map_or(&[], Vec::as_slice) };
     // What a change that the server has, or perhaps has, covers: it can be a newer change of
@@ -1527,7 +1529,7 @@ fn decide_held(
     let run: HashSet<i64> = markers.iter().map(|m| m.id).collect();
     let mut markers = s.queue.markers(account)?;
     markers.retain(|m| run.contains(&m.id));
-    let places = delta::Places::new(&s.store.folders(account)?);
+    let places = Mailbox::of(s.store.as_ref(), account)?.places();
     let alike = s.queue.alike(account, &markers)?;
     // The changes of an earlier marker with the same Message-ID are not for these.
     let taken: HashSet<&str> = markers

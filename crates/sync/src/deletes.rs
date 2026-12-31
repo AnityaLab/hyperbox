@@ -26,6 +26,7 @@ use crate::delta::{self, Places};
 use crate::edits::{self, AfterMove, Intent, Journal, Resolution};
 use crate::finished;
 use crate::jobs::{self, Job, Marker, Queued, Target};
+use crate::local::Mailbox;
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -74,9 +75,10 @@ struct Facts {
 
 impl Facts {
     fn of(store: &dyn Store, account: AccountId) -> Result<Self> {
+        let mailbox = Mailbox::of(store, account)?;
         Ok(Self {
-            places: Places::new(&store.folders(account)?),
-            labels: crate::local::account(store, account)?.semantics.no_folder,
+            places: mailbox.places(),
+            labels: mailbox.account.semantics.no_folder,
             copies: edits::keeps_copies(store, account)?,
         })
     }

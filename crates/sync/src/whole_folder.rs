@@ -301,7 +301,15 @@ impl Rules {
 
     /// The Message is in the Folder, as the person sees it now.
     fn takes(&self, m: &MessageMeta) -> bool {
-        m.folders.contains(&self.from.id) && !(self.unread_only && m.flags.seen)
+        self.lists(&m.folders) && !(self.unread_only && m.flags.seen)
+    }
+
+    /// Whether the Folder shows a Message that is in these Folders: a label of Gmail leaves out
+    /// what is in the trash and Spam.
+    fn lists(&self, folders: &[FolderId]) -> bool {
+        let hides = self.mailbox.account.semantics.no_folder && !local::holds_deleted(&self.from);
+        let bins = || (self.mailbox.folders.iter()).filter(|f| local::holds_deleted(f));
+        folders.contains(&self.from.id) && !(hides && bins().any(|bin| folders.contains(&bin.id)))
     }
 
     /// How to undo it; `None` for a permanent delete.
@@ -572,7 +580,7 @@ impl Worker {
             plan.push(step?);
         }
 
-        let places = Arc::new(Places::new(&mailbox.folders));
+        let places = Arc::new(mailbox.places());
         let mut ended = Vec::new();
         for part in others.chunks(IDS) {
             let (part, places) = (part.to_vec(), Arc::clone(&places));
@@ -714,7 +722,7 @@ impl Worker {
         f: impl Fn(&MessageMeta, Vec<FolderId>) -> Option<T> + Send + Sync + 'static,
     ) -> Result<Vec<T>> {
         let account = self.account;
-        let places = Places::new(&rules.mailbox.folders);
+        let places = rules.mailbox.places();
         let shared = Arc::new((facts, rules, places, f));
         let mut made = Vec::new();
         for part in ids.chunks(IDS) {
@@ -746,43 +754,64 @@ impl Worker {
     /// of the server does not have them yet. With their Folders on the server.
     async fn waiting(
         &self,
-        rules: &Rules,
+        rules: &Arc<Rules>,
         only_unread: bool,
     ) -> Result<HashMap<String, Vec<FolderId>>> {
         let account = self.account;
-        let places = Arc::new(Places::new(&rules.mailbox.folders));
+        let places = Arc::new(rules.mailbox.places());
+        let semantics = &rules.mailbox.account.semantics;
+        let many = semantics.many_folders || semantics.no_folder;
         let mut found = HashMap::new();
-        let mut last = String::new();
+        // Unread by a change in another Folder. This one can have them too.
+        let mut unsure = Vec::new();
+        let mut last = None;
         loop {
-            let (from, places, after) = (rules.from.id, Arc::clone(&places), last);
+            let (rules, places, after) = (Arc::clone(rules), Arc::clone(&places), last);
             let read = move |s: &mut State| {
-                let mut bases = s.queue.bases_after(account, &after, IDS)?;
+                let bases = s
+                    .queue
+                    .bases_after(account, after.as_deref().unwrap_or(""), IDS)?;
                 let next = (bases.len() == IDS)
-                    .then(|| bases.last().map(|(id, _)| id.clone()))
+                    .then(|| bases.last().map(|(id, ..)| id.clone()))
                     .flatten();
-                let ids: Vec<&str> = bases.iter().map(|(id, _)| id.as_str()).collect();
+                let ids: Vec<&str> = bases.iter().map(|(id, ..)| id.as_str()).collect();
                 let pending = s.queue.pending_actions(account, &ids)?;
-                bases.retain(|(id, folders)| {
-                    let Some(jobs) = pending.get(id).filter(|jobs| !deletes(jobs)) else {
-                        return false;
+                let (mut there, mut unsure) = (Vec::new(), Vec::new());
+                for (id, folders, whole) in bases {
+                    let Some(jobs) = pending.get(&id).filter(|jobs| !deletes(jobs)) else {
+                        continue;
                     };
                     let seen = Flags {
                         seen: true,
                         ..Flags::default()
                     };
                     let unread = only_unread && !delta::flags_after(seen, jobs).seen;
-                    (unread || !folders.contains(&from))
-                        && delta::folders_after(folders.clone(), jobs, &places).contains(&from)
-                });
-                Ok((bases, next))
+                    if rules.lists(&delta::folders_after(folders.clone(), jobs, &places)) {
+                        if unread || !rules.lists(&folders) {
+                            there.push((id, folders));
+                        }
+                    } else if unread && many && !whole {
+                        unsure.push((id, folders));
+                    }
+                }
+                Ok((there, unsure, next))
             };
-            let (part, next) = self.db.call(read).await?;
-            found.extend(part);
-            match next {
-                Some(next) => last = next,
-                None => return Ok(found),
+            let (there, others, next) = self.db.call(read).await?;
+            found.extend(there);
+            unsure.extend(others);
+            last = next;
+            if last.is_none() {
+                break;
             }
         }
+        if !unsure.is_empty() {
+            let all: HashSet<String> = self.list(&rules.from, false).await?.into_iter().collect();
+            for (id, mut folders) in unsure.into_iter().filter(|(id, _)| all.contains(id)) {
+                folders.push(rules.from.id);
+                found.insert(id, folders);
+            }
+        }
+        Ok(found)
     }
 
     /// Asks the server for what the list of the Folder does not say. Only the requests that this
@@ -799,23 +828,24 @@ impl Worker {
             ..Facts::default()
         };
         // Where the server has the waiting ones now.
-        let sources: HashSet<FolderId> = (waiting.values())
-            .filter_map(|folders| folders.first().copied())
-            .filter(|f| *f != rules.from.id)
-            .collect();
-        let sources = rules
-            .mailbox
-            .folders
-            .iter()
-            .filter(|f| sources.contains(&f.id));
-        let sources: Vec<&Folder> = sources.collect();
+        let mut sources: Vec<&Folder> = Vec::new();
+        for folders in waiting.values() {
+            let on = || (rules.mailbox.folders.iter()).filter(|f| folders.contains(&f.id));
+            let source = on().find(|f| local::holds_deleted(f)).or(on().next());
+            let new = |f: &&Folder| f.id != rules.from.id && !sources.iter().any(|s| s.id == f.id);
+            sources.extend(source.filter(new));
+        }
         facts.waiting = waiting;
         let semantics = &rules.mailbox.account.semantics;
         let inbox = rules.mailbox.role(FolderRole::Inbox);
         // Gmail's list of a label leaves out what is in the trash and Spam.
-        let hidden = semantics.no_folder && local::holds_deleted(&rules.from);
+        let mut read = [&rules.from].into_iter().chain(sources.iter().copied());
+        let hidden = semantics.no_folder && read.any(local::holds_deleted);
         let mut others: Vec<&Folder> = Vec::new();
         match &rules.act {
+            Act::Move { .. } | Act::Archive { .. } | Act::Trash if hidden => {
+                facts.states = Some(self.states(rules, &sources).await?);
+            }
             Act::Flags(changes) => {
                 if changes.seen == Some(false) {
                     let unread = self.list(&rules.from, true).await?;
@@ -832,7 +862,7 @@ impl Worker {
                     }
                 }
             }
-            Act::Move { alone, .. } if *alone || hidden => {
+            Act::Move { alone: true, .. } => {
                 facts.states = Some(self.states(rules, &sources).await?);
             }
             Act::Trash if rules.mailbox.keeps_folders() => {
@@ -866,7 +896,7 @@ impl Worker {
         sources: &[&Folder],
     ) -> Result<HashMap<String, (Flags, Vec<FolderId>)>> {
         let account = self.account;
-        let places = Places::new(&rules.mailbox.folders);
+        let places = rules.mailbox.places();
         let mut identity: Option<SyncCursor> = self.db.read(move |s| s.cursor(account)).await?;
         let mut states = HashMap::new();
         for folder in [&rules.from].into_iter().chain(sources.iter().copied()) {
@@ -1116,29 +1146,30 @@ pub(crate) fn rename(conn: &Connection, account: AccountId, old: &str, new: &str
 }
 
 impl Queue {
-    /// The next Messages with waiting changes and their known Folders on the server, by id.
+    /// The next Messages with waiting changes, by id, and their known Folders on the server.
+    /// `true`: these are all of them.
     fn bases_after(
         &self,
         account: AccountId,
         after: &str,
         limit: usize,
-    ) -> Result<Vec<(String, Vec<FolderId>)>> {
-        let rows: Vec<(String, Option<String>)> = self
+    ) -> Result<Vec<(String, Vec<FolderId>, bool)>> {
+        let rows: Vec<(String, Option<String>, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT remote_id, folders FROM action_bases
+                "SELECT remote_id, folders, flags IS NOT NULL FROM action_bases
                  WHERE account = ? AND remote_id > ? ORDER BY remote_id LIMIT ?",
             )
             .db()?
             .query_map(params![account.0, after, limit as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()?;
         let known = |folders: Option<String>| folders.map_or(Ok(Vec::new()), |f| parse(&f));
         rows.into_iter()
-            .map(|(id, folders)| Ok((id, known(folders)?)))
+            .map(|(id, folders, whole)| Ok((id, known(folders)?, whole)))
             .collect()
     }
 

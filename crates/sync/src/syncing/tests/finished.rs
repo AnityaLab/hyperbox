@@ -91,7 +91,7 @@ impl World {
         let projection = match action {
             Action::SetFlags { .. } => Projection::Flags(delta::flags_after(meta.flags, one)),
             _ => {
-                let places = delta::Places::new(&store.folders(self.account).unwrap());
+                let places = delta::Places::new(&store.folders(self.account).unwrap(), false);
                 let on = delta::folders_after(meta.folders.clone(), one, &places);
                 Projection::Folders(on)
             }
