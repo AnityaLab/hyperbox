@@ -25,7 +25,7 @@ const JSON_LIMIT: usize = 32 << 20;
 /// messages in base64url JSON).
 const RAW_LIMIT: usize = 80 << 20;
 /// The query of a `messages.get` that answers with the labels and no part of the mail.
-const LABELS_ONLY: &[(&str, &str)] = &[("format", "minimal")];
+pub(crate) const LABELS_ONLY: &[(&str, &str)] = &[("format", "minimal")];
 
 /// The builder of every client in this crate.
 #[cfg(not(test))]
@@ -167,9 +167,24 @@ impl Api {
     }
 
     /// `POST users/me/<path>` with no body; the answer is not read.
-    pub async fn post_empty(&self, path: &[&str]) -> Result<()> {
+    pub async fn post_empty(&self, lane: Lane, path: &[&str]) -> Result<()> {
         let req = self.request(Method::POST, path).header(CONTENT_LENGTH, 0);
-        let cost = Cost::new(quota::cost(&Method::POST, path, &[]), Lane::Now);
+        self.post_request(lane, path, req).await
+    }
+
+    /// `POST users/me/<path>` with a JSON body; the answer is not read.
+    pub async fn post_unread(
+        &self,
+        lane: Lane,
+        path: &[&str],
+        body: &impl Serialize,
+    ) -> Result<()> {
+        let req = self.request(Method::POST, path).json(body);
+        self.post_request(lane, path, req).await
+    }
+
+    async fn post_request(&self, lane: Lane, path: &[&str], req: RequestBuilder) -> Result<()> {
+        let cost = Cost::new(quota::cost(&Method::POST, path, &[]), lane);
         self.send(req, cost, RequestKind::Normal, false, None)
             .await
             .map(drop)
@@ -409,7 +424,7 @@ impl Api {
 }
 
 /// The quota units of a request, and its lane. User actions (modify, trash, send, insert) go
-/// in [`Lane::Now`]: a person waits for them too.
+/// in [`Lane::Now`]: a person waits for them too. A change of many Messages goes in [`Lane::Sync`].
 #[derive(Clone, Copy)]
 struct Cost {
     units: u32,

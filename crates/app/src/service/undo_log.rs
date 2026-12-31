@@ -61,7 +61,10 @@ mod tests {
     use hyperbox_conformance::mail::*;
     use hyperbox_core::contract::Error;
     use hyperbox_core::contract::model::{Flags, FolderId, ThreadId};
+    use hyperbox_core::contract::session::Session;
     use hyperbox_core::contract::source::Change;
+    use hyperbox_core::contract::store::Store;
+    use hyperbox_sync::DEFAULT_POLL;
 
     use super::*;
 
@@ -130,6 +133,71 @@ mod tests {
         moved(&t, &log, &threads, travel).await;
         log.undo(&t.engine, first).await.unwrap();
         assert_eq!(inside(&t, &threads, travel).await, 3);
+    }
+
+    /// A Thread of three Messages, in the Inbox, in Travel and in Sent, on each of three accounts.
+    async fn three_accounts() -> (Setup, Vec<ThreadId>) {
+        let (t, _) = inbox(0).await;
+        let mut threads = Vec::new();
+        for account in [gmail_account(), imap_account(), outlook_account()] {
+            let fake = Fake::new(imap_folders());
+            let mail = [(1, "INBOX"), (2, "Travel"), (3, "Sent")];
+            let mail = mail.map(|(n, folder)| new(n, &[folder], Flags::default(), Some("t")));
+            fake.page(mail.to_vec(), "c1", false);
+            let id = t.engine.add_account(account).await.unwrap();
+            t.engine
+                .start(id, Session::single(fake), DEFAULT_POLL)
+                .unwrap();
+            run_for(1).await;
+            let find = move |s: &dyn Store| s.threads_for_remote(id, &["m1".to_string()]);
+            threads.extend(t.engine.read(find).await.unwrap());
+        }
+        (t, threads)
+    }
+
+    fn sorted(mut folders: Vec<FolderId>) -> Vec<FolderId> {
+        folders.sort();
+        folders
+    }
+
+    /// The selection of the Unified Inbox: an archive and a delete, each with one number, on the
+    /// threads of three accounts.
+    #[tokio::test(start_paused = true)]
+    async fn one_undo_for_the_threads_of_three_accounts() {
+        let (t, threads) = three_accounts().await;
+        let folders = async || {
+            let mut all = Vec::new();
+            for &thread in &threads {
+                let read = move |s: &dyn Store| s.thread(thread);
+                let messages = t.engine.read(read).await.unwrap().into_iter();
+                all.push(messages.map(|(m, _)| sorted(m.folders)).collect::<Vec<_>>());
+            }
+            all
+        };
+        let log = UndoLog::default();
+        let before = folders().await;
+
+        let archived = commands::archive_threads(&t.engine, threads.clone()).await;
+        assert!(archived.error.is_none(), "{:?}", archived.error);
+        assert_eq!(archived.threads, threads);
+        let archive = log.keep(archived.undo);
+        let in_archive = folders().await;
+        let trashed = commands::trash_threads(&t.engine, threads.clone()).await;
+        assert_eq!(trashed.threads, threads);
+        let trash = log.keep(trashed.undo);
+        for (thread, archived) in in_archive.iter().zip(&before) {
+            assert_ne!(thread, archived);
+        }
+
+        log.undo(&t.engine, trash).await.unwrap();
+        assert_eq!(folders().await, in_archive);
+        log.undo(&t.engine, archive).await.unwrap();
+        assert_eq!(folders().await, before);
+
+        // A second Undo leaves what the person did since.
+        commands::archive_threads(&t.engine, threads.clone()).await;
+        log.undo(&t.engine, archive).await.unwrap();
+        assert_eq!(folders().await, in_archive);
     }
 
     #[tokio::test(start_paused = true)]

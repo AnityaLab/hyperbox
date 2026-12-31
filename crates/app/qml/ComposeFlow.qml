@@ -1901,12 +1901,13 @@ Item {
     // One toast at a time in each slot: a new one takes the place of the last, except that a
     // confirmation waits while an error shows. `undo`: Z runs `action("shortcut")`; the toast's
     // button runs it with no argument. `tone: "error"`: an action
-    // that did not happen. `slot`: the app's toast (the flow) or a compose window's (slotOf).
+    // that did not happen. `replaces`: a later action worked, so its toast takes the place of an
+    // error and of what waits behind it. `slot`: the app's toast (the flow) or a compose window's (slotOf).
     // `pill`: the toast is the pill of the send with that key; `quiet`: it opens with no motion of
     // its own (the stage carries it in).
     function showToast(options, action, slot = flow) {
         const toast = slot.toast
-        if (toast.visible && (slot.toastClosing || (options.tone !== "error" && toast.error))) {
+        if (toast.visible && (slot.toastClosing || (options.tone !== "error" && toast.error && !options.replaces))) {
             slot.waitingToast = { options: options, action: action }
             return
         }
@@ -1915,6 +1916,7 @@ Item {
         const pill = options.pill !== undefined ? sends.recordFor(options.pill) : null
         if (options.pill !== undefined && !(pill && ["pending", "sending", "queued", "failed", "delivered"].includes(sends.target(pill))))
             return
+        if (options.replaces) slot.waitingToast = null
         slot.pillCovered = slot.pillCovered || (toast.visible && slot.pillShown && !pill)
         slot.pillShown = !!pill
         toastLeaves(slot)

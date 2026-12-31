@@ -108,12 +108,7 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "unarchiveThread"]
         fn unarchive_thread(self: &MailService, thread: f64);
-        /// Undo of the thread's last delete: each Message goes back to its own folders. A refusal
-        /// is a notice.
-        #[qinvokable]
-        #[cxx_name = "undoTrash"]
-        fn undo_trash(self: &MailService, thread: f64);
-        /// Undo of the action with this number (`threadsMoved`, `threadsMarked`), once: every Thread it changed. A
+        /// Undo of the action with this number (`threadsLeft`, `threadsMoved`, `threadsMarked`), once: every Thread it changed. A
         /// refusal is one notice, and the other Threads still come back.
         #[qinvokable]
         #[cxx_name = "undoAction"]
@@ -816,12 +811,6 @@ impl qobject::MailService {
     fn unarchive_thread(&self, thread: f64) {
         self.run(thread, |s, id| async move {
             commands::unarchive(&s.engine, id).await.map(drop)
-        });
-    }
-
-    fn undo_trash(&self, thread: f64) {
-        self.run(thread, |s, id| async move {
-            s.trashed.undo(&s.engine, id).await
         });
     }
 
