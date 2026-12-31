@@ -25,8 +25,10 @@ T.Pane {
     property var accounts: []
     // The selected mailbox: the account (-1 for all accounts), the key (`inbox`, `starred`, `sent`,
     // `drafts`, `outbox`, `scheduled`, `archive`, `spam`, `trash`), or a folder's id (-1 for a mailbox).
-    // The account is also the account choice that the rail shows.
     property real selectedAccount: -1
+    // The account choice that the rail shows, and with it the panel's title and rows. A folder of
+    // an account can be open while this is all accounts.
+    property real scopeAccount: selectedAccount
     property string selectedKey: "inbox"
     property real selectedFolder: -1
     // The numbers count unread threads, not new mail (Settings › Appearance › Sidebar counts).
@@ -45,7 +47,7 @@ T.Pane {
     readonly property int islandGap: island ? 6 : 0
 
     // The account the panel shows, or null for all accounts.
-    readonly property var account: single ? accounts[0] : accounts.find(a => a.id === selectedAccount) ?? null
+    readonly property var account: single ? accounts[0] : accounts.find(a => a.id === scopeAccount) ?? null
     // Kept for the shell's menu check: the folders are in the panel now, with no menu.
     readonly property bool folderMenuOpen: false
 
@@ -335,7 +337,7 @@ T.Pane {
                     count: root.outbox.count
                     countDanger: root.outbox.failed
                     current: root.selectedKey === "outbox"
-                    onClicked: root.mailboxActivated(root.selectedAccount, "outbox", null)
+                    onClicked: root.mailboxActivated(root.scopeAccount, "outbox", null)
                 }
                 Entry {
                     visible: root.account !== null && (root.outbox.scheduled ?? 0) > 0
@@ -343,7 +345,7 @@ T.Pane {
                     text: qsTr("Scheduled")
                     count: root.outbox.scheduled ?? 0
                     current: root.selectedKey === "scheduled"
-                    onClicked: root.mailboxActivated(root.selectedAccount, "scheduled", null)
+                    onClicked: root.mailboxActivated(root.scopeAccount, "scheduled", null)
                 }
 
                 // All accounts: each account's folders in a group that opens and closes (S11).

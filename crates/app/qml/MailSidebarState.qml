@@ -3,8 +3,8 @@ import QtQuick
 import Hyperbox
 
 // The sidebar's accounts and counts: each account's entry with its open state, its health and its
-// new mail, and the marks of the mail the person already looked at (notifications.md C2). AppShell
-// makes one and keeps its inputs.
+// new mail, the folders that are open in each account, and the marks of the mail the person already
+// looked at (notifications.md C2). AppShell makes one and keeps its inputs.
 QtObject {
     id: sidebarState
 
@@ -17,12 +17,70 @@ QtObject {
     // Not read-only for tst_SameNameFolders.qml: every folder of the demo has its own name.
     property var nav: JSON.parse(boxes.json)
     // Mail that comes while you look at its Inbox is not new (C2).
-    onNavChanged: markNow(lookedAt.filter(id => nav.accounts.find(a => a.id === id)?.new > 0))
+    onNavChanged: {
+        markNow(lookedAt.filter(id => nav.accounts.find(a => a.id === id)?.new > 0))
+        forgetGone()
+    }
     // Each account's sidebar entry with its open state, its health (S6) and its new mail. An Inbox
     // on screen shows no new mail (notifications.md C2).
     property var openAccounts: ({})
     readonly property var sidebarAccounts: nav.accounts.map(a => Object.assign({}, a, mailStatus.health(a), {
         open: openAccounts[a.id] === true, new: lookedAt.includes(a.id) ? 0 : a.new ?? 0 }))
+
+    // The folders that are open: { account id: { a row's key: true } }, where the key of a row is
+    // its folder's id or its mailbox's key (`rowKey`). Kept between runs in the settings file, with
+    // the account's address as the marks are, because it is a choice of this computer's window. An
+    // account without a choice shows what is inside its Inbox. Apart from `sidebarAccounts`, so a
+    // folder that opens makes no account entry again.
+    readonly property var openFolders: {
+        const saved = JSON.parse(branches.open)
+        const open = {}
+        for (const [id, mark] of JSON.parse(accountMarks)) {
+            open[id] = {}
+            for (const key of saved[mark] ?? ["inbox"]) open[id][key] = true
+        }
+        return open
+    }
+    // Text, so a new count in `nav` does not make `openFolders` again.
+    readonly property string accountMarks: JSON.stringify(nav.accounts.map(a => [a.id, markKey(a)]))
+    function rowKey(row) { return row.folder !== "" ? String(row.id) : row.key }
+    // Opens or closes the rows with these keys.
+    function setBranches(account, keys, open) {
+        const entry = nav.accounts.find(a => a.id === account)
+        if (!entry || !keys.length) return
+        const now = Object.assign({}, openFolders[account])
+        for (const key of keys) {
+            if (open) now[key] = true
+            else delete now[key]
+        }
+        const saved = JSON.parse(branches.open)
+        saved[markKey(entry)] = Object.keys(now)
+        branches.open = JSON.stringify(saved)
+    }
+    // Opens the account's group and each folder around this one, so its row shows.
+    function reveal(account, folder) {
+        const rows = new Map((nav.accounts.find(a => a.id === account)?.rows ?? []).map(row => [rowKey(row), row]))
+        if (!rows.has(String(folder))) return
+        if (!openAccounts[account]) openAccounts = Object.assign({}, openAccounts, { [account]: true })
+        const around = []
+        for (let key = rows.get(String(folder)).parent; key && !around.includes(key); key = rows.get(key)?.parent)
+            around.push(key)
+        setBranches(account, around.filter(key => !openFolders[account]?.[key]), true)
+    }
+    // Drops the folders and the accounts that are gone. An account without rows is not read yet.
+    function forgetGone() {
+        if (!nav.accounts.length) return
+        const saved = JSON.parse(branches.open)
+        const kept = {}
+        for (const a of nav.accounts) {
+            const keys = saved[markKey(a)]
+            if (!keys) continue
+            const rows = new Set((a.rows ?? []).map(rowKey))
+            kept[markKey(a)] = rows.size ? keys.filter(key => rows.has(key)) : keys
+        }
+        const text = JSON.stringify(kept)
+        if (text !== branches.open) branches.open = text
+    }
     // The Unified Inbox row: the total of the counts of the accounts in it (C4).
     readonly property int newTotal: sidebarAccounts.reduce((n, a) => a.unified === false ? n : n + a.new, 0)
     // The Unified Inbox's unread threads, read or not since you looked: the Dock badge's other count.
@@ -68,6 +126,12 @@ QtObject {
             location: AppInfo.settingsFile
             category: "counts"
             property var marks: ({})
+        },
+        Settings {
+            id: branches
+            location: AppInfo.settingsFile
+            category: "folders"
+            property string open: "{}"
         }
     ]
 }

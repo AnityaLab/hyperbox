@@ -160,7 +160,8 @@ Item {
               then: () => test.keys(Qt.Key_L) },
             { what: "L: the panel again", until: () => shell.sidebarExpanded && test.control(workspace, "Collapse sidebar") !== null,
               then: () => {
-                  check(shell.openAccounts[test.work.id] === true, "Work's folder group stays open")
+                  check(!shell.openAccounts[test.work.id], "a folder of the one-account panel leaves Work's group closed")
+                  shell.setOpen(test.work.id, true)
                   const group = test.findBy(shell, c => c.clicked !== undefined && c.Accessible.name === "Work" && c.Accessible.checked)
                   check(group !== null, "Work's group has an open head")
                   test.press(group)

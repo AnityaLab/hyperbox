@@ -3,13 +3,17 @@
 //! and again after the engine changes the store (at most a few times a second during a sync).
 //!
 //! `json`: `{ unified, drafts, outbox: { count, failed, scheduled }, accounts: [{ id, name, tone,
-//! address, unread, new, unified, rows: [{ key, id, folder, remoteId, label, icon, depth, count }]
-//! }] }`. The top `unified` is the Unified Inbox's unread count, `drafts` its local and distinct
-//! server drafts, both without the Accounts that are out of the unified mailboxes (an Account's
-//! `unified` is false). `unread` is an Account's Inbox unread count. A row of a Folder has its
-//! `id`, its name (`folder`) and the server's own ID for it (`remoteId`, the same on every
-//! computer); a mailbox has a `key`, and its `id` is -1. A row's `count` is -1 when the row shows
-//! no count (`mailbox::Counted::None`).
+//! address, unread, new, unified, listed, rows: [{ key, id, folder, remoteId, label, icon, depth,
+//! count, parent, path, holdsMail, category }] }] }`. The top `unified` is the Unified Inbox's
+//! unread count, `drafts` its local and distinct server drafts, both without the Accounts that are
+//! out of the unified mailboxes (an Account's `unified` is false). `unread` is an Account's Inbox
+//! unread count, and `listed` says that the store has its list of Folders. A row of a Folder has
+//! its `id`, its name (`folder`) and the server's own ID for it (`remoteId`, the same on every
+//! computer); a mailbox has a `key`, and its `id` is -1. `parent` is the row that a row is inside
+//! of: the `key` of a mailbox or the `id` of a Folder, "" at the top level. `path` has the names
+//! from the top level to the row. A Folder that only has Folders inside has no `holdsMail`, and a
+//! `category` is one of Gmail's. A row's `count` is -1 when the row shows no count
+//! (`mailbox::Counted::None`).
 //!
 //! `new` is the sidebar's count (notifications.md "Counts", C1 and C3): Inbox threads with an
 //! unread Message from people that arrived since the person last looked at that Inbox. The marks
@@ -146,6 +150,10 @@ fn read(
                 "label": row.label,
                 "icon": row.icon,
                 "depth": row.depth,
+                "parent": row.parent.map_or_else(String::new, mailbox::Parent::row),
+                "path": row.path,
+                "holdsMail": row.folder.is_none_or(|f| f.holds_mail),
+                "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
             }));
         }
@@ -167,6 +175,7 @@ fn read(
             "unread": inbox,
             "new": new,
             "unified": mailbox::in_unified(account),
+            "listed": !folders.is_empty(),
             "rows": rows,
         }));
     }
@@ -397,15 +406,20 @@ mod tests {
         let rows = read["accounts"][0]["rows"].as_array().unwrap();
         let own: Vec<_> = rows[mailbox::MAILBOXES.len()..]
             .iter()
-            .map(|r| json!([r["label"], r["folder"], r["depth"]]))
+            .map(|r| json!([r["label"], r["folder"], r["depth"], r["path"]]))
             .collect();
         assert_eq!(
             own,
             [
-                json!(["Work", "Work", 0]),
-                json!(["Clients", "Work/Clients", 1])
+                json!(["Work", "Work", 0, ["Work"]]),
+                json!(["Clients", "Work/Clients", 1, ["Work", "Clients"]])
             ]
         );
+        assert_eq!(rows[7]["parent"], "");
+        assert_eq!(rows[8]["parent"], rows[7]["id"].to_string());
+        assert_eq!(rows[8]["holdsMail"], true);
+        assert_eq!(rows[8]["category"], false);
+        assert_eq!(read["accounts"][0]["listed"], true);
     }
 
     #[test]
