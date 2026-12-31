@@ -79,6 +79,8 @@ Item {
         sized = flickable.height > 0
         refresh()
     }
+    // The refresh that waits would run in a tree that is gone.
+    Component.onDestruction: stale = false
 
     // The account whose rows show, -1 for all; undefined before the first lines.
     property var view
