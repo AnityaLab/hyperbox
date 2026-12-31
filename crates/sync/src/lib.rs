@@ -52,7 +52,7 @@ mod jobs;
 pub use jobs::{FailedJob, MAX_ATTEMPTS};
 mod leftovers;
 mod local;
-pub use local::{Change, Mark, Marked, Moved};
+pub use local::{Change, Mark, Marked, Movable, Moved, movable};
 mod moving;
 pub use moving::gmail::{GmailCopy, GmailIds, GmailName, GmailRow};
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
@@ -75,7 +75,7 @@ mod sent_elsewhere;
 mod syncing;
 mod watching;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -560,6 +560,16 @@ impl Engine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The Folders that did not open in the last sync of their Account.
+    pub fn unopened(&self) -> HashSet<FolderId> {
+        let loops = self.loops();
+        let closed = loops.running.values().flat_map(|r| {
+            let closed = r.worker.unopened.lock();
+            closed.unwrap_or_else(PoisonError::into_inner).clone()
+        });
+        closed.collect()
     }
 
     /// Saves a new Account in the store (`account.id` is ignored) and returns its id. Start

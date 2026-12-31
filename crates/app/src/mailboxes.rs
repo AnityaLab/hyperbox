@@ -142,6 +142,7 @@ fn read(
                 "key": row.key,
                 "id": row.folder.map_or(-1, |f| f.id.0),
                 "folder": row.folder.map_or_else(String::new, |f| paths.of(f)),
+                "path": row.folder.map_or_else(Vec::new, |f| paths.names(f)),
                 "remoteId": row.folder.map_or("", |f| &f.remote_id),
                 "label": row.label,
                 "icon": row.icon,
@@ -397,13 +398,13 @@ mod tests {
         let rows = read["accounts"][0]["rows"].as_array().unwrap();
         let own: Vec<_> = rows[mailbox::MAILBOXES.len()..]
             .iter()
-            .map(|r| json!([r["label"], r["folder"], r["depth"]]))
+            .map(|r| json!([r["label"], r["folder"], r["path"], r["depth"]]))
             .collect();
         assert_eq!(
             own,
             [
-                json!(["Work", "Work", 0]),
-                json!(["Clients", "Work/Clients", 1])
+                json!(["Work", "Work", ["Work"], 0]),
+                json!(["Clients", "Work/Clients", ["Work", "Clients"], 1])
             ]
         );
     }

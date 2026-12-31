@@ -348,6 +348,17 @@ enum Place {
     Sent,
 }
 
+/// The Folders that the Message leaves only when it moves. All Mail, Starred and Important are
+/// views of the server.
+fn own_folders<'a>(m: &MessageMeta, folders: &'a [Folder]) -> Vec<&'a Folder> {
+    use FolderRole::{All, Important, Starred};
+    folders
+        .iter()
+        .filter(|f| m.folders.contains(&f.id))
+        .filter(|f| !matches!(f.role, Some(All | Starred | Important)))
+        .collect()
+}
+
 /// The Place of a Message in the Folders `own`; none for a draft, which never moves. A discarded
 /// draft counts as deleted, so it comes back from Trash with its Thread.
 fn place(m: &MessageMeta, own: &[&Folder]) -> Option<Place> {
@@ -383,14 +394,7 @@ fn move_thread(t: &ThreadFacts, to: FolderId, from: Option<FolderId>) -> Result<
     // `Action::Trash`. A Gmail Message keeps its labels: "Not spam" must find them again.
     let alone = many && !no_folder && holds_deleted(to);
 
-    let mail: Vec<_> = t
-        .messages
-        .iter()
-        .filter_map(|m| {
-            let own = t.own_folders(m);
-            place(m, &own).map(|place| (m, own, place))
-        })
-        .collect();
+    let mail = placed(&t.messages, &t.mailbox.folders);
     if mail.is_empty() {
         return Err(Error::Invalid(
             "Hyperbox cannot move a draft. It stays in Drafts until you send it.".into(),
@@ -426,6 +430,47 @@ fn move_thread(t: &ThreadFacts, to: FolderId, from: Option<FolderId>) -> Result<
         steps.push(step(m, &got, &left));
     }
     Ok(t.plan(steps))
+}
+
+/// The Messages that a move can take, with their own Folders and their Place.
+fn placed<'a>(
+    messages: impl IntoIterator<Item = &'a MessageMeta>,
+    folders: &'a [Folder],
+) -> Vec<(&'a MessageMeta, Vec<&'a Folder>, Place)> {
+    let with_place = |m| {
+        let own = own_folders(m, folders);
+        place(m, &own).map(|place| (m, own, place))
+    };
+    messages.into_iter().filter_map(with_place).collect()
+}
+
+/// A Message of a Thread that [`Change::Move`] can take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Movable {
+    /// A move without a `from` takes it.
+    pub first: bool,
+    /// The Folders that hold it and that can be the `from` of a move.
+    pub folders: Vec<FolderId>,
+}
+
+/// The Messages of a Thread that [`Change::Move`] can take; none of them is a draft.
+pub fn movable<'a>(
+    messages: impl IntoIterator<Item = &'a MessageMeta>,
+    folders: &'a [Folder],
+    no_folder: bool,
+) -> Vec<Movable> {
+    let mail = placed(messages, folders);
+    let first = mail.iter().map(|(.., place)| *place).min();
+    mail.into_iter()
+        .map(|(_, own, place)| Movable {
+            first: Some(place) == first,
+            folders: own
+                .into_iter()
+                .filter(|f| !server_fills(f, no_folder))
+                .map(|f| f.id)
+                .collect(),
+        })
+        .collect()
 }
 
 /// [`Change::Back`]. A Message that left `to` since, or what it got, or was deleted, stays where it
@@ -756,18 +801,6 @@ impl ThreadFacts {
         folders.find(|f| f.id == id).ok_or_else(|| {
             Error::Invalid("The folder is not in this account. Choose another folder.".into())
         })
-    }
-
-    /// The Folders that the Message leaves only when it moves. All Mail, Starred and Important
-    /// are views of the server.
-    fn own_folders(&self, m: &MessageMeta) -> Vec<&Folder> {
-        use FolderRole::{All, Important, Starred};
-        self.mailbox
-            .folders
-            .iter()
-            .filter(|f| m.folders.contains(&f.id))
-            .filter(|f| !matches!(f.role, Some(All | Starred | Important)))
-            .collect()
     }
 
     /// Where archive moves to: the Folder the person chose, else the Archive role, else a

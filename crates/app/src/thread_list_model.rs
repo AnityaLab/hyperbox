@@ -330,6 +330,8 @@ pub mod qobject {
         /// in the Folder already, or `notice` came before. `undo` is the action's number for
         /// `MailService.undoAction` (0: nothing to undo), and `thread` the first one that moved
         /// (-1: none, or the list shows another place by now). `refused`: `notice` came before.
+        /// `folder` is the one that the person chose in the move picker, in `account` (-1, -1:
+        /// another action moved them).
         #[qsignal]
         #[cxx_name = "threadsMoved"]
         fn threads_moved(
@@ -340,6 +342,8 @@ pub mod qobject {
             undo: i32,
             thread: f64,
             refused: bool,
+            folder: f64,
+            account: f64,
         );
         /// An `archiveThreads` (`action` "archive") or a `trashThreads` ("delete") changed
         /// `changed` Threads. The rest as in `threadsMoved`.
@@ -421,6 +425,9 @@ struct Move {
     to: i64,
     from: i64,
     leaves: bool,
+    /// The person chose the Folder in the move picker, in this account.
+    #[serde(default)]
+    picked: Option<i64>,
 }
 
 /// How an action on the list's Threads went, for its toast.
@@ -1510,6 +1517,8 @@ impl qobject::ThreadListModel {
             Ok(moves) => moves,
             Err(e) => return log::warn!("move: {e}"),
         };
+        let picked = moves.first().and_then(|m| Some((m.to, m.picked?)));
+        let (folder, account) = picked.unwrap_or((-1, -1));
         let leaving = moves.iter().filter(|m| m.leaves);
         let left: Vec<ThreadId> = leaving.map(|m| ThreadId(m.id)).collect();
         let moves = moves.into_iter().map(|m| {
@@ -1528,7 +1537,16 @@ impl qobject::ThreadListModel {
                     first,
                     refused,
                 } = done;
-                model.threads_moved(changed, asked, name, undo, first, refused);
+                model.threads_moved(
+                    changed,
+                    asked,
+                    name,
+                    undo,
+                    first,
+                    refused,
+                    folder as f64,
+                    account as f64,
+                );
             }
         });
     }

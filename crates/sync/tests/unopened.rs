@@ -564,3 +564,24 @@ async fn the_answer_about_a_refused_action_keeps_a_folder_that_did_not_open() {
     assert_eq!(t.fake.script().rechecks, [["m1"]]);
     assert_eq!(stored(&t.engine, t.account).await, ["m1: INBOX, Travel"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_engine_names_the_folders_that_the_last_sync_did_not_open() {
+    let t = synced(imap_account(), imap_folders(), vec![on(1, &["INBOX"])]).await;
+    assert!(t.engine.unopened().is_empty());
+    page_without(&t.fake, "Travel", Vec::new(), "c2", false);
+    t.engine.wake(t.account);
+    run_for(1).await;
+    let folders = {
+        let account = t.account;
+        let read = t.engine.read(move |s| s.folders(account));
+        read.await.unwrap()
+    };
+    let travel = folders.iter().find(|f| f.name == "Travel").unwrap().id;
+    assert_eq!(t.engine.unopened(), [travel].into());
+
+    t.fake.page(Vec::new(), "c3", false);
+    t.engine.wake(t.account);
+    run_for(1).await;
+    assert!(t.engine.unopened().is_empty());
+}
