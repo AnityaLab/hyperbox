@@ -12,6 +12,7 @@ mod mail_gone;
 mod marks;
 mod message_id_index;
 mod moves;
+mod moves_many;
 mod no_uidnext;
 mod notify;
 mod pin;

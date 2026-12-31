@@ -48,6 +48,7 @@ mod gmail;
 mod limits;
 mod marks;
 mod members;
+mod moves;
 mod namespace;
 mod net;
 mod pin;
@@ -103,8 +104,8 @@ const ALIVE_CHECK: Duration = Duration::from_secs(5);
 /// Reader connections at most, when the cap leaves room for them.
 const READERS: usize = 2;
 
-/// Marks in one hold of the command connection. Between two parts, the others get their turn.
-const MARKS_AT_ONCE: usize = 1000;
+/// Messages in one hold of the command connection. Between two parts, the others get their turn.
+const MESSAGES_AT_ONCE: usize = 1000;
 
 /// A reader owns its protocol stream for the entire body request. If a connection limit is
 /// reached, this slot can borrow an idle command session before trying another sign-in.
@@ -361,11 +362,14 @@ impl ImapSource {
         let full = seen != self.refresh.done.load(Ordering::Relaxed);
         let mut c = self.connection(&mut slot).await?;
         let now = self.clock.now();
-        let result = sync::sync(&mut c, since, limit, self.window_days, now, full).await;
+        let landed = self.copy_marks.lock().await.recent.landed();
+        let window = self.window_days;
+        let result = sync::sync(&mut c, since, limit, window, now, full, &landed).await;
         let mut waiting = Ok(());
         if let Ok((changes, _)) = &result {
             self.learn_copies(&changes.cursor).await;
             let mut marks = self.copy_marks.lock().await;
+            marks.recent.synced(since, changes);
             waiting = marks.send_waiting(&mut c, !changes.more).await;
         }
         let (changes, copies) = match waiting {
@@ -488,33 +492,44 @@ impl ImapSource {
         Self::settle(&mut slot, c, result)
     }
 
-    /// The flag changes go in groups, the other actions one after the other.
+    /// The flag changes and the moves go in groups, the permanent deletes one after the other.
     async fn apply_actions(&self, actions: &[Action], lane: Lane) -> Vec<Result<Applied>> {
         let mut results = vec![None; actions.len()];
-        let (mut marks, mut others) = (Vec::new(), Vec::new());
+        let (mut marks, mut moves, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
         for (at, action) in actions.iter().enumerate() {
             match action {
                 Action::SetFlags { remote_id, changes } => {
                     marks.push((at, (remote_id.as_str(), *changes)));
                 }
-                _ => others.push(at),
+                Action::Move { .. } | Action::Trash { .. } => moves.push((at, action)),
+                Action::Delete { .. } => deletes.push((at, action)),
             }
         }
         let mut stop = None;
-        for part in marks.chunks(MARKS_AT_ONCE) {
-            if stop.is_none() {
-                let (places, marks): (Vec<usize>, Vec<_>) = part.iter().copied().unzip();
-                for (at, result) in places.into_iter().zip(self.mark(&marks, lane).await) {
-                    stop = stop.or(result.as_ref().err().filter(|e| stops_account(e)).cloned());
-                    results[at] = Some(result);
-                }
+        let mut done = |places: Vec<usize>, part: Vec<Result<Applied>>| {
+            for (at, result) in places.into_iter().zip(part) {
+                stop = (stop.take())
+                    .or_else(|| result.as_ref().err().filter(|e| stops_account(e)).cloned());
+                results[at] = Some(result);
+            }
+            stop.is_some()
+        };
+        let mut stopped = false;
+        for part in marks.chunks(MESSAGES_AT_ONCE) {
+            if !stopped {
+                let (places, marks): (_, Vec<_>) = part.iter().copied().unzip();
+                stopped = done(places, self.mark(&marks, lane).await);
             }
         }
-        for at in others {
-            if stop.is_none() {
-                let result = self.apply_action(&actions[at]).await;
-                stop = result.as_ref().err().filter(|e| stops_account(e)).cloned();
-                results[at] = Some(result);
+        for part in moves.chunks(MESSAGES_AT_ONCE) {
+            if !stopped {
+                let (places, moves): (_, Vec<_>) = part.iter().copied().unzip();
+                stopped = done(places, self.move_messages(&moves, lane).await);
+            }
+        }
+        for (at, action) in deletes {
+            if !stopped {
+                stopped = done(vec![at], vec![self.apply_action(action).await]);
             }
         }
         results
@@ -532,11 +547,28 @@ impl ImapSource {
         };
         let mut copies = self.copy_marks.lock().await;
         let results = marks::mark(&mut c, &mut copies, marks).await;
+        Self::settle_all(&mut slot, c, &results);
+        results
+    }
+
+    async fn move_messages(&self, actions: &[&Action], lane: Lane) -> Vec<Result<Applied>> {
+        let mut slot = self.connection.lock().await;
+        let mut c = match self.connection_in(&mut slot, lane).await {
+            Ok(connection) => connection,
+            Err(e) => return vec![Err(e); actions.len()],
+        };
+        let mut copies = self.copy_marks.lock().await;
+        let results = moves::move_all(&mut c, &mut copies, actions).await;
+        Self::settle_all(&mut slot, c, &results);
+        results
+    }
+
+    /// [`Self::settle`] for the results of a group.
+    fn settle_all(slot: &mut Option<Session>, c: Session, results: &[Result<Applied>]) {
         let mut errors = results.iter().filter_map(|result| result.as_ref().err());
         if c.usable() && errors.all(Self::keeps_connection) {
             *slot = Some(c);
         }
-        results
     }
 }
 
@@ -729,7 +761,9 @@ impl MailSource for ImapSource {
         Box::pin(async move {
             let mut slot = self.connection.lock().await;
             let mut c = self.connection(&mut slot).await?;
-            let result = sync::folder_page(&mut c, folder, from, limit, account, stored).await;
+            let landed = self.copy_marks.lock().await.recent.landed();
+            let result =
+                sync::folder_page(&mut c, folder, from, limit, account, stored, &landed).await;
             if let Ok((_, Some(cursor))) = &result {
                 self.learn_copies(cursor).await;
             }

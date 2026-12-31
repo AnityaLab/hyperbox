@@ -2857,9 +2857,10 @@ async fn uid_search_all_sync_keys_refused_falls_back_to_uid_fetch() {
     assert!(got.contains(&"arc".to_owned()), "{got:?}");
     assert!(!got.contains(&"old".to_owned()), "{got:?}");
 
-    // Move to Archive still works when HEADER search is refused (returns Unknown because
-    // copy_outside cannot rule out another copy).
-    let moved = source
+    // Move to Archive still works when HEADER search is refused. A source that has no sync yet
+    // answers Unknown, because it cannot rule out another copy.
+    let moved = world
+        .source()
         .apply(&Action::Move {
             remote_id: "INBOX/101:2".into(),
             add: vec!["Archive".into()],
