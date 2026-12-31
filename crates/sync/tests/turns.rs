@@ -510,3 +510,27 @@ async fn a_refused_sign_in_keeps_the_changes() {
         [AccountState::Syncing, AccountState::Idle]
     );
 }
+
+/// The server gives a moved email a new id and does not tell it. The sync that finds it comes
+/// when the last change is done, not at the next interval, and not after each slice.
+#[tokio::test(start_paused = true)]
+async fn moved_emails_are_found_right_after_a_large_change() {
+    let fake = Fake::new(imap_folders());
+    fake.page((1..=200).map(inbox).collect(), "c1", false);
+    fake.script().ids = Ids::Unknown;
+    fake.script().apply_delay = Some(CHANGE);
+    let t = setup(imap_account(), fake).await;
+    t.start();
+    run_for(1).await;
+    let syncs = t.fake.calls("sync").len();
+    for (thread, _) in mail(&t).await.into_values() {
+        t.engine.archive(thread).await.unwrap();
+    }
+    while t.fake.script().applied.len() < 200 {
+        sleep(Duration::from_millis(100)).await;
+    }
+    run_for(2).await;
+    assert_eq!(stored(&t.engine, t.account).await, t.fake.listing());
+    let syncs = t.fake.calls("sync").len() - syncs;
+    assert_eq!(syncs, 1);
+}

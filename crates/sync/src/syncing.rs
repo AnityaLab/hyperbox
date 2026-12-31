@@ -237,27 +237,6 @@ impl Worker {
         }
     }
 
-    /// The turn of the local work between two pages, and after a page of an open Folder. The sync
-    /// goes on after a failure, and `deferred` keeps the first one.
-    async fn slice_between_pages(
-        &self,
-        batch: &mut Batch,
-        deferred: &mut Option<Error>,
-    ) -> Result<()> {
-        let due = self
-            .next_local_work()
-            .await?
-            .is_some_and(|ms| ms <= self.clock.now_ms());
-        if (self.signals.take_kick() || due)
-            && let Err(e) = self.slice(batch).await
-        {
-            log::warn!("account {}: actions: {e}", self.account.0);
-            batch.failed = true;
-            deferred.get_or_insert(e);
-        }
-        Ok(())
-    }
-
     /// Asks the server for the Messages whose state a finished job left open
     /// (`Queue::settle_action`), and saves it. The server cannot tell about the `unopened`
     /// Folders, so a Message stays in them.

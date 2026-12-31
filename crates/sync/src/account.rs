@@ -495,6 +495,27 @@ impl Worker {
         Ok(more)
     }
 
+    /// The turn of the local work between two pages, and after a page of an open Folder. The sync
+    /// goes on after a failure, and `deferred` keeps the first one.
+    pub(crate) async fn slice_between_pages(
+        &self,
+        batch: &mut Batch,
+        deferred: &mut Option<Error>,
+    ) -> Result<()> {
+        let due = self
+            .next_local_work()
+            .await?
+            .is_some_and(|ms| ms <= self.clock.now_ms());
+        if (self.signals.take_kick() || due)
+            && let Err(e) = self.slice(batch).await
+        {
+            log::warn!("account {}: actions: {e}", self.account.0);
+            batch.failed = true;
+            deferred.get_or_insert(e);
+        }
+        Ok(())
+    }
+
     /// The server drafts of other clients whose local editor was sent or discarded, when a stop
     /// came before their Trash job was queued (`drafts::trash_retired`).
     async fn retire_drafts(&self) -> Result<()> {

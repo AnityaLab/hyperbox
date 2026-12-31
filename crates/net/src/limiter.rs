@@ -507,8 +507,10 @@ mod tests {
         limiter.take(100, Lane::Bulk).await;
         let start = Instant::now();
         let sync = tokio::time::timeout(Duration::from_millis(100), limiter.take(100, Lane::Sync));
-        let (dropped, ()) = tokio::join!(sync, limiter.take(5, Lane::Bulk));
+        let change = tokio::time::timeout(Duration::from_secs(10), limiter.take(5, Lane::Bulk));
+        let (dropped, changed) = tokio::join!(sync, change);
         assert!(dropped.is_err());
+        assert!(changed.is_ok(), "the large change waits for nobody");
         assert!(start.elapsed() <= Duration::from_secs(1));
     }
 
