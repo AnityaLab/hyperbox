@@ -41,6 +41,19 @@ pub struct Remote {
     pub thread: Option<String>,
 }
 
+impl Remote {
+    fn as_new(&self, id: &str) -> Change {
+        Change::New(RemoteMessage {
+            remote_id: id.to_owned(),
+            provider_thread: self.thread.clone(),
+            folders: self.folders.clone(),
+            flags: self.flags,
+            received: None,
+            raw: self.raw.clone(),
+        })
+    }
+}
+
 /// What the fake server answers, and what it was asked.
 #[derive(Default)]
 pub struct Script {
@@ -55,7 +68,8 @@ pub struct Script {
     /// changes it.
     pub server: BTreeMap<String, Remote>,
     pub ids: Ids,
-    /// The server has labels (Gmail): a delete takes the whole Message, with its other labels.
+    /// The server has labels (Gmail): a delete takes the whole Message, with its other labels, and
+    /// the trash keeps them, except the Inbox. A label does not list what is in the trash or Spam.
     /// Else (IMAP, JMAP) a copy in another Folder stays.
     pub labels: bool,
     /// `connect` says the server can only diff (`DeltaKind::FullDiff`); else it has a history.
@@ -83,6 +97,9 @@ pub struct Script {
     pub folders: Vec<RemoteFolder>,
     /// Answers to `sync`, in order. When none is left: no changes, the same cursor.
     pub pages: VecDeque<Result<Changes>>,
+    /// The next `sync` answers with the Messages for which this is true, as the server has them
+    /// when it answers.
+    pub sync_now: Option<fn(&Remote) -> bool>,
     /// While set, every call fails with this error (offline, sign-in expired).
     pub down: Option<Error>,
     /// `sync` waits this long before it answers (a slow server).
@@ -288,21 +305,7 @@ impl Fake {
 
     /// A full sync answer: every Message on the server as new.
     pub fn full_page(&self, cursor: &str) {
-        let changes = self
-            .script()
-            .server
-            .iter()
-            .map(|(id, m)| {
-                Change::New(RemoteMessage {
-                    remote_id: id.clone(),
-                    provider_thread: m.thread.clone(),
-                    folders: m.folders.clone(),
-                    flags: m.flags,
-                    received: None,
-                    raw: m.raw.clone(),
-                })
-            })
-            .collect();
+        let changes = self.script().messages(|_| true);
         self.page(changes, cursor, false);
     }
 
@@ -380,22 +383,19 @@ impl Fake {
 }
 
 impl Script {
+    /// The Messages of the server for which `wanted` is true, as new.
+    fn messages(&self, wanted: impl Fn(&Remote) -> bool) -> Vec<Change> {
+        let server = self.server.iter().filter(|(_, m)| wanted(m));
+        server.map(|(id, m)| m.as_new(id)).collect()
+    }
+
     /// The renames so far as changes (old id deleted, new id new), as an IMAP server reports a
     /// move in its next sync.
     fn rename_changes(&mut self) -> Vec<Change> {
         std::mem::take(&mut self.renames)
             .into_iter()
             .flat_map(|(old, new)| {
-                let moved = self.server.get(&new).cloned().map(|m| {
-                    Change::New(RemoteMessage {
-                        remote_id: new,
-                        provider_thread: m.thread,
-                        folders: m.folders,
-                        flags: m.flags,
-                        received: None,
-                        raw: m.raw,
-                    })
-                });
+                let moved = self.server.get(&new).map(|m| m.as_new(&new));
                 [Some(Change::Deleted { remote_id: old }), moved]
             })
             .flatten()
@@ -443,7 +443,14 @@ impl Script {
                     .folders
                     .iter()
                     .find(|f| f.role == Some(FolderRole::Trash));
-                m.folders = trash.map(|f| f.remote_id.clone()).into_iter().collect();
+                let trash = trash.map(|f| f.remote_id.clone());
+                if self.labels {
+                    m.folders
+                        .retain(|f| f != "INBOX" && Some(f) != trash.as_ref());
+                } else {
+                    m.folders.clear();
+                }
+                m.folders.extend(trash);
             }
             Action::Delete { .. } => unreachable!("answered above"),
         }
@@ -467,24 +474,29 @@ impl Script {
         })
     }
 
+    fn is_bin(&self, folder: &str) -> bool {
+        self.folders.iter().any(|known| {
+            known.remote_id == folder
+                && matches!(known.role, Some(FolderRole::Trash | FolderRole::Spam))
+        })
+    }
+
+    fn is_deleted(&self, m: &Remote) -> bool {
+        m.folders.iter().any(|f| self.is_bin(f))
+    }
+
     /// `Action::Delete`: only what is in the trash or in Spam now.
     fn delete(&mut self, id: &str) -> Applied {
-        let bin = |f: &String| {
-            self.folders.iter().any(|known| {
-                known.remote_id == *f
-                    && matches!(known.role, Some(FolderRole::Trash | FolderRole::Spam))
-            })
-        };
         let Some(mut m) = self.server.get(id).cloned() else {
             return match self.ids {
                 Ids::Copyuid | Ids::Unknown => Applied::Unknown,
                 Ids::Stable | Ids::Silent => Applied::Gone,
             };
         };
-        if !m.folders.iter().any(bin) {
+        if !self.is_deleted(&m) {
             return Applied::Unchanged;
         }
-        m.folders.retain(|f| !bin(f));
+        m.folders.retain(|f| !self.is_bin(f));
         if self.labels || m.folders.is_empty() {
             self.server.remove(id);
             return Applied::Gone;
@@ -582,6 +594,14 @@ impl MailSource for Fake {
             s.sync_cursors.push(since.cloned());
             if let Some(i) = s.by_cursor.iter().position(|(c, _)| Some(c) == since) {
                 return Ok(s.by_cursor.remove(i).1);
+            }
+            if let Some(wanted) = s.sync_now.take() {
+                return Ok(Changes {
+                    changes: s.messages(wanted),
+                    cursor: since.cloned().unwrap_or(SyncCursor("now".into())),
+                    more: false,
+                    unopened: Vec::new(),
+                });
             }
             // With no scripted answer, the server reports its moves (and nothing else).
             s.pages.pop_front().unwrap_or_else(|| {
@@ -772,16 +792,7 @@ impl MailSource for Fake {
             let mail: Vec<(&String, &Remote)> = (script.server.iter())
                 .filter(|(_, m)| m.folders.iter().any(|f| f == folder))
                 .collect();
-            let page = mail.iter().skip(at).take(limit).map(|(id, m)| {
-                Change::New(RemoteMessage {
-                    remote_id: (*id).clone(),
-                    provider_thread: m.thread.clone(),
-                    folders: m.folders.clone(),
-                    flags: m.flags,
-                    received: None,
-                    raw: m.raw.clone(),
-                })
-            });
+            let page = mail.iter().skip(at).take(limit).map(|(id, m)| m.as_new(id));
             Ok(Changes {
                 changes: page.collect(),
                 cursor: SyncCursor((at + limit).to_string()),
@@ -803,10 +814,17 @@ impl MailSource for Fake {
                 if let Some(error) = s.list_errors.pop_front() {
                     return Err(error);
                 }
+                let hidden = |m: &Remote| s.labels && !s.is_bin(folder) && s.is_deleted(m);
+                let stars = s
+                    .folders
+                    .iter()
+                    .any(|f| f.remote_id == folder && f.role == Some(FolderRole::Starred));
                 let mail = s.server.iter().filter(|(_, m)| {
-                    m.folders.iter().any(|f| f == folder) && !(unread_only && m.flags.seen)
+                    let on = m.folders.iter().any(|f| f == folder) || (stars && m.flags.starred);
+                    let there = on && !hidden(m);
+                    there && !(unread_only && m.flags.seen)
                 });
-                let ids: Vec<String> = mail.map(|(id, _)| id.clone()).collect();
+                let ids = mail.map(|(id, _)| id.clone()).collect();
                 (ids, s.list_delay)
             };
             if let Some(delay) = delay {

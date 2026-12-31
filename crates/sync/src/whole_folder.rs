@@ -97,6 +97,8 @@ pub struct FolderChanged {
 /// How the Undo of a change finds and changes the Messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Undo {
+    /// The Folder whose Messages changed.
+    from: FolderId,
     to: Goes,
     /// Of the Messages without an own one.
     back: Option<Back>,
@@ -132,6 +134,9 @@ struct Planned {
     message: Option<MessageId>,
     step: Step,
     back: Option<Back>,
+    /// Of one that the store does not have: the Folders where the server has it now, as far as
+    /// Hyperbox knows. Empty: the queue knows them.
+    on_server: Vec<FolderId>,
 }
 
 enum Act {
@@ -290,6 +295,7 @@ impl Rules {
             message: (!absent).then_some(m.id),
             step,
             back,
+            on_server: Vec::new(),
         })
     }
 
@@ -338,6 +344,9 @@ impl Mailbox {
 /// Folder: enough to know what the change alters, and to give it back.
 #[derive(Default)]
 struct Facts {
+    /// The Messages that are not in the list, but a waiting change puts them there
+    /// ([`Worker::waiting`]), with their Folders on the server.
+    waiting: HashMap<String, Vec<FolderId>>,
     /// The Messages of other Folders that the change touches.
     folders: Vec<(FolderId, HashSet<String>)>,
     unread: Option<HashSet<String>>,
@@ -359,8 +368,16 @@ impl Facts {
             ..Flags::default()
         };
         let others = self.folders.iter().filter(|(_, ids)| ids.contains(id));
-        let folders = [rules.from.id].into_iter().chain(others.map(|(f, _)| *f));
-        Some((flags, folders.collect()))
+        let mut folders = match self.waiting.get(id) {
+            Some(folders) => folders.clone(),
+            None => vec![rules.from.id],
+        };
+        for (other, _) in others {
+            if !folders.contains(other) {
+                folders.push(*other);
+            }
+        }
+        Some((flags, folders))
     }
 }
 
@@ -448,26 +465,37 @@ impl Worker {
         if unread_only && to_read == Some(false) {
             return Ok(Default::default());
         }
-        let ids = self
-            .list(&rules.from, unread_only || to_read == Some(true))
-            .await?;
+        let only_unread = unread_only || to_read == Some(true);
+        let mut ids = self.list(&rules.from, only_unread).await?;
+        let rules = Arc::new(rules);
+        let mut waiting = self.waiting(&rules, only_unread).await?;
+        for id in &ids {
+            waiting.remove(id);
+        }
+        let listed = ids.len();
+        ids.extend(waiting.keys().cloned());
+        let unread = (only_unread && !waiting.is_empty())
+            .then(|| ids[..listed].iter().cloned().collect::<HashSet<_>>());
         let (stored, others) = self.sort(ids).await?;
         let facts = match others.is_empty() {
             true => Facts::default(),
-            false => self.facts(&rules).await?,
+            false => {
+                let absent: HashSet<&String> = others.iter().collect();
+                waiting.retain(|id, _| absent.contains(id));
+                self.facts(&rules, waiting, unread).await?
+            }
         };
-        let rules = Arc::new(rules);
 
         if matches!(rules.act, Act::Delete) {
             let rule = Arc::clone(&rules);
             let chosen = move |_, m: &MessageMeta| rule.takes(m).then_some(m.id);
             let chosen = self.each_stored(stored, chosen).await?;
             let rule = Arc::clone(&rules);
-            let deletes = move |m: &MessageMeta| {
+            let deletes = move |m: &MessageMeta, on_server| {
                 let action = Action::Delete {
                     remote_id: m.remote_id.clone(),
                 };
-                let intent = || Intent::of_server(action, m.folders.clone());
+                let intent = || Intent::of_server(action, on_server);
                 (rule.takes(m)).then(|| (account, m.remote_id.clone(), intent()))
             };
             let others = self.each_absent(others, facts, rules, deletes).await?;
@@ -481,8 +509,12 @@ impl Worker {
             self.each_stored(stored, plan).await?.into_iter().unzip();
         let rule = Arc::clone(&rules);
         plan.extend(
-            self.each_absent(others, facts, Arc::clone(&rules), move |m| {
-                rule.change(m, true)
+            self.each_absent(others, facts, Arc::clone(&rules), move |m, on_server| {
+                let planned = rule.change(m, true)?;
+                Some(Planned {
+                    on_server,
+                    ..planned
+                })
             })
             .await?,
         );
@@ -552,9 +584,10 @@ impl Worker {
                 match state {
                     Waits::No => ended.push(id),
                     Waits::Deleted => {}
-                    Waits::In(folders) => {
+                    Waits::Changes(jobs, folders) => {
                         let back = backs.remove(&id).flatten();
-                        let m = absent(account, &id, undo.flags(), folders);
+                        let flags = delta::flags_after(undo.flags(), &jobs);
+                        let m = absent(account, &id, flags, folders);
                         plan.extend(undo.step(&mailbox, &m, back, true)?);
                     }
                 }
@@ -565,7 +598,11 @@ impl Worker {
             for id in ended.into_iter().filter(|id| stayed.has(id)) {
                 let back = backs.remove(&id).flatten();
                 let m = absent(account, &id, undo.flags(), undo.places(&back));
-                plan.extend(undo.step(&mailbox, &m, back, true)?);
+                let planned = undo.step(&mailbox, &m, back, true)?;
+                plan.extend(planned.map(|planned| Planned {
+                    on_server: m.folders,
+                    ..planned
+                }));
             }
         }
 
@@ -666,14 +703,15 @@ impl Worker {
         Ok(made)
     }
 
-    /// What `f` makes of each of these Messages of the list, which the store does not have. One
-    /// that the person deleted for good is left out.
+    /// What `f` makes of each of these Messages of the list, which the store does not have, as the
+    /// person sees it now, and of the Folders where the server has it. One that the person deleted
+    /// for good is left out.
     async fn each_absent<T: Send + 'static>(
         &self,
         ids: Vec<String>,
         facts: Facts,
         rules: Arc<Rules>,
-        f: impl Fn(&MessageMeta) -> Option<T> + Send + Sync + 'static,
+        f: impl Fn(&MessageMeta, Vec<FolderId>) -> Option<T> + Send + Sync + 'static,
     ) -> Result<Vec<T>> {
         let account = self.account;
         let places = Places::new(&rules.mailbox.folders);
@@ -686,7 +724,8 @@ impl Worker {
                 let remotes: Vec<&str> = part.iter().map(String::as_str).collect();
                 let pending = s.queue.pending_actions(account, &remotes)?;
                 let made = part.iter().filter_map(|id| {
-                    let (mut flags, mut folders) = facts.state(rules, id)?;
+                    let (mut flags, on_server) = facts.state(rules, id)?;
+                    let mut folders = on_server.clone();
                     if let Some(jobs) = pending.get(id) {
                         if deletes(jobs) {
                             return None;
@@ -694,7 +733,7 @@ impl Worker {
                         flags = delta::flags_after(flags, jobs);
                         folders = delta::folders_after(folders, jobs, places);
                     }
-                    f(&absent(account, id, flags, folders))
+                    f(&absent(account, id, flags, folders), on_server)
                 });
                 Ok(made.collect::<Vec<T>>())
             };
@@ -703,12 +742,78 @@ impl Worker {
         Ok(made)
     }
 
+    /// The Messages that a waiting change puts into the Folder, or makes unread there: the list
+    /// of the server does not have them yet. With their Folders on the server.
+    async fn waiting(
+        &self,
+        rules: &Rules,
+        only_unread: bool,
+    ) -> Result<HashMap<String, Vec<FolderId>>> {
+        let account = self.account;
+        let places = Arc::new(Places::new(&rules.mailbox.folders));
+        let mut found = HashMap::new();
+        let mut last = String::new();
+        loop {
+            let (from, places, after) = (rules.from.id, Arc::clone(&places), last);
+            let read = move |s: &mut State| {
+                let mut bases = s.queue.bases_after(account, &after, IDS)?;
+                let next = (bases.len() == IDS)
+                    .then(|| bases.last().map(|(id, _)| id.clone()))
+                    .flatten();
+                let ids: Vec<&str> = bases.iter().map(|(id, _)| id.as_str()).collect();
+                let pending = s.queue.pending_actions(account, &ids)?;
+                bases.retain(|(id, folders)| {
+                    let Some(jobs) = pending.get(id).filter(|jobs| !deletes(jobs)) else {
+                        return false;
+                    };
+                    let seen = Flags {
+                        seen: true,
+                        ..Flags::default()
+                    };
+                    let unread = only_unread && !delta::flags_after(seen, jobs).seen;
+                    (unread || !folders.contains(&from))
+                        && delta::folders_after(folders.clone(), jobs, &places).contains(&from)
+                });
+                Ok((bases, next))
+            };
+            let (part, next) = self.db.call(read).await?;
+            found.extend(part);
+            match next {
+                Some(next) => last = next,
+                None => return Ok(found),
+            }
+        }
+    }
+
     /// Asks the server for what the list of the Folder does not say. Only the requests that this
-    /// change needs: whole lists, never one request for each Message.
-    async fn facts(&self, rules: &Rules) -> Result<Facts> {
-        let mut facts = Facts::default();
+    /// change needs: whole lists, never one request for each Message. `unread`: the list, when it
+    /// has only the unread ones and some of `waiting` are not in it.
+    async fn facts(
+        &self,
+        rules: &Rules,
+        waiting: HashMap<String, Vec<FolderId>>,
+        unread: Option<HashSet<String>>,
+    ) -> Result<Facts> {
+        let mut facts = Facts {
+            unread,
+            ..Facts::default()
+        };
+        // Where the server has the waiting ones now.
+        let sources: HashSet<FolderId> = (waiting.values())
+            .filter_map(|folders| folders.first().copied())
+            .filter(|f| *f != rules.from.id)
+            .collect();
+        let sources = rules
+            .mailbox
+            .folders
+            .iter()
+            .filter(|f| sources.contains(&f.id));
+        let sources: Vec<&Folder> = sources.collect();
+        facts.waiting = waiting;
         let semantics = &rules.mailbox.account.semantics;
         let inbox = rules.mailbox.role(FolderRole::Inbox);
+        // Gmail's list of a label leaves out what is in the trash and Spam.
+        let hidden = semantics.no_folder && local::holds_deleted(&rules.from);
         let mut others: Vec<&Folder> = Vec::new();
         match &rules.act {
             Act::Flags(changes) => {
@@ -718,18 +823,20 @@ impl Worker {
                 }
                 if changes.starred.is_some() {
                     let starred = rules.mailbox.role(FolderRole::Starred);
-                    match starred.filter(|_| semantics.no_folder) {
+                    match starred.filter(|_| semantics.no_folder && !hidden) {
                         Some(starred) => {
                             let ids = self.list(starred, false).await?;
                             facts.starred = Some(ids.into_iter().collect());
                         }
-                        None => facts.states = Some(self.states(rules).await?),
+                        None => facts.states = Some(self.states(rules, &sources).await?),
                     }
                 }
             }
-            Act::Move { alone: true, .. } => facts.states = Some(self.states(rules).await?),
+            Act::Move { alone, .. } if *alone || hidden => {
+                facts.states = Some(self.states(rules, &sources).await?);
+            }
             Act::Trash if rules.mailbox.keeps_folders() => {
-                facts.states = Some(self.states(rules).await?);
+                facts.states = Some(self.states(rules, &sources).await?);
             }
             // Gmail takes the Message out of the Inbox and keeps the other labels.
             Act::Trash if semantics.no_folder => others.extend(inbox),
@@ -740,6 +847,11 @@ impl Worker {
             }
             Act::Move { .. } | Act::Archive { .. } | Act::Trash | Act::Delete => {}
         }
+        if let Some(unread) = &mut facts.unread {
+            for source in &sources {
+                unread.extend(self.list(source, true).await?);
+            }
+        }
         for folder in others.into_iter().filter(|f| f.id != rules.from.id) {
             let ids = self.list(folder, false).await?;
             facts.folders.push((folder.id, ids.into_iter().collect()));
@@ -747,40 +859,43 @@ impl Worker {
         Ok(facts)
     }
 
-    /// The flags and all Folders of each Message of the Folder, from its pages.
-    async fn states(&self, rules: &Rules) -> Result<HashMap<String, (Flags, Vec<FolderId>)>> {
+    /// The flags and all Folders of each Message of the Folder and of `sources`, from their pages.
+    async fn states(
+        &self,
+        rules: &Rules,
+        sources: &[&Folder],
+    ) -> Result<HashMap<String, (Flags, Vec<FolderId>)>> {
         let account = self.account;
         let places = Places::new(&rules.mailbox.folders);
         let mut identity: Option<SyncCursor> = self.db.read(move |s| s.cursor(account)).await?;
-        let mut from = None;
         let mut states = HashMap::new();
-        loop {
-            let (page, new) = self
-                .source
-                .folder_page_with_state(
-                    &rules.from.remote_id,
-                    from.as_ref(),
-                    PAGE,
-                    identity.as_ref(),
-                )
-                .await?;
-            identity = new.or(identity);
-            for change in page.changes {
-                let (id, flags, names) = match change {
-                    Change::New(m) => (m.remote_id, m.flags, m.folders),
-                    Change::Summary(m) => (m.remote_id, m.flags, m.folders),
-                    _ => continue,
-                };
-                let on = names
-                    .iter()
-                    .filter_map(|name| places.ids.get(name).copied());
-                states.insert(id, (flags, on.collect()));
+        for folder in [&rules.from].into_iter().chain(sources.iter().copied()) {
+            let mut from = None;
+            loop {
+                let id = &folder.remote_id;
+                let (page, new) = self
+                    .source
+                    .folder_page_with_state(id, from.as_ref(), PAGE, identity.as_ref())
+                    .await?;
+                identity = new.or(identity);
+                for change in page.changes {
+                    let (id, flags, names) = match change {
+                        Change::New(m) => (m.remote_id, m.flags, m.folders),
+                        Change::Summary(m) => (m.remote_id, m.flags, m.folders),
+                        _ => continue,
+                    };
+                    let on = names
+                        .iter()
+                        .filter_map(|name| places.ids.get(name).copied());
+                    states.insert(id, (flags, on.collect()));
+                }
+                if !page.more {
+                    break;
+                }
+                from = Some(page.cursor);
             }
-            if !page.more {
-                return Ok(states);
-            }
-            from = Some(page.cursor);
         }
+        Ok(states)
     }
 
     async fn delete_all(
@@ -827,8 +942,8 @@ enum Waits {
     No,
     /// One of them deletes it for good.
     Deleted,
-    /// Its known Folders after them.
-    In(Vec<FolderId>),
+    /// These, and its known Folders after them.
+    Changes(Vec<Action>, Vec<FolderId>),
 }
 
 fn deletes(jobs: &[Action]) -> bool {
@@ -842,16 +957,17 @@ fn waiting(
     places: &Places,
 ) -> Result<Vec<Waits>> {
     let remotes: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let pending = queue.pending_actions(account, &remotes)?;
+    let mut pending = queue.pending_actions(account, &remotes)?;
     let state = |id: &String| {
-        let Some(jobs) = pending.get(id) else {
+        let Some(jobs) = pending.remove(id) else {
             return Ok(Waits::No);
         };
-        if deletes(jobs) {
+        if deletes(&jobs) {
             return Ok(Waits::Deleted);
         }
         let folders = queue.base_folders(account, id)?.unwrap_or_default();
-        Ok(Waits::In(delta::folders_after(folders, jobs, places)))
+        let folders = delta::folders_after(folders, &jobs, places);
+        Ok(Waits::Changes(jobs, folders))
     };
     ids.iter().map(state).collect()
 }
@@ -872,11 +988,15 @@ impl Undo {
         }
     }
 
-    /// The Folders that the change of an absent Message left.
+    /// The Folders where the change of an absent Message left it, as far as Hyperbox knows.
     fn places(&self, back: &Option<Back>) -> Vec<FolderId> {
         let mut places = match back {
-            Some(Back::Moved { got, .. }) => got.clone(),
-            _ => Vec::new(),
+            Some(Back::Moved { left, got }) => {
+                let stayed = Some(self.from).filter(|from| !left.contains(from));
+                got.iter().copied().chain(stayed).collect()
+            }
+            Some(Back::Folders(_)) => Vec::new(),
+            None => vec![self.from],
         };
         if let Goes::Folders(Some(place)) = self.to
             && !places.contains(&place)
@@ -908,6 +1028,7 @@ impl Undo {
             message: (!absent).then_some(m.id),
             step,
             back,
+            on_server: Vec::new(),
         }))
     }
 }
@@ -953,7 +1074,7 @@ fn save(
         emails: plan.len(),
         not_here: plan.iter().filter(|p| p.message.is_none()).count(),
         undo: match rules.undo() {
-            Some(to) => Some(s.queue.keep_undo(account, to, &plan)?),
+            Some(to) => Some(s.queue.keep_undo(account, rules.from.id, to, &plan)?),
             None => None,
         },
     };
@@ -973,7 +1094,7 @@ fn write(s: &mut State, account: AccountId, plan: Vec<Planned>) -> Result<()> {
     let edits = plan.into_iter().map(|p| {
         let intent = match p.message {
             Some(_) => p.step.intent,
-            None => p.step.intent.absent(),
+            None => p.step.intent.absent(p.on_server),
         };
         (p.step.remote_id, intent)
     });
@@ -995,15 +1116,42 @@ pub(crate) fn rename(conn: &Connection, account: AccountId, old: &str, new: &str
 }
 
 impl Queue {
+    /// The next Messages with waiting changes and their known Folders on the server, by id.
+    fn bases_after(
+        &self,
+        account: AccountId,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<FolderId>)>> {
+        let rows: Vec<(String, Option<String>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT remote_id, folders FROM action_bases
+                 WHERE account = ? AND remote_id > ? ORDER BY remote_id LIMIT ?",
+            )
+            .db()?
+            .query_map(params![account.0, after, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()?;
+        let known = |folders: Option<String>| folders.map_or(Ok(Vec::new()), |f| parse(&f));
+        rows.into_iter()
+            .map(|(id, folders)| Ok((id, known(folders)?)))
+            .collect()
+    }
+
     fn keep_undo(
         &mut self,
         account: AccountId,
+        from: FolderId,
         to: Goes,
         plan: &[Planned],
     ) -> Result<FolderChangeId> {
         // The Messages that are not here are the most in a large change.
         let back = plan.last().and_then(|p| p.back.clone());
-        let undo = Undo { to, back };
+        let undo = Undo { from, to, back };
         let tx = self.conn.transaction().db()?;
         tx.execute(
             "INSERT INTO folder_changes (account, undo) VALUES (?, ?)",

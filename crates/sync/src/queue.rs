@@ -1331,7 +1331,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(&format!(
-            "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread; DROP TABLE actions;
              {}
              PRAGMA user_version=12;
@@ -1408,7 +1408,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
-            "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread;
              PRAGMA user_version=11;
              INSERT INTO draft_mirrors(account,key,revision,deleted,pending,first_pending,due,attempted,location_revision,location) VALUES
@@ -1527,7 +1527,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; DROP TABLE imip_sent;
                  PRAGMA user_version=6;",
@@ -1561,7 +1561,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; PRAGMA user_version=7;",
             )

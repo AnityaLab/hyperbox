@@ -232,11 +232,13 @@ impl Intent {
         }
     }
 
-    /// The same change of a Message that the store does not have.
-    pub fn absent(mut self) -> Self {
+    /// The same change of a Message that the store does not have. `on_server`: its Folders there,
+    /// as far as Hyperbox knows, without the changes that wait.
+    pub fn absent(mut self, on_server: Vec<FolderId>) -> Self {
         self.projection = Projection::Absent;
         if let Some(submit) = &mut self.submit {
             submit.flags = None;
+            submit.folders = on_server;
         }
         self
     }
@@ -783,10 +785,11 @@ impl Settling<'_> {
                 }
             },
         };
-        // Nothing shows a Message that the store does not have, so no sync has to ask for it.
+        // Folders without flags in the base: the store did not have the Message. While it does not,
+        // nothing shows it, and no sync has to ask for it.
         let mut reconcile = !accepted
             && projection.is_none()
-            && self.store.message_state(account, remote)?.is_some();
+            && (folders.is_none() || self.store.message_state(account, remote)?.is_some());
         if accepted {
             match projection {
                 Some(Projection::Flags(flags)) => {
