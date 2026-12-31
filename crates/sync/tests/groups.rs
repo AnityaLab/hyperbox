@@ -457,6 +457,15 @@ async fn server_errors_of_whole_groups_count_for_no_change() {
         sleep(Duration::from_millis(1)).await;
     }
     t.fake.script().apply_answers = std::iter::repeat_n(Err(bug()), 10).collect();
+    // Until a change is alone, no change counts an error.
+    let counted = queue(&t);
+    while !sizes(&t.fake).contains(&1) {
+        sleep(Duration::from_millis(5)).await;
+        let most: Option<i64> = counted
+            .query_row("SELECT max(attempts) FROM actions", [], |r| r.get(0))
+            .unwrap();
+        assert!(sizes(&t.fake).contains(&1) || most == Some(0));
+    }
     let events = listen(&mut t, 60 * 60).await;
 
     assert!(t.fake.script().apply_answers.is_empty());
