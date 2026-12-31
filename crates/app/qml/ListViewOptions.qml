@@ -22,8 +22,13 @@ Item {
     // ("3/folder/Work/2026"), which is also the same on the computer that imports the settings.
     readonly property string key: shell.folderRow ? [shell.scope, "folder", shell.folderRow.remoteId].join("/")
         : [shell.scope, shell.mailbox, ""].join("/")
-    // An older version saved a folder's view by its name, which other folders can have too.
-    readonly property string nameKey: [shell.scope, "", shell.folder].join("/")
+    // An older version saved a folder's view by its name: the path, or only its own name.
+    readonly property string nameKey: {
+        const row = shell.folderRow
+        const keyOf = name => [shell.scope, "", name].join("/")
+        const own = row && !views[keyOf(row.folder)] && shell.rowNamed(shell.scopeAccount?.rows ?? [], row.label)?.id === row.id
+        return keyOf(own ? row.label : shell.folder)
+    }
     // A list of one account has no Account grouping.
     readonly property bool oneAccount: shell.scope >= 0 || shell.singleAccount
     // Sent and Drafts rows show recipients: Sender reads Recipient.

@@ -7,12 +7,12 @@
 use std::collections::HashSet;
 
 use hyperbox_core::contract::model::FolderRole;
-use hyperbox_core::contract::source::RemoteFolder;
+use hyperbox_core::contract::source::{FolderRights, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::folder_names;
 use hyperbox_net::Lane;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::api::{Api, Call};
 use crate::error;
@@ -33,15 +33,24 @@ struct Got {
     list: Vec<Mailbox>,
 }
 
+/// The place, the subscription and the rights are read value by value: a wrong one counts as a
+/// missing one, because an account must not stop for them.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Mailbox {
     id: String,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default, rename = "parentId")]
-    parent_id: Option<String>,
+    #[serde(default)]
+    parent_id: Value,
+    #[serde(default)]
+    sort_order: Value,
+    #[serde(default)]
+    is_subscribed: Value,
+    #[serde(default)]
+    my_rights: Value,
 }
 
 /// The ids of the folders that Hyperbox shows as Trash and Spam.
@@ -97,7 +106,9 @@ pub(crate) async fn folders(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> 
             args: json!({
                 "accountId": account,
                 "ids": chunk,
-                "properties": ["id", "name", "role", "parentId"],
+                "properties": [
+                    "id", "name", "role", "parentId", "sortOrder", "isSubscribed", "myRights",
+                ],
             }),
         })
         .collect();
@@ -116,17 +127,35 @@ pub(crate) async fn folders(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> 
                 .as_deref()
                 .and_then(role)
                 .filter(|role| roles.insert(*role));
-            if mailbox.parent_id.is_none() {
+            let parent = mailbox.parent_id.as_str();
+            if parent.is_none() {
                 top.insert(mailbox.id.clone());
             }
-            let name = mailbox.name.unwrap_or_default();
-            folders.push(RemoteFolder::new(mailbox.id, name, role));
+            folders.push(RemoteFolder {
+                parent: parent.filter(|id| seen.contains(*id)).map(str::to_owned),
+                hidden: mailbox.is_subscribed == false,
+                order: mailbox.sort_order.as_u64().and_then(|n| n.try_into().ok()),
+                rights: rights(&mailbox.my_rights),
+                ..RemoteFolder::new(mailbox.id, mailbox.name.unwrap_or_default(), role)
+            });
         }
     }
     // A server that gives a mailbox no role (a self-hosted one, a folder made by hand): names
     // give the roles that no mailbox has; a localized one only at the top level.
     folder_names::assign_roles(&mut folders, |f| top.contains(&f.remote_id));
     Ok(folders)
+}
+
+/// `myRights`: only a `false` takes a right away.
+fn rights(mine: &Value) -> FolderRights {
+    let may = |right: &str| mine[right] != false;
+    FolderRights {
+        add_mail: may("mayAddItems"),
+        remove_mail: may("mayRemoveItems"),
+        add_folder: may("mayCreateChild"),
+        rename: may("mayRename"),
+        delete: may("mayDelete"),
+    }
 }
 
 /// A JMAP mailbox role (the IANA "IMAP Mailbox Name Attributes" registry, lowercase).
