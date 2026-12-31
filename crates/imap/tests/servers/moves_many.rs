@@ -743,6 +743,69 @@ async fn a_large_archive_goes_back() {
     }
 }
 
+/// The sync that follows a large archive has many pages. An Undo, and a move of other emails, go out
+/// between two of them, and they must not search each mailbox.
+#[tokio::test]
+async fn moves_between_two_pages_of_a_sync_take_few_commands() {
+    for capabilities in [QRESYNC, PLAIN] {
+        let world = inbox(capabilities, 600).await;
+        world.imap.lock().add_mailbox("Work", &[], 201);
+        let source = world.source();
+        let (_, cursor) = sync_all(&source, None, 500).await;
+        let actions: Vec<Action> = (1..=300).map(archive).collect();
+        let results = bulk(&source, &actions).await;
+        assert_eq!(right_ids(&world, &results), 0);
+        // A new email, and its copy that a later page has.
+        {
+            let mut s = world.imap.lock();
+            for n in 1..=50 {
+                let new = message(&format!("new-{n}@example.com"), "one");
+                let uid = s.append("INBOX", &new, DAY1, &[]);
+                s.copy("INBOX", uid, "Work");
+            }
+        }
+        let page = source.sync(Some(&cursor), 50).await.unwrap();
+        assert!(page.more);
+        let shown = ids_of(&[page.changes]);
+        assert!(shown["new-1@example.com"].starts_with("INBOX"), "{shown:?}");
+        world.imap.lock().log.clear();
+
+        let back = results.iter().map(|result| match result {
+            Ok(Applied::Renamed(id)) => Action::Move {
+                remote_id: id.clone(),
+                add: vec!["INBOX".into()],
+                remove: vec!["Archive".into()],
+            },
+            other => panic!("{other:?}"),
+        });
+        let results = bulk(&source, &back.collect::<Vec<_>>()).await;
+        assert_eq!(right_ids(&world, &results), 0);
+        let others: Vec<Action> = (301..=600).map(archive).collect();
+        let results = bulk(&source, &others).await;
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, Ok(Applied::Renamed(_))))
+        );
+        let sent = commands(&world.imap.lock()).len();
+        println!("two moves between two pages: {sent} commands");
+        assert!(sent <= 10, "{sent} commands");
+        for (uid, target) in (1..=300)
+            .map(|uid| (uid, "INBOX"))
+            .chain([(301, "Archive"), (600, "Archive")])
+        {
+            assert_eq!(places(&world)[&original(uid)], [target], "{uid}");
+        }
+
+        let trash = Action::Trash {
+            remote_id: shown["new-1@example.com"].clone(),
+        };
+        assert!(bulk(&source, &[trash]).await[0].is_ok());
+        let new = &places(&world)["new-1@example.com"];
+        assert!(new.iter().all(|path| path == "Trash"), "{new:?}");
+    }
+}
+
 /// An email with another copy gets the id of a copy after its move. The page that takes the old id
 /// away gives the email with all its mailboxes, also when the target has more new emails than a
 /// page: the store keeps its row, so an Undo finds it.

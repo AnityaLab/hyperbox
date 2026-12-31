@@ -369,7 +369,7 @@ impl ImapSource {
         if let Ok((changes, _)) = &result {
             self.learn_copies(&changes.cursor).await;
             let mut marks = self.copy_marks.lock().await;
-            marks.recent.synced(!changes.more);
+            marks.recent.synced(since, changes);
             waiting = marks.send_waiting(&mut c, !changes.more).await;
         }
         let (changes, copies) = match waiting {

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hyperbox_core::contract::model::FolderRole;
-use hyperbox_core::contract::source::{Action, Applied, RemoteFolder};
+use hyperbox_core::contract::source::{Action, Applied, Change, Changes, RemoteFolder, SyncCursor};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_mime::headers;
 
@@ -42,8 +42,10 @@ struct Identity {
 /// What the moves know since the last sync.
 #[derive(Default)]
 pub(crate) struct Recent {
-    /// The state is the one of a complete sync, so it has each copy of its Messages.
+    /// A sync was complete, so the state had each copy of its Messages.
     complete: bool,
+    /// Messages of a sync that goes on. Their other copies can come in its next pages.
+    fresh: HashSet<String>,
     /// New ids of moved Messages without another copy.
     alone: HashSet<String>,
     /// Messages that got a copy.
@@ -55,13 +57,23 @@ pub(crate) struct Recent {
 }
 
 impl Recent {
-    /// After a sync. A `complete` one knows what the moves before it did.
-    pub(crate) fn synced(&mut self, complete: bool) {
-        self.complete = complete;
-        if complete {
-            self.alone.clear();
-            self.copied.clear();
-            self.landed = Arc::default();
+    /// After a page of a sync, from the start of the state or `since` an earlier one. The last
+    /// page knows what the moves before it did. A long sync has many pages, and a move between
+    /// two of them must not search each mailbox for the emails that an earlier sync knew.
+    pub(crate) fn synced(&mut self, since: Option<&SyncCursor>, page: &Changes) {
+        if !page.more {
+            *self = Self {
+                complete: true,
+                cut: std::mem::take(&mut self.cut),
+                ..Self::default()
+            };
+            return;
+        }
+        self.complete &= since.is_some();
+        for change in &page.changes {
+            if let Change::Summary(mail) = change {
+                self.fresh.insert(mail.remote_id.clone());
+            }
         }
     }
 
@@ -71,12 +83,12 @@ impl Recent {
     }
 
     pub(crate) fn is_alone(&self, remote_id: &str) -> bool {
-        self.alone.contains(remote_id) && self.trusts(remote_id)
+        self.alone.contains(remote_id) && !self.copied.contains(remote_id)
     }
 
     /// The state of the last sync has all copies of the Message.
     pub(crate) fn trusts(&self, remote_id: &str) -> bool {
-        self.complete && !self.copied.contains(remote_id)
+        self.complete && !self.copied.contains(remote_id) && !self.fresh.contains(remote_id)
     }
 }
 
