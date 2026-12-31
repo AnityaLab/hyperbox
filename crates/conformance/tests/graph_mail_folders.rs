@@ -65,6 +65,16 @@ const PERSONAL: [&str; 16] = [
     "Work/2026",
 ];
 
+/// The folders that show when Graph does not give the classes.
+const NOT_MAIL: [&str; 6] = [
+    "Calendar",
+    "Calendar/Birthdays",
+    "Contacts",
+    "Journal",
+    "Notes",
+    "Tasks",
+];
+
 fn without(paths: &[&str], gone: &[&str]) -> Vec<String> {
     let kept = paths.iter().filter(|p| !gone.contains(p));
     kept.map(|p| p.to_string()).collect()
@@ -86,6 +96,12 @@ fn asked(fake: &FakeGraphMail) -> Vec<String> {
     let seen = fake.take_seen().into_iter();
     seen.map(|s| s.path.replace("/v1.0/me/mailFolders", ""))
         .collect()
+}
+
+/// The requests for classes since the last look.
+fn expand(fake: &FakeGraphMail) -> usize {
+    let seen = fake.take_seen().into_iter();
+    seen.filter(|s| s.query.contains("expand")).count()
 }
 
 fn full_lists(asked: &[String]) -> usize {
@@ -121,33 +137,66 @@ async fn the_list_is_the_one_of_outlook_on_the_web() {
 
 #[tokio::test]
 async fn refused_classes_do_not_stop_the_list_and_are_asked_once() {
-    for refusal in [
-        (400, "ErrorInvalidRequest"),
-        (403, "ErrorAccessDenied"),
-        (500, "ErrorInternalServerError"),
-    ] {
+    for refusal in [(400, "ErrorInvalidRequest"), (403, "ErrorAccessDenied")] {
         let (fake, mail) = personal().await;
         fake.state().refused_expand = Some(refusal);
-        let all = [
-            "Calendar",
-            "Calendar/Birthdays",
-            "Contacts",
-            "Journal",
-            "Notes",
-            "Tasks",
-        ];
+        let all = NOT_MAIL;
         assert_eq!(listed(&mail).await, with(&PERSONAL, &all), "{refusal:?}");
-        let expand = |fake: &FakeGraphMail| {
-            let seen = fake.take_seen().into_iter();
-            seen.filter(|s| s.query.contains("expand")).count()
-        };
         assert_eq!(expand(&fake), 1);
         fake.state()
             .folders
             .push(FakeFolder::new("f-new", "New", None));
         assert_eq!(listed(&mail).await.len(), PERSONAL.len() + all.len() + 1);
+        fake.state().refused_expand = None;
+        for _ in 0..3 {
+            mail.folders().await.unwrap();
+        }
         assert_eq!(expand(&fake), 0, "the session remembers it");
     }
+}
+
+#[tokio::test]
+async fn one_server_error_on_the_classes_is_over_with_the_next_sync() {
+    for status in [500, 502, 504] {
+        let (fake, mail) = personal().await;
+        fake.state().refused_expand = Some((status, "ErrorInternalServerError"));
+        assert_eq!(listed(&mail).await, with(&PERSONAL, &NOT_MAIL), "{status}");
+        fake.state().refused_expand = None;
+        // Nothing changed on the server: the delta says "same".
+        assert_eq!(listed(&mail).await, PERSONAL, "{status}");
+        asked(&fake);
+        assert_eq!(listed(&mail).await, PERSONAL);
+        assert_eq!(asked(&fake), ["/delta"]);
+    }
+}
+
+#[tokio::test]
+async fn a_server_error_that_stays_costs_two_requests_an_hour() {
+    let fake = FakeGraphMail::start().await;
+    fake.state().folders = vec![
+        FakeFolder::new(INBOX, "Inbox", None).known_as("inbox"),
+        FakeFolder::new("f-tasks", "Tasks", None).of_class("IPF.Task"),
+    ];
+    fake.state().refused_expand = Some((500, "ErrorInternalServerError"));
+    let mail = source(&fake);
+    let all = ["Inbox", "Tasks"];
+    // The first list and the next one ask.
+    for _ in 0..2 {
+        assert_eq!(listed(&mail).await, all);
+        assert_eq!(expand(&fake), 1);
+    }
+    for _ in 0..60 {
+        assert_eq!(listed(&mail).await, all);
+        assert_eq!(asked(&fake), ["/delta"]);
+    }
+    assert_eq!(listed(&mail).await, all);
+    assert_eq!(
+        asked(&fake),
+        ["/delta", "", ""],
+        "the list with and without"
+    );
+    listed(&mail).await;
+    assert_eq!(asked(&fake), ["/delta"], "it rests again");
 }
 
 #[tokio::test]

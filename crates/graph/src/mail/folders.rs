@@ -11,7 +11,8 @@
 //! list is a small fault, a hidden mail folder is a large one.
 //!
 //! Microsoft documents the class for one folder, not for a list. When Graph refuses a list that
-//! asks for it, the same list is read without it, and so are the next ones of this `GraphMail`.
+//! asks for it, the same list is read without it. After a 4xx so are the next ones of this
+//! `GraphMail`; after a server error the next sync asks again, and then once an hour.
 //!
 //! The engine removes a folder that is not in the list, with its mail. So a list that Graph gave
 //! only in part is never shown as a whole one: a folder whose children Graph refuses keeps the
@@ -45,6 +46,8 @@ const EXPAND_CLASS: &str = "singleValueExtendedProperties($filter=id eq 'String 
 /// The lists read in full after a refused `mailFolders/delta`, before it is asked again. At one
 /// sync a minute this is an hour: a mailbox that is full stays full for longer than one sync.
 const LISTS_WITHOUT_DELTA: u32 = 60;
+/// The syncs without the classes after two server errors in a row: an hour too.
+const SYNCS_WITHOUT_CLASSES: u32 = 60;
 
 /// The well-known names with a role.
 const ROLES: [(&str, FolderRole); 6] = [
@@ -102,10 +105,48 @@ pub(crate) struct Memory {
     followed: Option<Followed>,
     /// Lists to read before the delta is asked again.
     without_delta: u32,
-    /// Graph refused a list with the classes and gave it without them.
-    classes_refused: bool,
+    ask_classes: AskClasses,
     /// The classes that Graph gave: a list without them leaves out the same folders.
     classes: HashMap<String, String>,
+}
+
+/// Whether a list asks for the classes of its folders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AskClasses {
+    #[default]
+    Yes,
+    /// Again, after a server error: this list is read also when nothing changed.
+    Again,
+    /// Not now: after a server error, this many syncs go by before it asks again.
+    Rest(u32),
+    /// Graph refused them (a 4xx): never again in this `GraphMail`.
+    Never,
+}
+
+impl AskClasses {
+    fn now(self) -> bool {
+        matches!(self, Self::Yes | Self::Again)
+    }
+
+    /// At the start of a sync: `true` when it is time to ask again.
+    fn is_due(&mut self) -> bool {
+        *self = match *self {
+            Self::Rest(0) => Self::Again,
+            Self::Rest(left) => Self::Rest(left - 1),
+            other => other,
+        };
+        *self == Self::Again
+    }
+
+    /// Graph gave the list only without the classes, after this answer to one with them. One
+    /// server error can be a short fault, so the next sync asks again; after two, a rest.
+    fn failed(&mut self, status: StatusCode) {
+        *self = match self {
+            _ if status.is_client_error() => Self::Never,
+            Self::Again => Self::Rest(SYNCS_WITHOUT_CLASSES),
+            _ => Self::Rest(0),
+        };
+    }
 }
 
 #[derive(Debug)]
@@ -216,12 +257,14 @@ impl WellKnown {
 impl GraphMail {
     /// Every synced folder, the Inbox first, parents before their children.
     pub(crate) async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
-        let (last, followed) = {
-            let memory = self.folders.lock().unwrap();
-            (memory.last.clone(), memory.followed.clone())
+        let (last, followed, classes_due) = {
+            let mut memory = self.folders.lock().unwrap();
+            let due = memory.ask_classes.is_due();
+            (memory.last.clone(), memory.followed.clone(), due)
         };
         let mut place = match (followed, &last) {
             (Some(place), Some(last)) if last.whole => match self.folder_changes(place).await? {
+                Told::Same(place) if classes_due => Some(place),
                 Told::Same(place) => {
                     self.folders.lock().unwrap().followed = Some(place);
                     return Ok(last.folders.clone());
@@ -248,6 +291,9 @@ impl GraphMail {
         let mut memory = self.folders.lock().unwrap();
         memory.last = Some(Arc::new(listed));
         memory.followed = place;
+        if memory.ask_classes == AskClasses::Again {
+            memory.ask_classes = AskClasses::Yes;
+        }
         Ok(folders)
     }
 
@@ -354,14 +400,15 @@ impl GraphMail {
     /// refuses them; its answer when it refuses the list itself. A failure that is about the
     /// account is an error.
     async fn list(&self, parent: Option<&str>) -> Result<std::result::Result<Vec<Row>, Answer>> {
-        let with_classes = !self.folders.lock().unwrap().classes_refused;
-        if with_classes {
+        let mut refused = None;
+        if self.folders.lock().unwrap().ask_classes.now() {
             match self.pages(parent, true).await? {
                 Err(answer) if !is_gone(&answer) => {
                     log::info!(
-                        "Microsoft Graph refused the classes of folders: {}",
+                        "Microsoft Graph gave no classes of folders: {}",
                         answer.status
                     );
+                    refused = Some(answer.status);
                 }
                 read => {
                     let rows = read.iter().flatten();
@@ -372,8 +419,8 @@ impl GraphMail {
             }
         }
         let read = self.pages(parent, false).await?;
-        if with_classes && read.is_ok() {
-            self.folders.lock().unwrap().classes_refused = true;
+        if let (Some(status), Ok(_)) = (refused, &read) {
+            self.folders.lock().unwrap().ask_classes.failed(status);
         }
         Ok(read)
     }
