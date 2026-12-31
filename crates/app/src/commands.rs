@@ -510,9 +510,10 @@ mod tests {
             (ThreadMark::Unstar, [READ, READ, NEW]),
         ] {
             let before = marks(&t.engine, thread).await;
-            let undo = mark_thread(&t.engine, thread, mark).await.unwrap();
+            let marked = mark_threads(&t.engine, vec![thread], mark).await.unwrap();
             assert_eq!(marks(&t.engine, thread).await, after, "{mark:?}");
-            steps.push((undo, before));
+            assert_eq!(marked.changed, 1, "threads, not messages");
+            steps.push((marked.undo, before));
         }
         for (steps, before) in steps.into_iter().rev() {
             undo(&t.engine, saved(steps)).await.unwrap();
