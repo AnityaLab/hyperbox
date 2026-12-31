@@ -65,6 +65,8 @@ pub struct Recorded {
     pub sent: Vec<(Vec<u8>, Option<String>)>,
     /// Each appended message: Folder, bytes and flags.
     pub appended: Vec<(String, Vec<u8>, Flags)>,
+    /// The hidden Folders.
+    pub hidden: HashSet<String>,
     /// The Messages deleted for good.
     pub gone: HashSet<String>,
 }
@@ -337,11 +339,27 @@ impl MailSource for DemoSource {
             server_search: false,
             draft_mirror: true,
             body_on_demand: true,
+            hide_folder: true,
         })))
     }
 
     fn folders(&self) -> BoxFuture<'_, Result<Vec<RemoteFolder>>> {
-        Box::pin(std::future::ready(Ok(self.folders.clone())))
+        let hidden = &self.record().hidden;
+        let folders = self.folders.iter().cloned().map(|f| RemoteFolder {
+            hidden: hidden.contains(&f.remote_id),
+            ..f
+        });
+        Box::pin(std::future::ready(Ok(folders.collect())))
+    }
+
+    fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
+        let list = &mut self.record().hidden;
+        if hidden {
+            list.insert(folder.to_owned());
+        } else {
+            list.remove(folder);
+        }
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// A first sync serves the mail newest first, `limit` Messages a call. The demo mail never

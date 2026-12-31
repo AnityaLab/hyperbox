@@ -19,7 +19,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use hyperbox_core::contract::model::Flags;
 use hyperbox_core::contract::source::{DeltaKind, FolderRights, MailCapabilities, PushKind};
 use hyperbox_core::contract::{Error, Result};
-use hyperbox_net::Lane;
+use hyperbox_net::{Lane, Pass};
 use imap_proto::rfc4315::UidSetMember;
 use imap_proto::{
     AttributeValue, BodyStructure, Capability, MailboxDatum, NameAttribute, Outcome, Response,
@@ -33,6 +33,7 @@ use crate::namespace::Namespaces;
 use crate::net::Conn;
 use crate::rights::folder_rights;
 use crate::settings::{Secret, Security, Server, bearer_failure, plain};
+use crate::subscriptions::Subscriptions;
 use crate::uidset::{self, UidSet};
 
 /// How many bytes the client reads for one command, its untagged answers included. A server
@@ -383,6 +384,7 @@ impl Session {
             server_search: true,
             draft_mirror: true,
             body_on_demand: true,
+            hide_folder: true,
         }
     }
 
@@ -553,33 +555,59 @@ impl Session {
 
     /// The mailboxes of the account, and the rows without mail above them.
     pub(crate) async fn tree(&mut self) -> Result<Tree> {
-        let list = Command::new("LIST")
-            .string("")
-            .string("*")
-            .budget(Budget::Listing);
-        let answer = self
-            .run(list, |r| {
-                matches!(r, Response::MailboxData(MailboxDatum::List(_)))
-            })
+        let answer = self.run(list_all(), is_listed).await?;
+        Ok(self.tree_of(answer))
+    }
+
+    /// [`Self::tree`], and the subscriptions in the same round trip. `None` for them when the
+    /// server refuses to tell them.
+    pub(crate) async fn tree_with_subscriptions(
+        &mut self,
+    ) -> Result<(Tree, Option<Subscriptions>)> {
+        let subscribed = if self.has("LIST-EXTENDED") {
+            Command::new("LIST").raw("(SUBSCRIBED)")
+        } else {
+            Command::new("LSUB")
+        };
+        let subscribed = subscribed.string("").string("*");
+        // With a selection option a server can leave out mailboxes and roles, so the plain LIST
+        // gives the tree.
+        let mut groups = self
+            .grouped(vec![list_all(), subscribed], is_listed)
             .await?;
-        let listed: Vec<_> = answer
-            .into_iter()
-            .filter_map(|r| match r {
-                Response::MailboxData(MailboxDatum::List(l)) => Some(Listed {
-                    path: unquote(&l.name),
-                    delimiter: l.delimiter.map(Cow::into_owned),
-                    attributes: l.name_attributes,
-                }),
-                _ => None,
-            })
-            .collect();
+        let subscribed = groups.pop().and_then(Result::ok);
+        let answer = groups.pop().unwrap_or_else(|| Ok(Vec::new()))?;
+        let paths = |lines| listed_lines(lines).into_iter().map(|l| l.path).collect();
+        Ok((self.tree_of(answer), subscribed.map(paths)))
+    }
+
+    fn tree_of(&mut self, answer: Vec<Response<'static>>) -> Tree {
+        let listed = listed_lines(answer);
         if self.gmail() {
             let tree = crate::folders::gmail_folders(listed);
             self.gmail_folders = Some(tree.mailboxes.clone());
-            Ok(tree)
+            tree
         } else {
-            Ok(crate::folders::folders(listed))
+            crate::folders::folders(listed)
         }
+    }
+
+    pub(crate) async fn subscribe(&mut self, path: &str, on: bool) -> Result<()> {
+        let command = Command::new(if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" });
+        self.run(command.mailbox(path)?, |_| false).await?;
+        Ok(())
+    }
+
+    /// Subscribes to these mailboxes, and gives the answer for each.
+    pub(crate) async fn subscribe_many(&mut self, paths: &[String]) -> Result<Vec<Result<()>>> {
+        let mut answers = Vec::new();
+        for part in paths.chunks(TOGETHER) {
+            let command = |path: &String| Command::new("SUBSCRIBE").mailbox(path);
+            let commands = part.iter().map(command).collect::<Result<_>>()?;
+            let part = self.grouped(commands, |_| false).await?;
+            answers.extend(part.into_iter().map(|answer| answer.map(drop)));
+        }
+        Ok(answers)
     }
 
     /// The server tells what the user may do in a mailbox.
@@ -1476,19 +1504,7 @@ impl Session {
                         outcome,
                     },
                 )) => {
-                    let text = info(&outcome);
-                    if is_throttled(text) {
-                        self.limits.throttled(pass).await;
-                        return Err(Error::Server {
-                            message: format!("{name}: the server closed the connection: {text}"),
-                            retry_after: Some(THROTTLE_SECS),
-                        }
-                        .into());
-                    }
-                    return Err(Error::Offline(format!(
-                        "the server closed the connection: {text}"
-                    ))
-                    .into());
+                    return Err(self.closed(name, info(&outcome), Some(pass)).await.into());
                 }
                 Ok((_, response)) if keep(&response) => answer.push(response.into_owned()),
                 Ok(_) => {}
@@ -1516,17 +1532,32 @@ impl Session {
         commands: Vec<Command>,
         keep: impl Fn(&Response<'_>) -> bool,
     ) -> Result<Vec<Response<'static>>> {
-        let mut answers = Vec::new();
+        let groups = self.grouped(commands, keep).await?;
+        Ok(groups
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect())
+    }
+
+    /// Sends the commands together and gives the answer of each, or its refusal. A server answers in the order of the commands when a line does not tell which one it
+    /// belongs to (RFC 3501 5.5), so a line is of the first command without its tagged end.
+    async fn grouped(
+        &mut self,
+        commands: Vec<Command>,
+        keep: impl Fn(&Response<'_>) -> bool,
+    ) -> Result<Vec<Result<Vec<Response<'static>>>>> {
+        let mut groups: Vec<_> = commands.iter().map(|_| Ok(Vec::new())).collect();
         let mut open = Vec::new();
         let mut text = Vec::new();
         let mut last_pass = None;
         self.conn.set_budget(Budget::Listing as usize);
-        for command in commands {
+        for (i, command) in commands.into_iter().enumerate() {
             let [Part::Text(line)] = command.parts.as_slice() else {
                 // A literal waits for the go-ahead of the server, so it goes alone.
                 match self.run(command, &keep).await {
-                    Ok(lines) => answers.extend(lines),
-                    Err(_) if self.refusal.is_some() && self.usable() => {}
+                    Ok(lines) => groups[i] = Ok(lines),
+                    Err(e) if self.refusal.is_some() && self.usable() => groups[i] = Err(e),
                     Err(e) => return Err(e),
                 }
                 continue;
@@ -1534,14 +1565,25 @@ impl Session {
             last_pass = Some(self.limits.admit(self.lane).await);
             let tag = self.tag();
             text.extend_from_slice(format!("{tag} {line}\r\n").as_bytes());
-            open.push(tag);
+            open.push((tag, command.name, i));
         }
         self.conn.write(&text).await?;
         while !open.is_empty() {
             let line = self.read().await?;
             match Response::parse(&line) {
-                Ok((_, Response::Done { tag, outcome, .. })) if open.contains(&tag.0) => {
-                    open.retain(|open| *open != tag.0);
+                Ok((
+                    _,
+                    Response::Done {
+                        tag,
+                        status,
+                        outcome,
+                    },
+                )) if open.iter().any(|(open, ..)| *open == tag.0) => {
+                    let at = open.iter().position(|(open, ..)| *open == tag.0);
+                    let (_, name, i) = open.remove(at.expect("the guard found it"));
+                    if let Err(e) = check(name, status, &outcome, false) {
+                        groups[i] = Err(e.into_error());
+                    }
                     if is_throttled(info(&outcome))
                         && let Some(pass) = last_pass.take()
                     {
@@ -1555,19 +1597,34 @@ impl Session {
                         outcome,
                     },
                 )) => {
-                    return Err(Error::Offline(format!(
-                        "the server closed the connection: {}",
-                        info(&outcome)
-                    )));
+                    return Err(self.closed(open[0].1, info(&outcome), last_pass).await);
                 }
-                Ok((_, response)) if keep(&response) => answers.push(response.into_owned()),
+                Ok((_, response)) if keep(&response) => {
+                    if let Ok(lines) = &mut groups[open[0].2] {
+                        lines.push(response.into_owned());
+                    }
+                }
                 Ok(_) => {}
                 Err(_) if line.starts_with(b"* ") => {}
                 Err(_) => return Err(unexpected(&line)),
             }
         }
         self.last_used = Instant::now();
-        Ok(answers)
+        Ok(groups)
+    }
+
+    /// The error of an untagged BYE. A throttled one holds the account.
+    async fn closed(&self, name: &str, text: &str, pass: Option<Pass>) -> Error {
+        if !is_throttled(text) {
+            return Error::Offline(format!("the server closed the connection: {text}"));
+        }
+        if let Some(pass) = pass {
+            self.limits.throttled(pass).await;
+        }
+        Error::Server {
+            message: format!("{name}: the server closed the connection: {text}"),
+            retry_after: Some(THROTTLE_SECS),
+        }
     }
 
     async fn send(&mut self, tag: &str, command: Command) -> std::result::Result<(), ReplyError> {
@@ -1981,6 +2038,30 @@ fn listed(set: &[UidSetMember], most: usize) -> Option<Vec<u32>> {
 
 fn is_capabilities(response: &Response<'_>) -> bool {
     matches!(response, Response::Capabilities(_))
+}
+
+fn list_all() -> Command {
+    Command::new("LIST")
+        .string("")
+        .string("*")
+        .budget(Budget::Listing)
+}
+
+/// A line of LIST or of LSUB: the parser gives both as the same.
+fn is_listed(r: &Response<'_>) -> bool {
+    matches!(r, Response::MailboxData(MailboxDatum::List(_)))
+}
+
+fn listed_lines(answer: Vec<Response<'static>>) -> Vec<Listed> {
+    let lines = answer.into_iter().filter_map(|r| match r {
+        Response::MailboxData(MailboxDatum::List(l)) => Some(Listed {
+            path: unquote(&l.name),
+            delimiter: l.delimiter.map(Cow::into_owned),
+            attributes: l.name_attributes,
+        }),
+        _ => None,
+    });
+    lines.collect()
 }
 
 /// INBOX is case-insensitive; other names are compared as they are.

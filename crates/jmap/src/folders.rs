@@ -3,6 +3,9 @@
 //!
 //! A mailbox list that changed between two query pages (a new `queryState`) is `Server`: a
 //! later try reads it whole. A missing folder would look like a deleted one to the engine.
+//!
+//! `isSubscribed` says which folders are hidden. On a server that does not subscribe a user to
+//! each new mailbox, it says something only when one folder without a role has it.
 
 use std::collections::HashSet;
 
@@ -12,7 +15,7 @@ use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::folder_names;
 use hyperbox_net::Lane;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::api::{Api, Call};
 use crate::error;
@@ -63,6 +66,97 @@ pub(crate) async fn trash_and_spam(api: &Api) -> Result<Vec<String>> {
 }
 
 pub(crate) async fn folders(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> {
+    let mut folders = listed(api, lane).await?;
+    let count = subscriptions_count(api, &folders);
+    for folder in &mut folders {
+        folder.hidden &= count && folder.role.is_none();
+    }
+    Ok(folders)
+}
+
+fn subscriptions_count(api: &Api, listed: &[RemoteFolder]) -> bool {
+    api.subscribes_new_mailboxes() || listed.iter().any(|f| f.role.is_none() && !f.hidden)
+}
+
+/// Hides one folder, or shows it. Each other one stays as it is for the user.
+pub(crate) async fn set_hidden(api: &Api, id: &str, hidden: bool) -> Result<()> {
+    let listed = listed(api, Lane::Now).await?;
+    let Some(target) = listed.iter().find(|f| f.remote_id == id) else {
+        return Err(gone());
+    };
+    if target.role.is_some() {
+        return Err(Error::Rejected("this folder always shows".into()));
+    }
+    let known = api.subscribes_new_mailboxes();
+    let others = || {
+        let others = listed.iter().filter(|f| f.role.is_none());
+        others.filter(|f| f.remote_id != id)
+    };
+    if hidden && !known && !others().any(|f| !f.hidden) {
+        // Without one other folder that shows, no value says that this one is hidden.
+        let all: Vec<&str> = others().map(|f| &*f.remote_id).collect();
+        if all.is_empty() || subscriptions_count(api, &listed) {
+            return Err(Error::Rejected(
+                "this server does not hide the only folder that shows".into(),
+            ));
+        }
+        return subscribe_all(api, &all).await;
+    }
+    if target.hidden == hidden || !subscriptions_count(api, &listed) {
+        return Ok(());
+    }
+    subscribe(api, &[id], !hidden).await?.remove(0)
+}
+
+/// Subscribes to all of these, or to none: with only a part of them, the others go away.
+async fn subscribe_all(api: &Api, ids: &[&str]) -> Result<()> {
+    let answers = subscribe(api, ids, true).await?;
+    let done = ids.iter().zip(&answers).filter(|(_, a)| a.is_ok());
+    let done: Vec<&str> = done.map(|(id, _)| *id).collect();
+    // A folder that is gone needs nothing.
+    let refused = |a: &Result<()>| a.is_err() && !matches!(a, Err(Error::NotFound(_)));
+    let Some(refusal) = answers.into_iter().find(refused) else {
+        return Ok(());
+    };
+    subscribe(api, &done, false).await?;
+    refusal
+}
+
+/// The answer of the server for each folder.
+async fn subscribe(api: &Api, ids: &[&str], on: bool) -> Result<Vec<Result<()>>> {
+    const SET: &str = "Mailbox/set";
+    let session = api.session_in(Lane::Now).await?;
+    let mut answers = Vec::with_capacity(ids.len());
+    for part in ids.chunks(session.limits.set_objects) {
+        let patch = |id: &&str| ((*id).to_owned(), json!({ "isSubscribed": on }));
+        let update: Map<_, _> = part.iter().map(patch).collect();
+        let call = Call {
+            name: SET,
+            args: json!({ "accountId": session.account, "update": update }),
+        };
+        let answer = api.set(call, Lane::Now).await?;
+        let answer = answer.ok_or_else(error::call_too_large)?;
+        answers.extend(part.iter().map(|id| {
+            // The value in `updated` can be null.
+            if answer["updated"].get(id).is_some() {
+                return Ok(());
+            }
+            match answer["notUpdated"].get(id) {
+                Some(refusal) if refusal["type"] == "notFound" => Err(gone()),
+                Some(refusal) => Err(error::from_set(SET, refusal)),
+                None => Err(error::unreadable()),
+            }
+        }));
+    }
+    Ok(answers)
+}
+
+fn gone() -> Error {
+    Error::NotFound("the server does not have this folder".into())
+}
+
+/// The folders with `isSubscribed` as the server gives it: `hidden` is only its opposite here.
+async fn listed(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> {
     let session = api.session_in(lane).await?;
     let account = session.account.clone();
     let page = session.limits.objects;

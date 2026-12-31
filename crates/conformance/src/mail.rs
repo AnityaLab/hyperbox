@@ -76,6 +76,16 @@ pub struct Script {
     pub short_answer: Option<usize>,
     /// `folders` panics (a bug in a source).
     pub panic_on_folders: bool,
+    /// `folders` reads the list, then waits this long before it answers.
+    pub folders_delay: Option<Duration>,
+    /// Answers to `set_hidden`, in order; `Ok` when none is left. The `apply` delays and
+    /// `lose_next_answer` count for it too.
+    pub hide_answers: VecDeque<Result<()>>,
+    /// The connection ends in the next `set_hidden`: these Folders are hidden, and not the one
+    /// that it names (IMAP, when the first hide makes the server count the subscriptions).
+    pub cut_hide: Option<Vec<String>>,
+    /// Every `set_hidden` that the server got.
+    pub hides: Vec<(String, bool)>,
     /// The next `apply` acts, then answers `Offline` (the answer was lost).
     pub lose_next_answer: bool,
     /// Answers to `sync` for one cursor, before `pages`.
@@ -509,6 +519,7 @@ impl MailSource for Fake {
             server_search: true,
             draft_mirror: !s.no_draft_mirror,
             body_on_demand: true,
+            hide_folder: true,
         });
         Box::pin(std::future::ready(r))
     }
@@ -516,11 +527,49 @@ impl MailSource for Fake {
     fn folders(&self) -> BoxFuture<'_, Result<Vec<RemoteFolder>>> {
         let r = self
             .call("folders")
-            .map(|s| (s.folders.clone(), s.panic_on_folders));
+            .map(|s| (s.folders.clone(), s.panic_on_folders, s.folders_delay));
         Box::pin(async move {
-            let (folders, panic) = r?;
+            let (folders, panic, delay) = r?;
             assert!(!panic, "the fake source fails on purpose");
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
             Ok(folders)
+        })
+    }
+
+    fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let delay = self.call("set_hidden")?.apply_delay;
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            let (lost, delay) = {
+                let mut s = self.script();
+                s.hides.push((folder.to_owned(), hidden));
+                s.hide_answers.pop_front().unwrap_or(Ok(()))?;
+                let cut = s.cut_hide.take();
+                let changed = cut.clone().unwrap_or_else(|| vec![folder.to_owned()]);
+                let mut found = false;
+                for f in &mut s.folders {
+                    if changed.contains(&f.remote_id) {
+                        f.hidden = hidden;
+                        found = true;
+                    }
+                }
+                if !found && cut.is_none() {
+                    return Err(Error::NotFound("unknown folder".into()));
+                }
+                let lost = std::mem::take(&mut s.lose_next_answer);
+                (lost || cut.is_some(), s.answer_delay)
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if lost {
+                return Err(Error::Offline("connection lost".into()));
+            }
+            Ok(())
         })
     }
 

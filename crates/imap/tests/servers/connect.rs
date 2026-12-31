@@ -60,6 +60,7 @@ async fn capabilities_come_from_capability_after_sign_in() {
             server_search: true,
             draft_mirror: true,
             body_on_demand: true,
+            hide_folder: true,
         }
     );
     assert!(capabilities(&["UIDPLUS"], false).await.moves);

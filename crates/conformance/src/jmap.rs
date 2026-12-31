@@ -111,6 +111,8 @@ pub struct JmapState {
     pub refuse_set: Option<String>,
     /// An `Email/set` with more objects is `requestTooLarge`, whatever the session says.
     pub max_set: Option<usize>,
+    /// `Mailbox/set` refuses to update these with this SetError type.
+    pub refused_mailboxes: HashMap<String, String>,
     /// By the number of the `Email/set` request, from 1.
     pub set_faults: HashMap<usize, SetFault>,
     /// The time before each API answer.
@@ -279,6 +281,7 @@ impl FakeJmap {
             after_email_get: None,
             refuse_set: None,
             max_set: None,
+            refused_mailboxes: HashMap::new(),
             set_faults: HashMap::new(),
             delay: Duration::ZERO,
             sets: 0,
@@ -362,6 +365,26 @@ impl FakeJmap {
 impl JmapState {
     fn mailbox_ids(&self) -> Vec<Value> {
         self.mailboxes.iter().map(|m| m["id"].clone()).collect()
+    }
+
+    /// One `/set` with more objects than the server takes is refused.
+    fn takes(&self, args: &Value) -> Result<(), String> {
+        let objects: usize = ["create", "update", "destroy"]
+            .iter()
+            .map(|kind| match &args[*kind] {
+                Value::Object(map) => map.len(),
+                Value::Array(ids) => ids.len(),
+                _ => 0,
+            })
+            .sum();
+        let told = self.session["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInSet"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map_or(usize::MAX, |n| n as usize);
+        if objects > told.min(self.max_set.unwrap_or(usize::MAX)) {
+            return Err("requestTooLarge".into());
+        }
+        Ok(())
     }
 
     /// A new Email (see [`email`]) and its raw message: one change.
@@ -910,27 +933,41 @@ fn method(
                 "notCreated": not_made,
             }))
         }
+        "Mailbox/set" => {
+            state.takes(args)?;
+            let mut updated = serde_json::Map::new();
+            let mut not_updated = serde_json::Map::new();
+            for (id, patch) in args["update"].as_object().cloned().unwrap_or_default() {
+                let refusal = state.refused_mailboxes.get(&id).cloned();
+                let mailbox = state.mailboxes.iter_mut().find(|m| m["id"] == id);
+                match (refusal, mailbox) {
+                    (Some(kind), _) => {
+                        not_updated.insert(id, json!({ "type": kind }));
+                    }
+                    (None, None) => {
+                        not_updated.insert(id, json!({ "type": "notFound" }));
+                    }
+                    (None, Some(mailbox)) => {
+                        for (property, value) in patch.as_object().cloned().unwrap_or_default() {
+                            mailbox[property] = value;
+                        }
+                        updated.insert(id, Value::Null);
+                    }
+                }
+            }
+            Ok(json!({
+                "accountId": ACCOUNT,
+                "newState": "m2",
+                "updated": updated,
+                "notUpdated": not_updated,
+            }))
+        }
         "Email/set" => {
             let known = args["ifInState"].as_str();
             if known.is_some_and(|known| known != format!("e{}", state.email_state)) {
                 return Err("stateMismatch".into());
             }
-            let objects: usize = ["create", "update", "destroy"]
-                .iter()
-                .map(|kind| match &args[*kind] {
-                    Value::Object(map) => map.len(),
-                    Value::Array(ids) => ids.len(),
-                    _ => 0,
-                })
-                .sum();
-            let told =
-                state.session["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInSet"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .map_or(usize::MAX, |n| n as usize);
-            if objects > told.min(state.max_set.unwrap_or(usize::MAX)) {
-                return Err("requestTooLarge".into());
-            }
+            state.takes(args)?;
             let refuse_set = state.refuse_set.clone();
             let mut destroyed = Vec::new();
             let mut not_destroyed = serde_json::Map::new();
