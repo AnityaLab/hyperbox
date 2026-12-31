@@ -179,7 +179,7 @@ fn settled(queue: &Queue, account: AccountId) -> Result<HashSet<String>> {
 }
 
 /// Returns whether a copy without an answer is to be asked for again.
-fn save_answer(
+pub(super) fn save_answer(
     s: &mut State,
     account: AccountId,
     asked: &[String],
@@ -252,7 +252,7 @@ fn waits(
 }
 
 /// Saves the plan, the new cursor and the new ids of this file, in one transaction.
-fn plan(s: &mut State, account: AccountId, gmail: &dyn GmailIds) -> Result<()> {
+pub(super) fn plan(s: &mut State, account: AccountId, gmail: &dyn GmailIds) -> Result<()> {
     if matches!(stage_of(&s.queue, account)?, Some(Stage::Switching)) {
         return Ok(());
     }
