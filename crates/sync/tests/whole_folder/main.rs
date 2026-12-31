@@ -372,7 +372,7 @@ async fn one_change_reaches_every_email_of_the_folder() {
                 .filter(|name| !matches!(*name, "sync" | "folders"))
                 .collect();
             println!("{kind:?} trash={trash}: {} requests", calls.len());
-            assert!(calls.len() < 60, "{kind:?}: {} requests", calls.len());
+            assert!(calls.len() < 20, "{kind:?}: {} requests", calls.len());
             world.assert_all(&want, &format!("{kind:?}")).await;
         }
     }

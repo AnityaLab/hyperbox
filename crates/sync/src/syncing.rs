@@ -1441,6 +1441,7 @@ fn rekey_held(
         .filter_map(|m| m.header.clone())
         .collect();
     let folders = s.store.folders(account)?;
+    let mut rekeyed = Vec::new();
     for marker in markers {
         let lost = !held.contains(&marker.remote_id);
         if lost && marker.header.as_ref().is_some_and(|h| shown.contains(h)) {
@@ -1493,8 +1494,9 @@ fn rekey_held(
                 new
             }
         };
-        (s.queue).found_held(s.store.as_mut(), account, &marker, new)?;
+        rekeyed.push((marker, new.to_owned()));
     }
+    (s.queue).found_held(s.store.as_mut(), account, rekeyed)?;
     Ok(on_top)
 }
 
@@ -1538,7 +1540,13 @@ fn decide_held(
         .map(|m| m.remote_id.as_str())
         .collect();
     let (mut released, mut dropped) = (false, 0);
+    let mut sure_ones = Vec::new();
     for marker in &markers {
+        if !marker.found {
+            released |= !sure_ones.is_empty();
+            s.queue
+                .release_found(account, &std::mem::take(&mut sure_ones))?;
+        }
         let place = s.queue.place_of_delete(account, &marker.remote_id)?;
         let looked_in = place.as_ref().or(marker.folder.as_ref());
         let destination = looked_in.and_then(|f| places.ids.get(f));
@@ -1556,8 +1564,7 @@ fn decide_held(
                     }));
             if sure {
                 // The store shows the changes already.
-                s.queue.release(account, marker, &marker.remote_id)?;
-                released = true;
+                sure_ones.push(marker);
             } else {
                 dropped += drop_found(s, account, marker)?;
             }
@@ -1621,6 +1628,8 @@ fn decide_held(
             }
         }
     }
+    released |= !sure_ones.is_empty();
+    s.queue.release_found(account, &sure_ones)?;
     Ok((released, dropped))
 }
 

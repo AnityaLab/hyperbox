@@ -479,29 +479,29 @@ impl Queue {
         Ok(())
     }
 
-    /// A page shows the held Message of `marker` as `new`, before the end of a sync decides. The
-    /// store and the held jobs take the new id, with the same steps as for a move whose new id the
-    /// server gave. The jobs stay held.
+    /// A page shows each held Message of these markers under a new id, before the end of a sync
+    /// decides. The store and the held jobs take the new ids, with the same steps as for a move
+    /// whose new id the server gave. The jobs stay held.
     pub fn found_held(
         &mut self,
         store: &mut dyn Store,
         account: AccountId,
-        marker: &Marker,
-        new: &str,
+        found: Vec<(Marker, String)>,
     ) -> Result<()> {
+        if found.is_empty() {
+            return Ok(());
+        }
         self.recover_edit(store)?;
         let tx = self.conn.transaction().db()?;
-        jobs::mark_found(&tx, marker)?;
-        let moved = AfterMove::Rename {
-            new: new.to_owned(),
-            target: None,
-        };
-        Intent {
-            projection: Projection::Moved(moved),
-            submit: None,
-            after_send: false,
+        for (marker, new) in found {
+            jobs::mark_found(&tx, &marker)?;
+            Intent {
+                projection: Projection::Moved(AfterMove::Rename { new, target: None }),
+                submit: None,
+                after_send: false,
+            }
+            .prepare(&tx, account, &marker.remote_id)?;
         }
-        .prepare(&tx, account, &marker.remote_id)?;
         tx.commit().db()?;
         self.journal = Journal::Unwritten;
         self.recover_edit(store).map(drop)

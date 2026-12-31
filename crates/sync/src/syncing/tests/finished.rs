@@ -2,6 +2,8 @@
 //! and no change run together today, so these tests work below the engine.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hyperbox_conformance::engine::{fastmail_account, gmail_account, outlook_account};
 use hyperbox_conformance::mail::{Ids, Script, gmail_folders, target};
@@ -486,6 +488,39 @@ fn a_page_that_names_a_moved_email_twice_gives_its_new_id() {
     w.save_now(vec![there(), there()]);
     assert_eq!(w.shown("m1"), None);
     assert_eq!(w.shown("u1"), Some((true, vec!["Archive"])));
+}
+
+/// After a move of a whole Folder that was cut off, thousands of emails wait for their new id. A
+/// write to the disk for each of them keeps the store closed for the person.
+#[test]
+fn the_new_ids_of_held_emails_are_one_write_to_the_queue() {
+    let writes = |emails: u32| {
+        let mut w = world();
+        w.save((1..=emails).map(inbox).collect());
+        for n in 1..=emails {
+            w.change(mv(&format!("m{n}"), &["Archive"], &["INBOX"]));
+            hold(&mut w, "Archive");
+            w.change(star(&format!("m{n}"), true));
+        }
+        let markers = w.s.queue.markers(w.account).unwrap();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&commits);
+        let hook = move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        w.s.queue.conn.commit_hook(Some(hook)).unwrap();
+        let there = |n| copy(&format!("u{n}"), n, &["Archive"], Flags::default());
+        w.save_now((1..=emails).map(there).collect());
+        let decided = decide_held(&mut w.s, w.account, &markers, &[], &[]).unwrap();
+        assert_eq!(decided, (true, 0));
+        for n in 1..=emails {
+            assert_eq!(w.shown(&format!("u{n}")), Some((true, vec!["Archive"])));
+        }
+        commits.load(Ordering::Relaxed)
+    };
+    // The page itself notes the server state and the Message-ID of each email.
+    assert_eq!(writes(20) - 2 * 20, writes(2) - 2 * 2);
 }
 
 /// Another device moved the email away while its first move was held, and the person moved it

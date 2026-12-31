@@ -862,11 +862,10 @@ impl Worker {
                     }
                 }
             }
-            Act::Move { alone: true, .. } => {
-                facts.states = Some(self.states(rules, &sources).await?);
-            }
+            // It leaves every Folder.
+            Act::Move { alone: true, .. } => others.extend(&rules.mailbox.folders),
             Act::Trash if rules.mailbox.keeps_folders() => {
-                facts.states = Some(self.states(rules, &sources).await?);
+                others.extend(&rules.mailbox.folders);
             }
             // Gmail takes the Message out of the Inbox and keeps the other labels.
             Act::Trash if semantics.no_folder => others.extend(inbox),
@@ -882,7 +881,10 @@ impl Worker {
                 unread.extend(self.list(source, true).await?);
             }
         }
-        for folder in others.into_iter().filter(|f| f.id != rules.from.id) {
+        let others = others
+            .into_iter()
+            .filter(|f| f.holds_mail && f.id != rules.from.id);
+        for folder in others {
             let ids = self.list(folder, false).await?;
             facts.folders.push((folder.id, ids.into_iter().collect()));
         }
