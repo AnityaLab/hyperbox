@@ -10,6 +10,7 @@ use hyperbox_core::contract::model::{Account, FlagChanges, Flags};
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::{Change, Changes, RemoteFolder, SyncCursor};
 use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine};
+use tokio::time::sleep;
 
 fn star() -> FlagChanges {
     FlagChanges {
@@ -247,4 +248,41 @@ async fn a_folder_that_does_not_open_keeps_its_finished_changes() {
         run_for(1).await;
         assert_eq!(kept(&t), left, "{closed}");
     }
+}
+
+/// An open folder interrupts the sync, and the change has its turn before the sync goes on. The
+/// sync began before the change, so only the next one forgets it.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_ends_during_a_sync_stays_until_the_next_one() {
+    let t = synced(gmail_account(), gmail_folders(), Ids::Stable).await;
+    let (thread, _) = t.find(1).await;
+    {
+        let mut s = t.fake.script();
+        s.sync_delay = Some(Duration::from_secs(3));
+        let old = vec![now_in("m1", &["INBOX"])];
+        s.pages.push_back(Ok(answer(old, "c2", true)));
+        s.pages.push_back(Ok(answer(Vec::new(), "c3", false)));
+        s.folder_pages
+            .push_back(Ok(answer(Vec::new(), "end", false)));
+        s.rechecked_changes = vec![now_in("m1", &[])];
+    }
+    t.engine.wake(t.account);
+    sleep(Duration::from_millis(100)).await;
+    t.engine.archive(thread).await.unwrap();
+    t.engine.select_folder(t.account, Some("Label_1".into()));
+    t.engine
+        .folder_page(t.account, "Label_1".into(), None)
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(t.fake.listing(), ["m1: "], "the change did not wait");
+    assert_eq!(kept(&t), 1);
+    // Both pages came, and the first one has the old state.
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(shown(&t.engine, &t).await, row("m1: ", false));
+    assert_eq!(t.fake.script().rechecks, [["m1"]]);
+    assert_eq!(kept(&t), 1);
+    t.engine.wake(t.account);
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(kept(&t), 0);
 }
