@@ -61,7 +61,8 @@ Item {
                 check(!test.note.visible, "and no note")
                 test.click(test.folder(test.travel))
             } },
-            { what: "Travel keeps its mail", until: () => test.settled(test.travel) && shell.threads.threadCount === 3 && test.note.visible, then: () => {
+            { what: "Travel keeps its mail", until: () => test.settled(test.travel) && shell.threads.threadCount === 3 && test.note.visible && shell.listEnd.state === "error", then: () => {
+                check(test.find(shell, c => c.objectName === "listEndLine" && c.shown) === null, "the end of the list does not say it again")
                 check(test.note.text === test.words, "the note says it, got " + test.note.text)
                 check(test.note.detail === "Its mail is still here.", "and that the mail stays")
                 check(!shell.banner.visible, "one note, not two")

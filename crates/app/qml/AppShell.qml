@@ -2497,7 +2497,8 @@ AppFrame {
             // A Show only filter has its own end line; an empty list shows its empty state or
             // the first load's skeleton.
             readonly property string wanted: root.listEnd.state ?? ""
-            state: wanted === "end" && list.filterEnd !== "" ? ""
+            // The note over the list says already that the folder did not open.
+            state: wanted === "end" && list.filterEnd !== "" || wanted === "error" && root.folderProblem !== "" ? ""
                 : list.listView.count === 0 && (wanted !== "loading" || list.showsSkeleton) ? "" : wanted
             mailbox: root.scope < 0 && root.mailbox === "inbox" && root.folder === "" ? "" : root.mailboxTitle
             account: root.listEnd.account ?? ""
