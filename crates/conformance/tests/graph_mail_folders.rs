@@ -597,25 +597,25 @@ async fn a_sync_reads_the_list_once_and_only_after_a_change() {
     asked(&fake);
 
     let cursor = sync(&mail, Some(cursor)).await;
-    let seen = asked(&fake);
-    println!(
-        "a sync without a change: {} requests, {} for the list",
-        seen.len(),
-        about_folders(&seen)
-    );
-    let folders = mail.folders().await.unwrap().len();
-    assert_eq!((about_folders(&seen), seen.len()), (1, 1 + folders));
-    asked(&fake);
-
+    let quiet = asked(&fake);
     let mut from = None;
     for _ in 0..3 {
         let page = mail.older(from.as_ref(), 3).await.unwrap();
         assert_eq!(page.changes.len(), 3);
         from = Some(page.cursor);
     }
-    let seen = asked(&fake);
-    println!("three pages of older mail: {} requests", seen.len());
-    assert_eq!(seen.len(), 3);
+    let older = asked(&fake);
+    let list = about_folders(&quiet);
+    println!(
+        "a sync without a change: {} requests, {list} for the list; three older pages: {}",
+        quiet.len(),
+        older.len()
+    );
+    // One question about the folders, and one about the mail of each.
+    let folders = mail.folders().await.unwrap().len();
+    assert_eq!((list, quiet.len()), (1, 1 + folders));
+    assert_eq!(older.len(), 3);
+    asked(&fake);
 
     fake.state().refused_folder_delta = Some((400, "BadRequest"));
     sync(&mail, Some(cursor)).await;
