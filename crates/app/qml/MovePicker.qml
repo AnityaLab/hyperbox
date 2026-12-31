@@ -2,27 +2,30 @@ import QtQuick
 import Hyperbox.Ui
 import Hyperbox
 
-// The move picker (board Folders, states move*): the folders of one account with their paths. The
-// ones used last are on top until the person types.
+// The move picker (board Folders, states move* and add*): the folders of one account with their
+// paths. The ones used last are on top until the person types.
 CommandPalette {
     id: picker
 
-    // The threads to move, and what is true of all of them: `folders` ({ id, path, role, off }, in
+    // The threads, and what is true of all of them: `folders` ({ id, path, role, off }, in
     // the order of the panel) and `accountName`.
     property var rows: []
     property var facts: null
     // The rows are the selection's.
     property bool bulk: false
-    // The ids of the folders where a move changes nothing.
+    // The threads stay in their folders and get one more.
+    property bool adding: false
+    // The ids of the folders where the choice changes nothing.
     property var present: []
     // The ids of the folders used last, the last one first.
     property var recent: []
 
-    function show(threads, about, checked, places, used) {
+    function show(threads, about, checked, places, used, more = false) {
         query = ""
         facts = null
         rows = threads
         bulk = checked
+        adding = more
         present = places
         recent = used
         facts = about
@@ -39,8 +42,10 @@ CommandPalette {
     }
 
     readonly property var icons: ({ inbox: "inbox", archive: "archive", sent: "send", drafts: "file", spam: "spam", trash: "trash" })
+    // Trash, Spam and Archive take a thread out of its other folders.
+    readonly property var offered: (facts?.folders ?? []).filter(f => !adding || !["spam", "trash", "archive"].includes(f.role))
     // The folders as FolderFind reads them.
-    readonly property var folders: (facts?.folders ?? []).map(f => Object.assign({ parts: f.path.map(part => FolderFind.fold(part)) }, f))
+    readonly property var folders: offered.map(f => Object.assign({ parts: f.path.map(part => FolderFind.fold(part)) }, f))
     function isBin(folder) { return folder.role === "spam" || folder.role === "trash" }
     function entry(folder, marks) {
         const off = folder.off
@@ -80,8 +85,8 @@ CommandPalette {
     readonly property var view: !facts ? { note: "", groups: [] }
         : FolderFind.words(query).length === 0 ? idle() : typed(query)
 
-    title: qsTr("Move to folder…")
-    prefix: qsTr("Move to")
+    title: adding ? qsTr("Add to folder…") : qsTr("Move to folder…")
+    prefix: adding ? qsTr("Add to") : qsTr("Move to")
     placeholder: qsTr("Folder name")
     emptyText: qsTr("Try the name of the folder or of its parent.")
     groups: view.groups

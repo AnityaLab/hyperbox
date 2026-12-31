@@ -52,7 +52,7 @@ mod jobs;
 pub use jobs::{FailedJob, MAX_ATTEMPTS};
 mod leftovers;
 mod local;
-pub use local::{Change, Mark, Marked, Movable, Moved, movable};
+pub use local::{Change, Mark, Marked, Movable, Moved, filed, movable};
 mod moving;
 pub use moving::gmail::{GmailCopy, GmailIds, GmailName, GmailRow};
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
@@ -1126,7 +1126,7 @@ impl Engine {
             .map(drop)
     }
 
-    /// Adds Folders to and removes Folders from every Message of the Thread.
+    /// [`Change::Folders`].
     /// `Error::Invalid` for a Folder of another Account; `Error::Rejected` when an IMAP
     /// Message would be left in no Folder.
     pub async fn move_to(

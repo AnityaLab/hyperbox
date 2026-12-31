@@ -15,6 +15,8 @@ Item {
     property var parts: []
     property var marks: []
     property QtObject style: Theme.text.control
+    // The style of the folder itself, when it differs from its parents (a chip in the reader).
+    property QtObject lastStyle: style
     property color color: Theme.fg
     property color quietColor: Theme.fgSubtle
 
@@ -23,20 +25,26 @@ Item {
     readonly property bool cut: implicitWidth - width >= 1
 
     // The room of the whole path, also while it is cut.
-    implicitWidth: names.reduce((sum, name) => sum + room(name), 0) + Math.max(0, names.length - 1) * gap
+    implicitWidth: widthOf(parts)
     implicitHeight: Math.round(style?.lineHeight ?? 18)
     Accessible.role: Accessible.StaticText
     Accessible.name: text
 
     // One line each: a line break or a tab in a name takes the place of one space.
-    readonly property var names: parts.map(name => String(name).replace(/\s/g, " "))
+    readonly property var names: plain(parts)
     readonly property real gap: room("›") + 10
-    function room(text) { return Math.ceil(metrics.advanceWidth(text)) }
+    function plain(path) { return path.map(name => String(name).replace(/\s/g, " ")) }
+    function room(text, last = false) { return Math.ceil((last ? lastMetrics : metrics).advanceWidth(text)) }
+    // The room that a path takes in these styles when it gets at most `most`: a line of paths asks
+    // before it makes them.
+    function widthOf(path, most = Infinity) { return taken(split(plain(path), [], most)) }
+    function taken(pieces) { return pieces.reduce((sum, piece) => sum + piece.width, 0) + Math.max(0, pieces.length - 1) * gap }
 
+    readonly property var pieces: split(names, marks, width)
     // What shows in `width`: [{ part (its index, -1 for the ellipsis), width, cut }].
-    readonly property var pieces: {
+    function split(names, marks, width) {
         const last = names.length - 1
-        const widths = names.map(room), dots = room("…")
+        const widths = names.map((name, i) => room(name, i === last)), dots = room("…")
         const gone = new Set()
         const list = () => {
             const out = []
@@ -46,9 +54,9 @@ Item {
             }
             return out
         }
-        const over = out => out.reduce((sum, piece) => sum + piece.width, 0) + (out.length - 1) * gap - width
+        const over = out => taken(out) - width
         let shown = list()
-        if (over(shown) < 1) return shown
+        if (last < 0 || over(shown) < 1) return shown
         const middle = names.map((name, i) => i).slice(1, -1)
         const marked = i => (marks[i]?.length ?? 0) > 0
         for (const i of middle.filter(i => !marked(i)).concat(middle.filter(marked))) {
@@ -78,13 +86,15 @@ Item {
         return at < name.length ? out.concat({ from: at, to: name.length, marked: false }) : out
     }
 
-    FontMetrics {
-        id: metrics
-        font.family: root.style?.font.family ?? ""
-        font.pixelSize: root.style?.font.pixelSize ?? 14
-        font.weight: root.style?.font.weight ?? Font.Normal
-        font.letterSpacing: root.style?.font.letterSpacing ?? 0
+    component Metrics: FontMetrics {
+        required property QtObject style
+        font.family: style?.font.family ?? ""
+        font.pixelSize: style?.font.pixelSize ?? 14
+        font.weight: style?.font.weight ?? Font.Normal
+        font.letterSpacing: style?.font.letterSpacing ?? 0
     }
+    Metrics { id: metrics; style: root.style }
+    Metrics { id: lastMetrics; style: root.lastStyle }
 
     Row {
         anchors.verticalCenter: parent.verticalCenter
@@ -97,6 +107,8 @@ Item {
                 required property int index
                 readonly property var shown: root.pieces[index] ?? { part: -1, width: 0, cut: false }
                 readonly property string name: shown.part < 0 ? "…" : root.names[shown.part] ?? ""
+                readonly property bool own: shown.part === root.names.length - 1
+                readonly property FontMetrics fonts: own ? lastMetrics : metrics
 
                 Label {
                     visible: piece.index > 0
@@ -119,8 +131,8 @@ Item {
                         delegate: Item {
                             id: slice
                             required property var modelData
-                            readonly property real from: metrics.advanceWidth(piece.name.slice(0, modelData.from))
-                            readonly property real to: modelData.to < piece.name.length ? metrics.advanceWidth(piece.name.slice(0, modelData.to)) : Math.max(from, label.width)
+                            readonly property real from: piece.fonts.advanceWidth(piece.name.slice(0, modelData.from))
+                            readonly property real to: modelData.to < piece.name.length ? piece.fonts.advanceWidth(piece.name.slice(0, modelData.to)) : Math.max(from, label.width)
                             x: label.effectiveHorizontalAlignment === Text.AlignRight ? label.width - to : from
                             width: to - from
                             height: label.height
@@ -140,8 +152,8 @@ Item {
                                     id: label
                                     x: -slice.x
                                     width: piece.shown.width
-                                    style: root.style
-                                    color: slice.modelData.marked || piece.shown.part === root.names.length - 1 ? root.color : root.quietColor
+                                    style: piece.own ? root.lastStyle : root.style
+                                    color: slice.modelData.marked || piece.own ? root.color : root.quietColor
                                     elide: piece.shown.cut ? Text.ElideRight : Text.ElideNone
                                     text: piece.name
                                 }

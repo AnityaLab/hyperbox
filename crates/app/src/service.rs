@@ -73,6 +73,7 @@ pub(crate) use microsoft::microsoft_account;
 pub use microsoft::{MICROSOFT_BROWSER_TEXT, MICROSOFT_WAITING_TEXT, SignedInSummary};
 pub use opening::{OpenFailure, Problem, schemas};
 pub use sign_in::{SIGN_IN_TIMEOUT, SignInError, browser_issuer, done_text};
+pub use undo_log::Refused;
 
 use crate::keyring::Keyring;
 

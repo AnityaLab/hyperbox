@@ -12,7 +12,8 @@ use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::model::{FlagChanges, FolderId, MessageId, ThreadId};
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::Action;
-use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Mark};
+use hyperbox_core::contract::store::Page;
+use hyperbox_sync::{Change, DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Mark};
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
@@ -312,4 +313,52 @@ async fn thousands_of_changes_are_a_few_requests() {
         assert!(state.len() == 5000 && state.values().all(done));
         t.engine.shutdown().await;
     }
+}
+
+/// A large selection gets one more label while the computer is offline, and Hyperbox starts again
+/// before the connection is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_label_for_many_threads_waits_for_the_connection() {
+    let (mut t, gmail) = synced(1000).await;
+    let label = t.folder_id("Label_1").await;
+    let page = Page {
+        before: None,
+        limit: 1000,
+    };
+    let all = (t.engine).read(move |store| store.threads(&Default::default(), page));
+    let changes: Vec<Change> = (all.await.unwrap().iter())
+        .map(|row| Change::Folders {
+            thread: row.id,
+            add: vec![label],
+            remove: Vec::new(),
+        })
+        .collect();
+    assert_eq!(changes.len(), 1000);
+    let results = t.engine.change(changes).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(moved) if moved.len() == 1))
+    );
+    t.setup.engine.shutdown().await;
+
+    let queue = t.dir.path().join("queue.sqlite3");
+    t.setup.engine = Engine::open(file_store(&t._files), queue, DEFAULT_UNDO_WINDOW)
+        .await
+        .unwrap();
+    assert!(
+        !server(&gmail)
+            .values()
+            .any(|l| l.contains(&"Label_1".into()))
+    );
+    connect(&t, &gmail);
+    settled(&t, &gmail).await;
+    assert!(
+        server(&gmail)
+            .values()
+            .all(|l| l.contains(&"Label_1".into()))
+    );
+    let sizes = gmail.mailbox().batches.clone();
+    assert!(sizes.len() <= 40, "{sizes:?}");
+    t.engine.shutdown().await;
 }

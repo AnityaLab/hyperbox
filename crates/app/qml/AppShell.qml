@@ -143,7 +143,7 @@ AppFrame {
     // The thread of the current row. From the row itself, not from currentIndex: when the
     // current row leaves the list (archive, trash, a change from another device), the list makes
     // the next row current at the same index, and only the current item tells.
-    readonly property real currentThread: draftsView ? draftReaderThread : !restoringMailbox && list.listView.currentItem ? (list.listView.currentItem.model.threadId ?? -1) : -1
+    readonly property real currentThread: draftsView ? draftReaderThread : kept.thread >= 0 ? kept.thread : !restoringMailbox && list.listView.currentItem ? (list.listView.currentItem.model.threadId ?? -1) : -1
     // The thread the reader shows. While the current thread loads, the reader shows nothing,
     // never a thread that is no longer current (triage.md T1).
     readonly property real threadShown: reader.shown
@@ -281,7 +281,7 @@ AppFrame {
         id: inbox
         codes: root.signInCodes
         // The first rows arrive after the first sync: open the newest Thread.
-        onThreadCountChanged: if (!root.draftsView && !root.restoringMailbox && root.pendingThread < 0 && !searching && !root.searchReturn && list.currentIndex < 0 && threadCount > 0 && root.addedAccount === "" && root.viewing === null) list.currentIndex = 0
+        onThreadCountChanged: if (!root.draftsView && !root.restoringMailbox && root.pendingThread < 0 && !searching && !root.searchReturn && list.currentIndex < 0 && kept.thread < 0 && threadCount > 0 && root.addedAccount === "" && root.viewing === null) list.currentIndex = 0
     }
 
     ThreadReader {
@@ -584,7 +584,17 @@ AppFrame {
         parent: root
         shell: root
         stack: root.messageStack
+        onMoved: ids => { if (ids.includes(kept.thread)) kept.leave() }
     }
+    KeptThread {
+        id: kept
+        list: list
+        model: inbox
+        // One page at a time: the list has the cursor, not a thread that nobody sees.
+        readonly property bool covered: root.paged && root.page !== 2
+        onCoveredChanged: if (covered) leave()
+    }
+    function keepOpen(thread) { if (thread === currentThread) kept.keep(thread) }
     readonly property bool mailKeys: visible && mailContentActive && !overlay.visible && !actions.menusOpen && !globalMenusOpen
         && !compose.sheet.visible && !compose.inlineEditing && !list.search.input.activeFocus
         && !messageStack.senderOpen
@@ -649,6 +659,7 @@ AppFrame {
         target: MailService
         function onNotice(text) { compose.notify(text) }
         function onAccountsJsonChanged() { reader.refreshAccounts() }
+        function onFilingRefused(filing) { folderToasts.refused(JSON.parse(filing)) }
         function onThreadsMarked(mark, changed, undo) { root.offerUndoMark(mark, changed, undo) }
         function onActionCompleted(text) { compose.showToast({message: text, icon: "check"}) }
     }
@@ -660,6 +671,11 @@ AppFrame {
             root.offerUndo(action === "archive" ? qsTr("Archived %1").arg(n) : qsTr("Moved %1 to Trash").arg(n),
                            action === "archive" ? "check" : "trash", undo, thread, refused, false)
         }
+        function onThreadsFiled(json, changed, undo, thread, refused) {
+            const filing = JSON.parse(json)
+            if (filing.added) recentFolders.use(filing.account, filing.folder)
+            folderToasts.filed(filing, changed, undo, refused)
+        }
         function onThreadsMoved(changed, asked, name, undo, thread, refused, folder, account) {
             if (changed > 0 && folder >= 0) recentFolders.use(account, folder)
             if (changed === 0) {
@@ -670,6 +686,7 @@ AppFrame {
                            "check", undo, thread, refused, true)
         }
     }
+    FolderToasts { id: folderToasts; shell: root; compose: root.compose }
     // Over the reader, 24 px above its bottom (.hb-toast; artboards Offline and ImapFirstSync).
     // The update offer is about the whole app, not the open thread: it centres in the window.
     SendToast {
@@ -789,7 +806,10 @@ AppFrame {
     Binding { target: compose.sends; property: "reader"; value: reader }
     // What the list shows. A thread that comes back after the person left this place does not open.
     readonly property string place: [scope, mailbox, folderId, inbox.searching].join()
-    onPlaceChanged: unarchived = -1
+    onPlaceChanged: {
+        unarchived = -1
+        kept.release()
+    }
     // The thread that Undo of an archive, a delete or a move brings back: its row opens when it is in the list
     // again (not pendingThread: the row's insert moves the cursor, which clears that).
     property real unarchived: -1
@@ -2362,21 +2382,25 @@ AppFrame {
     property bool nextWaits: false
     // Older threads can still come after the last row.
     readonly property bool moreThreads: !draftsView && !inbox.searching && ["", "loading"].includes(listEnd.state ?? "")
+    // The rows before and after the open thread, also when it left the list (KeptThread).
+    readonly property int rowBefore: (kept.thread >= 0 ? kept.row : list.currentIndex) - 1
+    readonly property int rowAfter: kept.thread >= 0 ? kept.row : list.currentIndex + 1
+    function step(row) {
+        // A thread that the reader kept: the page stays for the next one.
+        if (kept.thread >= 0) pagedThread = -1
+        list.listView.currentIndex = row
+        cursorMoved()
+    }
     function next() {
-        const v = list.listView
-        if (v.currentIndex < v.count - 1 || v.count === 0) {
-            v.incrementCurrentIndex()
-            cursorMoved()
+        if (rowAfter < list.listView.count) {
+            step(rowAfter)
         } else if (!root.draftsView && !inbox.searching) {
             root.nextWaits = true
             inbox.loadMore()
         }
     }
     function previous() {
-        const v = list.listView
-        if (v.currentIndex <= 0) return
-        v.decrementCurrentIndex()
-        cursorMoved()
+        if (rowBefore >= 0) step(rowBefore)
     }
     Connections {
         target: inbox
@@ -2727,8 +2751,8 @@ AppFrame {
         toolbar.fullView: root.fullView
         toolbar.buttonsRoom: root.below ? 0 : WindowFrame.buttonsRoom
         toolbar.steps: root.paged && !root.compact && !root.draftsView
-        toolbar.canStepBack: list.currentIndex > 0
-        toolbar.canStepOn: list.currentIndex < list.listView.count - 1 || root.moreThreads
+        toolbar.canStepBack: root.rowBefore >= 0
+        toolbar.canStepOn: root.rowAfter < list.listView.count || root.moreThreads
         stack.instantMotion: root.paged
         stack.menusOpen: !root.mailContentActive || actions.menusOpen || root.globalMenusOpen || compose.sheet.visible
         stack.replyMessage: compose.replyMessage

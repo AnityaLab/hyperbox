@@ -665,6 +665,9 @@ fn approved_reader(demo: &Demo, owner: &str, date: Timestamp) -> Vec<Letter> {
     ]
 }
 
+/// A thread of the third Account that is in the Inbox and in three nested Folders.
+const FILED: (&str, [&str; 3]) = ("Re: Hyperbox name", ["Label_3", "Label_5", "Label_6"]);
+
 /// Builds a thread's Messages, oldest first: replies name the earlier ones, the newest of an
 /// unread row is not seen, and thread 1 is in Travel too.
 fn build_thread(row: usize, summary: &ThreadSummary, letters: Vec<Letter>) -> Vec<DemoMessage> {
@@ -717,6 +720,9 @@ fn build_thread(row: usize, summary: &ThreadSummary, letters: Vec<Letter>) -> Ve
         let mut folders = vec![if letter.mine { SENT } else { INBOX }.to_string()];
         if row == 0 {
             folders.push(TRAVEL.into());
+        }
+        if summary.subject == FILED.0 {
+            folders.extend(FILED.1.map(String::from));
         }
         out.push(DemoMessage {
             remote_id: remote_id(row, n),

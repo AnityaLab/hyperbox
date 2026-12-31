@@ -149,6 +149,25 @@ Item {
                 const name = id => picker.nameOf(picker.items.find(i => i.folderId === id))
                 check(name(12) === "Clients › Acme › 2026", "another folder has this name: " + name(12))
                 check(name(11) === "Acme", "the only one with this name: " + name(11))
+                check(picker.prefix === "Move to", "the words before the text")
+                key(Qt.Key_Escape)
+            } },
+            { what: "it closed", until: () => !picker.visible, then: () => picker.show([{ id: 7 }], test.facts, false, [1, 11], [11, 4, 19], true) },
+            { what: "one more folder", until: () => picker.opened && test.rowOf(19) !== null, then: () => {
+                check(picker.prefix === "Add to", "the words before the text: " + picker.prefix)
+                same(groups(), [["Recent", [19]], ["Work", [1, 10, 11, 12, 13, 14, 15, 16, 17, 18]]], "no Trash and no Spam")
+                same(picker.items.filter(i => i.current).map(i => i.folderId), [1, 11], "the folders that have it")
+                check(!rowOf(1).enabled && !rowOf(11).enabled && !rowOf(15).enabled, "they cannot be chosen")
+                type("trash")
+                check(picker.items.length === 0, "nor by its name")
+                clear()
+                type("acme")
+                check(note() === "This mail is already in Acme.", "the note, got " + note())
+                key(Qt.Key_Return)
+                same(picked, [12, 4], "Enter does nothing")
+                key(Qt.Key_Down)
+                key(Qt.Key_Return)
+                same(picked, [12, 4, 12], "a folder in it")
             } }
         ]
     }
