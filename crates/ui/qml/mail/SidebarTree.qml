@@ -145,10 +145,14 @@ Item {
             at[i] = y
             y += next[i].size
         }
+        changing = true
         lines = next
         places = at
         order = nextOrder
+        changing = false
     }
+    // The lines and their places are not of the same list yet.
+    property bool changing: false
     function total() {
         const last = lines.length - 1
         return last < 0 ? 0 : places[last] + lines[last].size + below
@@ -391,8 +395,10 @@ Item {
             if (last > i) need = Math.max(0, Math.min(places[last] + lines[last].size + 8 - from - height, places[i] - above - from))
         }
         const to = Math.min(from + need, Math.max(0, end - height))
-        const edge = Math.max(from, to) + height
+        const top = Math.min(from, to), edge = Math.max(from, to) + height
         const cells = []
+        // Comes on screen on its way from `a` to `b`, or the keys start from it.
+        const near = (line, a, b) => Math.min(a, b) < edge && Math.max(a, b) + line.size > top || line.id === focusId || line.id === tabStop
         let y0 = above, y1 = above, gone = 0, come = 0
         const block = (list, run) => {
             const size = list.reduce((sum, line) => sum + line.size, 0)
@@ -409,27 +415,27 @@ Item {
         }
         let a = 0, b = 0
         while (a < old.lines.length || b < lines.length) {
-            const out = [], into = []
-            while (a < old.lines.length && !order.has(old.lines[a].id)) out.push(old.lines[a++])
-            while (b < lines.length && !old.order.has(lines[b].id)) into.push(lines[b++])
-            const parts = (out.length ? [block(out, -1)] : []).concat(into.length ? [block(into, 1)] : [])
-            if (a >= old.lines.length && b >= lines.length) break
-            if (old.lines[a]?.id !== lines[b]?.id) return false
+            let parts = []
+            // Most lines have the same line in the other list: no search for them.
+            if (old.lines[a]?.id !== lines[b]?.id) {
+                const out = [], into = []
+                while (a < old.lines.length && !order.has(old.lines[a].id)) out.push(old.lines[a++])
+                while (b < lines.length && !old.order.has(lines[b].id)) into.push(lines[b++])
+                parts = (out.length ? [block(out, -1)] : []).concat(into.length ? [block(into, 1)] : [])
+                if (a >= old.lines.length && b >= lines.length) break
+                if (old.lines[a]?.id !== lines[b]?.id) return false
+            }
             const was = old.lines[a++], line = lines[b++]
             // The open folder stays as its branch closes: the rows over it go up with it.
             if (was.kept || line.kept) for (const part of parts) part.low = part.whole
-            if (line.kind !== "gap") cells.push({ id: line.id, line, was: same(was, line) ? null : was, run: 0, y0, y1, y: 0, height: line.size, shift: 0 })
+            if (line.kind !== "gap" && near(line, y0, y1)) cells.push({ id: line.id, line, was: same(was, line) ? null : was, run: 0, y0, y1, y: 0, height: line.size, shift: 0 })
             y0 += was.size
             y1 += line.size
         }
-        const top = Math.min(from, to)
         moving = {
             before: old.lines, from, need, start: y0 + below, end: y1 + below, opens: come >= gone, gone,
-            cells: cells.filter(cell => {
-                const way = cell.part ? [cell.part.y0 + (cell.part.low && cell.run > 0 ? cell.off - cell.part.size : cell.off),
-                    cell.part.y1 + (cell.part.low && cell.run < 0 ? cell.off - cell.part.size : cell.off)] : [cell.y0, cell.y1]
-                return Math.min(way[0], way[1]) < edge && Math.max(way[0], way[1]) + cell.line.size > top || cell.id === focusId || cell.id === tabStop
-            })
+            cells: cells.filter(({ line, run, part, off }) => !part || near(line,
+                part.y0 + (part.low && run > 0 ? off - part.size : off), part.y1 + (part.low && run < 0 ? off - part.size : off)))
         }
         hushed = pointer.hovered
         run(0, 0)
@@ -587,7 +593,7 @@ Item {
     property bool inside: false
     // The focus comes back to the choice, not to the line that had it before.
     readonly property string tabStop: inside && order.has(focusId) ? focusId : order.has(selected) ? selected : lines.find(stops)?.id ?? ""
-    onTabStopChanged: place()
+    onTabStopChanged: if (!changing) place()
 
     function focusLine(id, scroll = true, reason = Qt.TabFocusReason) {
         if (!order.has(id)) return false

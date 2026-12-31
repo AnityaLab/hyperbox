@@ -47,7 +47,7 @@ QtObject {
     function tree(account) {
         const rows = account.rows ?? []
         const made = trees[account.id]
-        if (made && made.rows === rows) return made
+        if (made && (made.rows === rows || newCounts(made, rows))) return made
         const byKey = new Map()
         const nodes = rows.map(row => {
             const folder = row.folder !== ""
@@ -73,13 +73,36 @@ QtObject {
                 top.push(node)
             }
         }
-        let own = 0
-        for (let i = nodes.length - 1; i >= 0; i--) {
-            const node = nodes[i]
+        return trees[account.id] = sum({ rows, nodes, byKey, top, own: 0 })
+    }
+    // The unread mail inside each folder, and in the account's own folders.
+    function sum(tree) {
+        tree.own = 0
+        for (let i = tree.nodes.length - 1; i >= 0; i--) {
+            const node = tree.nodes[i]
             if (node.parent) node.parent.inside += node.own + node.inside
-            if (!node.thrown) own += node.own
+            if (!node.thrown) tree.own += node.own
         }
-        return trees[account.id] = { rows, nodes, byKey, top, own }
+        return tree
+    }
+    // Puts the numbers of `rows` in the tree. False when its folders are not the same ones.
+    function newCounts(tree, rows) {
+        const nodes = tree.nodes
+        if (nodes.length !== rows.length) return false
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i], old = nodes[i].row
+            if (row.id !== old.id || row.key !== old.key || row.parent !== old.parent || row.label !== old.label
+                || row.holdsMail !== old.holdsMail || row.icon !== old.icon || row.folder !== old.folder) return false
+        }
+        rows.forEach((row, i) => {
+            const node = nodes[i]
+            node.row = row
+            node.own = node.folder ? Math.max(0, row.count) : 0
+            node.inside = 0
+        })
+        tree.rows = rows
+        sum(tree)
+        return true
     }
     function node(account, key) { return account ? tree(account).byKey.get(String(key)) ?? null : null }
     function hasFolders(account) { return (account.rows ?? []).some(row => row.folder !== "") }

@@ -194,7 +194,8 @@ Item {
               then: () => {
                   check(shell.sidebarOverlay.x === 0, "the panel is beside the rail")
                   const item = test.control(overlay, "North")
-                  events.mouseClick(item, item.width / 2, item.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+                  // On the icon: the arrow after the name is wide here.
+                  events.mouseClick(item, 18, item.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
               } },
             { what: "the panel's choice opens the folder", until: () => shell.folder === "Clients/North" && !shell.sidebarOverlay.visible,
               then: () => {
