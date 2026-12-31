@@ -110,7 +110,16 @@ fn folders_are_gmail_like() {
         inside.filter_map(|f| Some((f.name, f.parent?))).collect()
     };
     assert_eq!(nested(folders), [("2026".into(), "Label_1".into())]);
-    assert_eq!(nested(work), [("North".into(), "Label_2".into())]);
+    // Two folders with one name: only the path tells them apart.
+    let inside = [
+        ("North", "Label_2"),
+        ("2026", "Label_3"),
+        ("2026", "Label_4"),
+    ];
+    assert_eq!(
+        nested(work),
+        inside.map(|(name, parent)| (name.into(), parent.into()))
+    );
 }
 
 /// A demo thread as the source serves it: the row and its Messages, oldest first.
