@@ -30,7 +30,9 @@ fn folders(gmail: bool) -> Vec<RemoteFolder> {
     folders
 }
 
-const KINDS: [(&str, fn() -> Account); 4] = [
+type Kind = (&'static str, fn() -> Account);
+
+const KINDS: [Kind; 4] = [
     ("Gmail", gmail_account),
     ("IMAP", imap_account),
     ("Outlook", outlook_account),
