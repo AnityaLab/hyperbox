@@ -3,6 +3,7 @@
 
 mod search;
 mod shared;
+mod undo;
 
 use std::sync::Arc;
 use std::time::Duration;

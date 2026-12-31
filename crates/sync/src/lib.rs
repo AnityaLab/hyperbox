@@ -44,6 +44,7 @@ pub use calendar::window as calendar_window;
 pub use drafts::{DiscardedEditor, DraftLocation, EditorDraft};
 mod edits;
 mod files;
+mod finished;
 mod invitations;
 pub use files::{FileOptions, QUIET, private_dir, safe_name};
 pub use invitations::{Invitation, Outcome as InvitationOutcome};

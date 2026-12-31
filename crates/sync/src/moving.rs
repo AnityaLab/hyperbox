@@ -434,6 +434,9 @@ fn finish(s: &mut State, account: AccountId) -> Result<()> {
     let tx = s.queue.conn.transaction().db()?;
     tx.execute("DELETE FROM moves WHERE account = ?", [account.0])
         .db()?;
+    // They name the ids of the old server.
+    tx.execute("DELETE FROM finished WHERE account = ?", [account.0])
+        .db()?;
     tx.execute(
         "DELETE FROM move_plan WHERE account = ? AND new IS NOT NULL",
         [account.0],
