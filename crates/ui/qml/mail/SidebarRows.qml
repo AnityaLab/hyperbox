@@ -243,8 +243,8 @@ QtObject {
     function choice() { return selected()?.id ?? "m:" + sidebar.selectedKey }
     // Every folder that the panel can show, top to bottom, also in the closed ones.
     function nodes() {
-        const inside = nodes => nodes.flatMap(node => [node].concat(inside(node.kids)))
-        return account ? tree(account).nodes : accounts.flatMap(entry => inside(groupTop(entry)))
+        const inside = nodes => [].concat(...nodes.map(node => [node].concat(inside(node.kids))))
+        return account ? tree(account).nodes : [].concat(...accounts.map(entry => inside(groupTop(entry))))
     }
     function nodeCount() { return account ? tree(account).nodes.length : accounts.reduce((n, entry) => n + tree(entry).nodes.length, 4) }
 

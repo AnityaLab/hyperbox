@@ -2211,7 +2211,7 @@ AppFrame {
         back: root.compact ? qsTr("Mailboxes") : ""
         // At the window's corner the window buttons sit over its title.
         cornerRoom: root.listAtCorner ? WindowFrame.buttonsRoom : 0
-        onBackClicked: navigation.back()
+        onBackClicked: navigation.back(Window.window?.activeFocusItem?.visualFocus ? Qt.TabFocusReason : Qt.MouseFocusReason)
         onThreadOpened: (index, previousIndex) => {
             // A click or Enter on a row (docs/adr/0026); the arrows move the cursor only.
             if (!root.draftsView && !root.outboxView) Analytics.count(inbox.searching ? "search_result_open" : "thread_open", "list")

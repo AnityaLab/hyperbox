@@ -576,9 +576,9 @@ Item {
         own = false
     }
     // Shift with Right or Left: a branch or a group, with everything inside it.
-    function toggleInside(id) {
-        const line = at(id), open = !line.open
-        if (line.kind === "row") return toggle(id, true)
+    function openInside(id, open) {
+        const line = at(id)
+        if (line.kind === "row") return toggleTo(id, open, true)
         own = true
         const keys = []
         for (const node of rows.groupTop(rows.accounts[line.index])) rows.branchesOf(node, keys)
@@ -651,10 +651,11 @@ Item {
         else if (event.key === Qt.Key_Home) moveFocus(id, -Infinity)
         else if (event.key === Qt.Key_End) moveFocus(id, Infinity)
         else if (event.key === Qt.Key_Right) {
-            if (line.branch && !line.open) shift ? toggleInside(id) : toggle(id)
+            if (line.branch && shift) openInside(id, true)
+            else if (line.branch && !line.open) toggle(id)
             else if (line.branch) moveFocus(id, 1)
         } else if (event.key === Qt.Key_Left) {
-            if (line.branch && line.open) shift ? toggleInside(id) : toggle(id)
+            if (line.branch && line.open) shift ? openInside(id, false) : toggle(id)
             else if (line.up !== "") focusLine(line.up)
         // A key that is held down acts once.
         } else if (!event.isAutoRepeat) activate(id, alt)
@@ -801,6 +802,7 @@ Item {
                 mark: slot.lineId === tree.found && tree.found !== "" ? tree.mark : []
                 spoken: line ? line.path.join(", ") : ""
                 tip: line && line.path.length > 1 ? line.path.join(" › ") : nameCut ? text : ""
+                tipBelow: tree.sidebar.fill
                 Accessible.role: Accessible.TreeItem
                 Accessible.expandable: branch
                 Accessible.expanded: open

@@ -41,6 +41,8 @@ T.Button {
     // The tooltip: the name and its key ("Work", "G 2").
     property string tip
     property string tipKbd
+    // The row is as wide as the window: the tooltip has no room beside it.
+    property bool tipBelow: false
     // Draws a state without input, for the gallery and the state matrix: hover | active | focus.
     property string forceState: ""
     // An arrow opens and closes the folders inside. `turn` is the arrow's way from closed (0) to
@@ -301,8 +303,8 @@ T.Button {
 
     Tooltip {
         // The sidebar is at the window edge: open to the right, centered on the row.
-        x: control.width + Theme.space2
-        y: Math.round((control.height - height) / 2)
+        x: control.tipBelow ? 0 : control.width + Theme.space2
+        y: control.tipBelow ? control.height + Theme.space1 : Math.round((control.height - height) / 2)
         visible: (control.tip !== "" || control.exactCount !== "" || control.problem !== "") && (control.hovered || control.visualFocus)
         text: control.problem !== "" ? control.problem : [control.tip || control.text, control.health !== "" ? control.healthText : control.exactCount].filter(part => part !== "").join(" · ")
         kbd: control.tipKbd

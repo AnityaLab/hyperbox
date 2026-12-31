@@ -127,6 +127,19 @@ Item {
             { what: "G then F goes to the open folder", until: () => focused() === "Signed", then: () => {
                 key(Qt.Key_Escape)
                 is(shell.listPane.listView.activeFocus, true, "Esc goes back to the list")
+                shell.chooseAccount(-1)
+                shell.openAccounts = {}
+                goFolders()
+            } },
+            { what: "all accounts", until: () => calm() && focused() === "Unified Inbox", then: () => type("tra") },
+            { what: "letters find a folder in a closed group", until: () => calm() && focused() === "Travel", then: () => {
+                key(Qt.Key_Escape)
+                key(Qt.Key_Escape)
+                shell.goAccount(test.stored.accounts.indexOf(test.work))
+                shell.go(test.work.id, "", test.work.rows.find(row => row.id === test.signed))
+            } },
+            { what: "Signed again", until: () => calm() && listed("Signed") && current() === "Signed", then: () => {
+                shell.listPane.listView.forceActiveFocus()
                 shell.sidebarExpanded = false
             } },
             { what: "a closed panel", until: () => !shell.panelShown, then: () => goFolders() },
