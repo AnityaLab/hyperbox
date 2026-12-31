@@ -734,16 +734,16 @@ pub fn add_action(
             add(action)
         }
         Action::SetFlags { changes, .. } => {
-            let barrier = unsent
-                .iter()
-                .position(|(_, a)| !matches!(a, Action::SetFlags { .. }));
+            // The last one: a job that was on its way when the next one came, and went back, is in
+            // front of it.
+            let flags = |(_, a): &&(i64, Action)| matches!(a, Action::SetFlags { .. });
             if let Some((
                 id,
                 Action::SetFlags {
                     changes: earlier,
                     remote_id,
                 },
-            )) = unsent[..barrier.unwrap_or(unsent.len())].first()
+            )) = unsent.iter().rfind(flags)
             {
                 let merged = Action::SetFlags {
                     remote_id: remote_id.clone(),
@@ -751,20 +751,15 @@ pub fn add_action(
                 };
                 return update(conn, *id, &merged);
             }
-            let Some(barrier) = barrier else {
-                return add(action);
-            };
             // Ahead of the first move or trash, which can give the Message a new remote_id:
             // the jobs from there on move one row later.
-            let mut actions: Vec<Action> =
-                unsent[barrier..].iter().map(|(_, a)| a.clone()).collect();
-            let last = actions
-                .last()
-                .cloned()
-                .ok_or_else(|| Error::Storage("no barrier job".into()))?;
+            let mut actions: Vec<Action> = unsent.iter().map(|(_, a)| a.clone()).collect();
+            let Some(last) = actions.last().cloned() else {
+                return add(action);
+            };
             let new_row = insert(conn, account, Some(target), &Job::Apply(last), &[], state)?;
             actions.insert(0, action);
-            let ids = unsent[barrier..].iter().map(|(id, _)| *id).chain([new_row]);
+            let ids = unsent.iter().map(|(id, _)| *id).chain([new_row]);
             for (id, action) in ids.zip(&actions) {
                 update(conn, id, action)?;
             }
@@ -1250,6 +1245,109 @@ mod tests {
             earlier.ends_with("(account=? AND remote_id=? AND rowid<?)"),
             "{plan:?}"
         );
+    }
+
+    fn claimed(q: &mut Queue, now: i64, limit: usize) -> Vec<String> {
+        let group = q.claim_group(A, now, limit).unwrap();
+        let id = |queued: Queued| match queued.job {
+            Job::Apply(Action::SetFlags { remote_id, .. })
+            | Job::Apply(Action::Move { remote_id, .. })
+            | Job::Apply(Action::Trash { remote_id })
+            | Job::Apply(Action::Delete { remote_id }) => remote_id,
+            other => format!("{other:?}"),
+        };
+        group.into_iter().map(id).collect()
+    }
+
+    #[test]
+    fn a_group_has_one_change_of_different_messages() {
+        let (_d, mut q) = queue();
+        let archive = |id: &str| mv(id, &["Archive"], &["INBOX"]);
+        for id in ["m1", "m2", "m3", "m4"] {
+            push(&mut q, id, star(id, true));
+            push(&mut q, id, archive(id));
+        }
+        push(&mut q, "m5", star("m5", false));
+        push(&mut q, "m6", archive("m6"));
+        push(&mut q, "m7", mv("m7", &["Archive"], &["Travel"]));
+        push(&mut q, "m8", star("m8", true));
+        // The archives of m1 to m4 wait for the stars.
+        assert_eq!(claimed(&mut q, 0, 3), ["m1", "m2", "m3"]);
+        assert_eq!(claimed(&mut q, 0, 9), ["m4", "m8"]);
+        assert_eq!(claimed(&mut q, 0, 9), ["m5"]);
+        assert_eq!(claimed(&mut q, 0, 9), ["m6"]);
+        assert_eq!(claimed(&mut q, 0, 9), ["m7"]);
+        assert!(claimed(&mut q, 0, 9).is_empty());
+    }
+
+    #[test]
+    fn a_failed_job_a_delete_and_a_job_that_waits_join_no_group() {
+        let (_d, mut q) = queue();
+        for id in ["m1", "m2", "m3", "m4"] {
+            push(&mut q, id, star(id, true));
+        }
+        let first = q.claim_job(A, 0).unwrap().unwrap();
+        q.count_failure(first.id, 0, &bug()).unwrap();
+        let second = q.claim_job(A, 0).unwrap().unwrap();
+        q.retry_jobs(&[second.id], 500, &bug()).unwrap();
+        assert_eq!(claimed(&mut q, 499, 9), ["m3", "m4"]);
+        let later = i64::MAX;
+        assert_eq!(claimed(&mut q, later, 9), ["m1"]);
+        assert_eq!(claimed(&mut q, later, 9), ["m2"]);
+
+        for id in ["m5", "m6"] {
+            let delete = Action::Delete {
+                remote_id: id.into(),
+            };
+            push(&mut q, id, delete);
+        }
+        assert_eq!(claimed(&mut q, 0, 9), ["m5"]);
+        assert_eq!(claimed(&mut q, 0, 9), ["m6"]);
+    }
+
+    /// 50,000 changes wait, and no other one is like the first: a claim looks at a few of them.
+    #[test]
+    fn a_claim_does_not_read_the_whole_queue() {
+        let mut steps = Vec::new();
+        for waiting in [5_000, 50_000] {
+            let (_d, mut q) = queue();
+            let tx = q.conn.transaction().unwrap();
+            for n in 0..waiting {
+                let id = format!("m{n}");
+                let job = Job::Apply(star(&id, n > 0));
+                insert(&tx, A, Some(&target(&id)), &job, &[], "queued").unwrap();
+            }
+            tx.commit().unwrap();
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = std::sync::Arc::clone(&count);
+            let tick = move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            };
+            q.conn.progress_handler(100, Some(tick)).unwrap();
+            assert_eq!(claimed(&mut q, 0, 1000), ["m0"]);
+            steps.push(count.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        assert!(steps[1] <= steps[0] + 1, "{steps:?}");
+    }
+
+    /// A star was on its way when the next change came, and it went back: a third change must not
+    /// go in front of the second one.
+    #[test]
+    fn a_flag_change_merges_with_the_last_one() {
+        for moved in [false, true] {
+            let (_d, mut q) = queue();
+            if moved {
+                push(&mut q, "m1", mv("m1", &["Archive"], &["INBOX"]));
+            } else {
+                push(&mut q, "m1", star("m1", true));
+            }
+            let first = q.claim_job(A, 0).unwrap().unwrap();
+            push(&mut q, "m1", star("m1", false));
+            q.retry_jobs(&[first.id], 0, &bug()).unwrap();
+            push(&mut q, "m1", star("m1", true));
+            assert_eq!(drain(&mut q).last(), Some(&star("m1", true)));
+        }
     }
 
     /// Moves m1 (in flight), queues a star after it, and holds the star (no new id).

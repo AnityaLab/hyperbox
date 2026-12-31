@@ -1,7 +1,7 @@
 //! A scripted in-memory `MailSource` and fixture mail (example.com addresses only).
 //! No network, no real accounts.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -825,6 +825,12 @@ impl MailSource for Fake {
             let (groups, short) = {
                 let mut s = self.script();
                 s.group_sizes.push((actions.len(), priority));
+                let messages: HashSet<&str> = actions.iter().map(target).collect();
+                assert_eq!(
+                    messages.len(),
+                    actions.len(),
+                    "one message twice in a group"
+                );
                 (s.groups, s.short_answer.take())
             };
             let mut results = if groups {

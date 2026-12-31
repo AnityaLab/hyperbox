@@ -41,11 +41,18 @@ impl Pace {
     }
 
     /// A group of `sent` changes, of the `limit` that it could have, ended well after `server` at
-    /// the server and `whole` with its end in the queue file. A group with room left says little,
-    /// unless it was slow.
-    pub fn learn(&mut self, limit: usize, sent: usize, server: Duration, whole: Duration) {
+    /// the server and `whole` with its end in the queue file. A group with room left, or one that
+    /// `failed`, says little, unless it was slow: no connection is a fast answer too.
+    pub fn learn(
+        &mut self,
+        limit: usize,
+        sent: usize,
+        failed: bool,
+        server: Duration,
+        whole: Duration,
+    ) {
         let slow = server > SLOW;
-        if sent < limit && !slow {
+        if (sent < limit || failed) && !slow {
             return;
         }
         self.each = whole / u32::try_from(sent).unwrap_or(1).max(1);
@@ -78,7 +85,7 @@ mod tests {
             while spent < SLICE && sizes.len() < 20 {
                 let limit = pace.limit(SLICE - spent);
                 let took = request + change * limit as u32;
-                pace.learn(limit, limit, took, took);
+                pace.learn(limit, limit, false, took, took);
                 spent += took;
                 sizes.push(limit);
             }
@@ -111,7 +118,8 @@ mod tests {
     fn a_small_group_teaches_nothing_and_a_failed_one_halves() {
         let mut pace = Pace::default();
         let ms = Duration::from_millis;
-        pace.learn(5, 1, ms(300), ms(300));
+        pace.learn(5, 1, false, ms(300), ms(300));
+        pace.learn(5, 5, true, ms(1), ms(1));
         assert_eq!(pace, Pace::default());
         pace.halve(5);
         assert_eq!(pace.limit(SLICE), 2);

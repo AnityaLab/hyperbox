@@ -624,8 +624,9 @@ impl Worker {
             let asked = Instant::now();
             let results = self.ask_server(&group).await;
             let server = asked.elapsed();
+            let failed = results.iter().flatten().count() < size;
             let ended = self.end_group(batch, group, results, now).await;
-            self.pace().learn(limit, size, server, claimed.elapsed());
+            (self.pace()).learn(limit, size, failed, server, claimed.elapsed());
             ended?;
         }
         Ok(true)
