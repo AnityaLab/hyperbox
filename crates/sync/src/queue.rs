@@ -18,7 +18,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -298,6 +298,9 @@ impl Queue {
             }
             if version < 17 {
                 tx.execute_batch(crate::deletes::SCHEMA).db()?;
+            }
+            if version < 18 {
+                tx.execute_batch(crate::edits::SCHEMA_18).db()?;
             }
             if tx
                 .prepare("PRAGMA foreign_key_check")
@@ -860,7 +863,7 @@ impl Queue {
         account: AccountId,
         append: Option<Job>,
         raw: Vec<u8>,
-        answered: Option<(String, crate::edits::Edit)>,
+        answered: Option<(String, crate::edits::Intent)>,
         now: i64,
         known: &[String],
     ) -> Result<()> {

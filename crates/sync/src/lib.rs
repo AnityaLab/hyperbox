@@ -50,7 +50,7 @@ mod jobs;
 pub use jobs::{FailedJob, MAX_ATTEMPTS};
 mod leftovers;
 mod local;
-pub use local::Moved;
+pub use local::{Mark, Marked, Moved};
 mod moving;
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
 mod outbox_lane;
@@ -1013,6 +1013,20 @@ impl Engine {
     pub async fn set_flags(&self, message: MessageId, changes: FlagChanges) -> Result<()> {
         self.local(move |s| local::set_flags(s, message, changes))
             .await
+    }
+
+    /// Changes the flags of many Messages at once ([`Mark`]). The lists reload once for each
+    /// Account. A refusal of the first Account is an error; after a later one, [`Marked`] says
+    /// what changed and why the rest did not.
+    pub async fn mark(&self, marks: Vec<Mark>) -> Result<Marked> {
+        let (accounts, marked) = self.inner.db.call(move |s| local::mark(s, marks)).await?;
+        for &account in &accounts {
+            self.changed(account);
+        }
+        match marked.error {
+            Some(error) if accounts.is_empty() => Err(error),
+            _ => Ok(marked),
+        }
     }
 
     /// Takes the Thread out of the Inbox. `Error::Rejected` for an IMAP Account without an

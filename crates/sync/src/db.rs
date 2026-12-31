@@ -71,7 +71,7 @@ impl Db {
             // A panic in an earlier call rolled its SQLite transaction back: the data is whole.
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             let State { store, queue } = &mut *state;
-            if let Some(account) = queue.recover_edit(store.as_mut())? {
+            for account in queue.recover_edit(store.as_mut())? {
                 let _ = events.send(crate::Event::ThreadsChanged { account });
             }
             for account in queue.recover_deletes(store.as_mut())? {
