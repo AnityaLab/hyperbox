@@ -7,7 +7,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use hyperbox_gmail::GmailSource;
 use serde_json::{Value, json};
+
+use super::{FakeToken, TOKEN};
 
 const SYSTEM: [&str; 8] = [
     "IMPORTANT",
@@ -318,6 +321,10 @@ impl FakeMailbox {
 
     pub fn uri(&self) -> &str {
         &self.uri
+    }
+
+    pub fn source(&self) -> GmailSource {
+        GmailSource::new(FakeToken::new(TOKEN), &self.uri).unwrap()
     }
 
     pub fn mailbox(&self) -> MutexGuard<'_, Mailbox> {
