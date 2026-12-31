@@ -55,6 +55,8 @@ pub(crate) struct Recent {
     copied: HashSet<String>,
     /// Where the copies of a Message with several ones went, by the id that each had.
     landed: Arc<HashMap<String, String>>,
+    /// The new ids of Messages whose other copies moved too, by the id before.
+    renamed: HashMap<String, String>,
     /// Messages of a move without an end, by the id that they had: the email, and where it went.
     cut: HashMap<String, (Identity, String)>,
 }
@@ -83,6 +85,25 @@ impl Recent {
     /// The new ids of the copies that moved since the last complete sync, by the id before.
     pub(crate) fn landed(&self) -> Arc<HashMap<String, String>> {
         Arc::clone(&self.landed)
+    }
+
+    /// The id before the moves of each copy that has one ([`Self::landed`]).
+    pub(crate) fn origins(&self) -> HashMap<&str, &str> {
+        let landed = self.landed.iter();
+        landed.map(|(old, new)| (&**new, &**old)).collect()
+    }
+
+    /// The id that a Message has now.
+    pub(crate) fn name_now(&self, mut name: String) -> String {
+        // Two moves can bring a Message back to an id that it had only on a server that uses
+        // a UID again.
+        for _ in 0..32 {
+            match self.renamed.get(&name) {
+                Some(new) => name.clone_from(new),
+                None => break,
+            }
+        }
+        name
     }
 
     pub(crate) fn is_alone(&self, remote_id: &str) -> bool {
@@ -415,6 +436,9 @@ fn remember(copies: &mut CopyMarks, mail: &Mail, result: &Option<Result<Applied>
             }
             if let Applied::Renamed(new) = applied {
                 recent.alone.insert(new.clone());
+                if !mail.others.is_empty() {
+                    (recent.renamed).insert(mail.remote_id.to_owned(), new.clone());
+                }
             } else if !mail.targets.is_empty() {
                 recent.copied.insert(mail.remote_id.to_owned());
             }

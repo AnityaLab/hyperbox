@@ -395,6 +395,14 @@ impl State {
         self.place_id(loc)
     }
 
+    /// The copies that have another id in the store than their place, with that id.
+    pub(crate) fn stored_names(&self) -> impl Iterator<Item = (Loc, &str)> {
+        self.folders.iter().flat_map(|f| {
+            let names = f.stored_ids.iter();
+            names.map(|(&uid, name)| (Loc { folder: f.id, uid }, name.as_str()))
+        })
+    }
+
     /// The id of the place itself, also when the store has another one for its Message.
     pub(crate) fn place_id(&self, loc: Loc) -> String {
         let (path, uidvalidity) = self

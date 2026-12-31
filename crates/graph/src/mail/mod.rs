@@ -16,6 +16,7 @@ mod drafts;
 mod folder_changes;
 mod folders;
 mod keys;
+mod listing;
 mod message;
 mod outgoing;
 mod sync;
@@ -154,6 +155,18 @@ impl MailSource for GraphMail {
     ) -> BoxFuture<'a, contract::Result<Changes>> {
         Box::pin(async move {
             self.read_folder_page(folder, from, limit)
+                .await
+                .map_err(|e| self.contract(e))
+        })
+    }
+
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, contract::Result<Vec<String>>> {
+        Box::pin(async move {
+            self.list_ids(folder, unread_only)
                 .await
                 .map_err(|e| self.contract(e))
         })

@@ -516,6 +516,28 @@ pub trait MailSource: Send + Sync {
         })
     }
 
+    /// The ids of all Messages in `folder` (a `RemoteFolder::remote_id`) on the server, also of the
+    /// ones that no sync brought (contract v27); with `unread_only`, of the unread ones. Each id is
+    /// the one that `sync`, `older` or `folder_page` gives the Message, and it is in the list once,
+    /// in no order. The answer is the complete list or an error, never a part of it. A Message that
+    /// comes or goes during the call can be in the list or not. It changes nothing on the server,
+    /// not even what is unread.
+    ///
+    /// The engine makes no other read of the account at the same time. A folder that the server
+    /// does not have is [`Error::NotFound`](super::Error::NotFound). The default is `Rejected`.
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        let _ = (folder, unread_only);
+        Box::pin(async {
+            Err(super::Error::Rejected(
+                "This account cannot list a folder.".into(),
+            ))
+        })
+    }
+
     /// Does `action` on the server and says what became of the Message's `remote_id`:
     /// [`Applied::Renamed`] when it changed (an IMAP move: UIDPLUS COPYUID gives the new UID),
     /// [`Applied::Unchanged`] when it did not (a flag change, any action on a source whose ids

@@ -182,6 +182,9 @@ pub(crate) struct Session {
     statuses: HashMap<String, Mailbox>,
     /// The last command got a FETCH or VANISHED line that could not be read.
     unreadable: bool,
+    /// The answer to a search with `RETURN (ALL COUNT)`: the tag of the search, the UIDs and their
+    /// number.
+    extended: Option<(String, UidSet, u32)>,
     /// The server refused the last command.
     refusal: Option<Refusal>,
     pub(crate) last_used: Instant,
@@ -261,6 +264,7 @@ impl Session {
             writable: None,
             statuses: HashMap::new(),
             unreadable: false,
+            extended: None,
             refusal: None,
             last_used: Instant::now(),
             handed_out: None,
@@ -298,6 +302,7 @@ impl Session {
                 writable: None,
                 statuses: HashMap::new(),
                 unreadable: false,
+            extended: None,
                 refusal: None,
                 last_used,
                 handed_out,
@@ -972,6 +977,41 @@ impl Session {
         }
     }
 
+    /// All UIDs of the open mailbox that a search with these `keys` finds, sorted. The answer is
+    /// complete or an error. ESEARCH (RFC 4731) names thousands of UIDs in one short line.
+    pub(crate) async fn uid_search_all(
+        &mut self,
+        keys: &'static str,
+        exists: u32,
+    ) -> Result<Vec<u32>> {
+        if self.has("ESEARCH") {
+            let search = Command::search().raw("RETURN (ALL COUNT)").raw(keys);
+            match self.search_lines(search).await {
+                Ok(_) => {
+                    // More mail than this does not come in one round trip, so such a set has UIDs
+                    // that nobody has.
+                    let most = u64::from(exists) + 10_000;
+                    let asked = format!("h{}", self.next_tag - 1);
+                    if let Some((tag, uids, count)) = self.extended.take()
+                        && tag == asked
+                        && uids.count() == u64::from(count)
+                        && u64::from(count) <= most
+                    {
+                        return Ok(uids.iter().collect());
+                    }
+                }
+                Err(ReplyError::Bad(_)) if self.usable() => {}
+                Err(e) => return Err(e.into_error()),
+            }
+        }
+        let uids = self.uid_search(Command::search().raw(keys)).await?;
+        if self.unreadable {
+            return Err(unreadable_answer());
+        }
+        let uids: UidSet = uids.into_iter().collect();
+        Ok(uids.iter().collect())
+    }
+
     /// The UIDs of `set` that still exist. A search without its result line, or a server that
     /// refuses `UID SEARCH UID` with `BAD` while basic search works, falls back to a FETCH,
     /// whose answer names each message, so a lost line never reads as an expunge. A long set
@@ -1329,6 +1369,7 @@ impl Session {
         let tag = self.tag();
         let (name, sign_in) = (command.name, command.sign_in);
         self.unreadable = false;
+        self.extended = None;
         self.conn.set_budget(command.budget as usize);
         let pass = self.limits.admit(self.lane).await;
         self.send(&tag, command).await?;
@@ -1389,6 +1430,8 @@ impl Session {
                 Err(_) if line.starts_with(b"* ") => {
                     if let Some(namespaces) = Namespaces::parse(&line) {
                         self.namespaces = Some(namespaces);
+                    } else if let Some(found) = extended_search(&line) {
+                        self.extended = Some(found);
                     } else if names_messages(&line) {
                         log::warn!("{name}: a line of the IMAP server could not be read");
                         self.unreadable = true;
@@ -1459,11 +1502,45 @@ impl Session {
     }
 }
 
-/// True for a `* <number> FETCH` or `* VANISHED` line.
+/// The error of an answer that names messages in a form that the client cannot read.
+pub(crate) fn unreadable_answer() -> Error {
+    Error::Server {
+        message: "The mail server named its messages only in part.".into(),
+        retry_after: None,
+    }
+}
+
+/// Reads `* ESEARCH (TAG "h7") UID COUNT 3 ALL 1:2,9` (RFC 4731). An empty result has no `ALL`.
+fn extended_search(line: &[u8]) -> Option<(String, UidSet, u32)> {
+    let line = std::str::from_utf8(line).ok()?.trim_end();
+    let head = line.get(..10)?;
+    if !head.eq_ignore_ascii_case("* ESEARCH ") {
+        return None;
+    }
+    let (tag, rest) = line[10..].trim_start().strip_prefix('(')?.split_once(')')?;
+    let (word, tag) = tag.split_once(' ')?;
+    let mut words = rest.split_ascii_whitespace();
+    if !word.eq_ignore_ascii_case("TAG") || !words.next()?.eq_ignore_ascii_case("UID") {
+        return None;
+    }
+    let (mut uids, mut count) = (UidSet::default(), None);
+    while let Some(key) = words.next() {
+        let value = words.next()?;
+        if key.eq_ignore_ascii_case("ALL") {
+            uids = UidSet::parse(value)?;
+        } else if key.eq_ignore_ascii_case("COUNT") {
+            count = value.parse().ok();
+        }
+    }
+    Some((tag.trim().trim_matches('"').to_owned(), uids, count?))
+}
+
+/// True for a `* <number> FETCH`, `* VANISHED` or `* SEARCH` line.
 fn names_messages(line: &[u8]) -> bool {
     let mut words = line[2..].split(u8::is_ascii_whitespace);
     match words.next() {
         Some(word) if word.eq_ignore_ascii_case(b"VANISHED") => true,
+        Some(word) if word.eq_ignore_ascii_case(b"SEARCH") => true,
         Some(word) if word.iter().all(u8::is_ascii_digit) => words
             .next()
             .is_some_and(|kind| kind.eq_ignore_ascii_case(b"FETCH")),
@@ -1921,6 +1998,35 @@ mod tests {
             literal_len(b"* 1 FETCH (BODY[] {99999999999999999999999}\r\n"),
             None
         );
+    }
+
+    #[test]
+    fn reads_an_extended_search() {
+        let read = |line: &str| {
+            extended_search(line.as_bytes()).map(|(tag, uids, n)| (tag, uids.to_string(), n))
+        };
+        let found = |uids: &str, n| Some(("h7".to_owned(), uids.to_owned(), n));
+        assert_eq!(
+            read("* ESEARCH (TAG \"h7\") UID COUNT 3 ALL 1:2,9\r\n"),
+            found("1:2,9", 3)
+        );
+        assert_eq!(
+            read("* esearch (tag \"h7\") uid all 4 count 1\r\n"),
+            found("4", 1)
+        );
+        assert_eq!(read("* ESEARCH (TAG \"h7\") UID COUNT 0\r\n"), found("", 0));
+        for bad in [
+            "* ESEARCH (TAG \"h7\") COUNT 1 ALL 4\r\n",
+            "* ESEARCH (TAG \"h7\") UID ALL 4\r\n",
+            "* ESEARCH (TAG \"h7\") UID COUNT 1 ALL 4:*\r\n",
+            "* ESEARCH UID COUNT 1 ALL 4\r\n",
+            "* SEARCH 4\r\n",
+        ] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
+        for input in crate::fuzz::inputs(b"* ESEARCH (TAG \"h7\") UID COUNT ALL 19:,", 5000) {
+            let _ = extended_search(&input);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! copies here until the next sync. The copies of a team or of another person stay as they are.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hyperbox_core::contract::model::FlagChanges;
 use hyperbox_core::contract::source::{Applied, SyncCursor};
@@ -16,7 +16,7 @@ use hyperbox_core::groups::split;
 use tokio::sync::Mutex;
 
 use crate::actions::{not_found, open_mailbox};
-use crate::cursor::{Loc, State, parse_remote_id};
+use crate::cursor::{Loc, State, parse_remote_id, remote_id_of};
 use crate::gmail;
 use crate::moves::Recent;
 use crate::session::{Mailbox, Session};
@@ -30,6 +30,8 @@ struct KnownCopies {
     mailboxes: Vec<KnownMailbox>,
     /// The copy that names a Message, and another copy of it. Sorted.
     copies: Vec<(Loc, Loc)>,
+    /// Messages that the store has under another id than their place.
+    names: HashMap<Loc, String>,
     /// The state has the Message-ID of each email, so it joined all the copies that it has.
     indexed: bool,
 }
@@ -60,18 +62,37 @@ impl KnownCopies {
         Self {
             mailboxes,
             copies,
+            names: (state.stored_names())
+                .map(|(loc, name)| (loc, name.to_owned()))
+                .collect(),
             indexed,
         }
     }
 
-    /// The other copies of a Message. `None` when the state does not have it.
-    fn others(&self, remote_id: &str) -> Option<impl Iterator<Item = (&KnownMailbox, u32)>> {
-        let (path, uidvalidity, uid) = parse_remote_id(remote_id)?;
+    /// The copy with this id, when the state has it.
+    fn place(&self, id: &str) -> Option<Loc> {
+        let (path, uidvalidity, uid) = parse_remote_id(id)?;
         let mailbox = (self.mailboxes.iter())
             .find(|m| m.path == path && m.uidvalidity == uidvalidity)
             .filter(|m| m.uids.contains(uid))?;
         let folder = mailbox.id;
-        let own = Loc { folder, uid };
+        Some(Loc { folder, uid })
+    }
+
+    /// The id of the Message that `copy` belongs to. `messages`: the copy that names the Message,
+    /// by another copy.
+    fn name(&self, copy: Loc, messages: &HashMap<Loc, Loc>) -> Option<String> {
+        let own = messages.get(&copy).copied().unwrap_or(copy);
+        if let Some(name) = self.names.get(&own) {
+            return Some(name.clone());
+        }
+        let mailbox = self.mailboxes.iter().find(|m| m.id == own.folder)?;
+        Some(remote_id_of(&mailbox.path, mailbox.uidvalidity, own.uid))
+    }
+
+    /// The other copies of a Message. `None` when the state does not have it.
+    fn others(&self, remote_id: &str) -> Option<impl Iterator<Item = (&KnownMailbox, u32)>> {
+        let own = self.place(remote_id)?;
         let first = self.copies.partition_point(|(named, _)| *named < own);
         let copies = self.copies[first..].iter();
         let copies = copies.take_while(move |(named, _)| *named == own);
@@ -102,6 +123,45 @@ impl CopyMarks {
         if let Some(state) = self.unread.take().as_ref().and_then(State::decode) {
             self.known = Some(KnownCopies::new(&state));
         }
+    }
+
+    /// The ids of the Messages with these UIDs in a mailbox, each once. A copy that the source knows
+    /// has the id of its Message, which can be the one of another copy.
+    pub(crate) fn names_in(
+        &mut self,
+        path: &str,
+        uidvalidity: u32,
+        uids: impl Iterator<Item = u32>,
+    ) -> Vec<String> {
+        self.read();
+        let known = self.known.as_ref();
+        let messages: HashMap<Loc, Loc> = known
+            .map(|known| known.copies.iter().map(|&(own, copy)| (copy, own)).collect())
+            .unwrap_or_default();
+        let origins = self.recent.origins();
+        let name = |id: &str| {
+            let known = known?;
+            let name = known.name(known.place(id)?, &messages)?;
+            Some(self.recent.name_now(name))
+        };
+        let mut listed = HashSet::new();
+        uids.map(|uid| {
+            let id = remote_id_of(path, uidvalidity, uid);
+            // A copy that Hyperbox moved since the last sync: the sync knows its place before.
+            let mut before = id.as_str();
+            for _ in 0..32 {
+                if let Some(name) = name(before) {
+                    return name;
+                }
+                match origins.get(before) {
+                    Some(origin) => before = origin,
+                    None => break,
+                }
+            }
+            id
+        })
+        .filter(|name| listed.insert(name.clone()))
+        .collect()
     }
 
     /// The other copies of a Message, each with its mailbox, UIDVALIDITY and UID, when the last

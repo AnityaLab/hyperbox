@@ -46,6 +46,7 @@ mod drafts;
 mod folders;
 mod gmail;
 mod limits;
+mod listing;
 mod marks;
 mod members;
 mod moves;
@@ -767,6 +768,20 @@ impl MailSource for ImapSource {
             if let Ok((_, Some(cursor))) = &result {
                 self.learn_copies(cursor).await;
             }
+            Self::settle(&mut slot, c, result)
+        })
+    }
+
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let mut slot = self.connection.lock().await;
+            let mut c = self.connection_in(&mut slot, Lane::Bulk).await?;
+            let mut copies = self.copy_marks.lock().await;
+            let result = listing::ids(&mut c, &mut copies, folder, unread_only).await;
             Self::settle(&mut slot, c, result)
         })
     }
