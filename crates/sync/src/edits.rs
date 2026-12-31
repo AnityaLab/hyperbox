@@ -14,7 +14,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::delta::{self, Places};
-use crate::jobs::{self, Job, Queued, Target};
+use crate::finished;
+use crate::jobs::{self, Job, Marker, Queued, Target};
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -413,6 +414,34 @@ impl Queue {
         Ok(())
     }
 
+    /// A page shows the held Message of `marker` as `new`, before the end of a sync decides. The
+    /// store and the held jobs take the new id, with the same steps as for a move whose new id the
+    /// server gave. The jobs stay held.
+    pub fn found_held(
+        &mut self,
+        store: &mut dyn Store,
+        account: AccountId,
+        marker: &Marker,
+        new: &str,
+    ) -> Result<()> {
+        self.recover_edit(store)?;
+        let tx = self.conn.transaction().db()?;
+        jobs::mark_found(&tx, marker)?;
+        let moved = AfterMove::Rename {
+            new: new.to_owned(),
+            target: None,
+        };
+        Intent {
+            projection: Projection::Moved(moved),
+            submit: None,
+            after_send: false,
+        }
+        .prepare(&tx, account, &marker.remote_id)?;
+        tx.commit().db()?;
+        self.journal = Journal::Unwritten;
+        self.recover_edit(store).map(drop)
+    }
+
     /// Adds the jobs of at most `limit` rows of the journal and clears these rows, in one
     /// transaction. The store has their changes. Returns whether more rows wait.
     pub fn publish_edits(&mut self, limit: usize) -> Result<bool> {
@@ -530,6 +559,20 @@ impl Queue {
         Ok(())
     }
 
+    /// The server's flags under the waiting changes of a Message, as [`Self::base_folders`].
+    pub fn base_flags(&self, account: AccountId, remote: &str) -> Result<Option<Flags>> {
+        let flags: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT flags FROM action_bases WHERE account = ? AND remote_id = ?",
+                params![account.0, remote],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()?;
+        flags.flatten().map(|f| parse(&f)).transpose()
+    }
+
     /// The server's Folders under the waiting changes of a Message. `None`: no change waits,
     /// or the base has no Folders.
     pub fn base_folders(&self, account: AccountId, remote: &str) -> Result<Option<Vec<FolderId>>> {
@@ -643,6 +686,10 @@ impl Settling<'_> {
             .optional()
             .db()?;
         let (flags, folders) = base.unwrap_or_default();
+        if accepted {
+            let gone = matches!(resolution, Resolution::Accepted(Some(_)));
+            self.note_finished(remote, action, gone, folders.as_deref())?;
+        }
         let projection = match action {
             Action::SetFlags { .. } => flags
                 .map(|v| Result::Ok(Projection::Flags(delta::flags_after(parse(&v)?, &others))))
@@ -762,6 +809,33 @@ impl Settling<'_> {
         }
         prune(tx, account, remote)?;
         Ok((reconcile, !accepted || remaps))
+    }
+
+    /// Keeps the change for the answers that were asked for before now (`crate::finished`).
+    /// `before`: the Folders of the Message without it.
+    fn note_finished(
+        &mut self,
+        remote: &str,
+        action: &Action,
+        gone: bool,
+        before: Option<&str>,
+    ) -> Result<()> {
+        let mut touched: Vec<FolderId> = match before {
+            Some(folders) => parse(folders)?,
+            None => {
+                let state = self.store.message_state(self.account, remote)?;
+                state.map(|(_, folders)| folders).unwrap_or_default()
+            }
+        };
+        if !matches!(action, Action::SetFlags { .. }) {
+            let after = delta::folders_after(
+                touched.clone(),
+                std::slice::from_ref(action),
+                self.places()?,
+            );
+            touched.extend(after);
+        }
+        finished::note(self.conn, self.account, remote, action, gone, &touched)
     }
 
     fn places(&mut self) -> Result<&Places> {
