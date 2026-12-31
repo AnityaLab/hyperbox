@@ -13,7 +13,8 @@
 //! - `older`: `messages.list` with `before:<window edge>` and metadata gets, page by page.
 //! - `sync_total`: Google's estimate for the window's query, or the profile's total.
 //! - `apply`: `messages.modify` for flag changes and moves, `messages.trash` for the trash. A
-//!   permanent delete looks at the labels first, then `messages.delete`.
+//!   permanent delete looks at the labels first, then `messages.delete`. `apply_all` sends many
+//!   equal changes with `messages.batchModify` (module `many`).
 //! - `send` ([`MailSubmission`]): `messages.send` with the raw message in base64url and the
 //!   thread id of a reply. Gmail keeps the Sent copy: [`SentCopy::ServerKept`] with its id.
 //! - `append`: `messages.insert` with the Folder label and the flag labels, dated by the Date
@@ -36,6 +37,9 @@ mod drafts;
 mod error;
 mod http;
 mod labels;
+mod many;
+#[cfg(test)]
+mod many_tests;
 mod parts;
 mod quota;
 #[cfg(test)]
@@ -44,7 +48,7 @@ mod summary;
 mod sync;
 mod wire;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::DecodePaddingMode;
@@ -60,6 +64,7 @@ use hyperbox_net::Lane;
 
 use crate::cursor::Cursor;
 use crate::http::Api;
+use crate::many::{Change as LabelChange, TrashBatch};
 use crate::wire::{
     Attachment, InsertBody, LabelList, Message, Modify, Profile, SendAsList, SendBody,
 };
@@ -91,6 +96,7 @@ pub struct GmailSource {
     api: Api,
     /// Days a full sync goes back; `None`: all mail.
     window: Option<u32>,
+    trash_batch: Mutex<TrashBatch>,
 }
 
 impl GmailSource {
@@ -101,6 +107,7 @@ impl GmailSource {
         Ok(Self {
             api: Api::new(token, base_url)?,
             window: None,
+            trash_batch: Mutex::default(),
         })
     }
 
@@ -285,44 +292,14 @@ impl GmailSource {
     }
 
     async fn apply_action(&self, action: &Action) -> Result<Applied> {
-        let (remote_id, modify) = match action {
-            Action::Trash { remote_id } => {
-                self.api
-                    .post_empty(&["messages", remote_id, "trash"])
-                    .await?;
-                return Ok(Applied::Unchanged);
-            }
-            Action::Delete { remote_id } => {
-                return match self
-                    .api
-                    .delete_message(remote_id, labels::in_trash_or_spam)
-                    .await
-                {
-                    Ok(true) | Err(Error::NotFound(_)) => Ok(Applied::Gone),
-                    Ok(false) => Ok(Applied::Unchanged),
-                    Err(e) => Err(e),
-                };
-            }
-            Action::SetFlags { remote_id, changes } => (remote_id, flags_modify(changes)),
-            Action::Move {
-                remote_id,
-                add,
-                remove,
-            } => (
-                remote_id,
-                Modify {
-                    add_label_ids: add.clone(),
-                    remove_label_ids: remove.clone(),
-                },
-            ),
-        };
-        if !modify.is_empty() {
-            let _: Message = self
-                .api
-                .post(&["messages", remote_id, "modify"], &[], &modify)
-                .await?;
+        match LabelChange::of(action) {
+            Ok((id, change)) => self.change_one(&change, id, Lane::Now).await,
+            Err(id) => match self.api.delete_message(id, labels::in_trash_or_spam).await {
+                Ok(true) | Err(Error::NotFound(_)) => Ok(Applied::Gone),
+                Ok(false) => Ok(Applied::Unchanged),
+                Err(e) => Err(e),
+            },
         }
-        Ok(Applied::Unchanged)
     }
 
     async fn insert(&self, folder: &str, raw: &[u8], flags: Flags) -> Result<()> {
@@ -506,6 +483,18 @@ impl MailSource for GmailSource {
     /// Gmail ids never change.
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(self.apply_action(action))
+    }
+
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<Result<Applied>>> {
+        let lane = match priority {
+            Priority::Bulk => Lane::Sync,
+            _ => Lane::Now,
+        };
+        Box::pin(self.apply_actions(actions, lane))
     }
 
     fn mirror_draft<'a>(

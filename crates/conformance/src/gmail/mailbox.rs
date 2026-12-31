@@ -1,0 +1,436 @@
+//! A Gmail mailbox with labels and history on its own threads, so also a test with paused time can
+//! use it. It counts the requests and their quota units.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use hyperbox_gmail::GmailSource;
+use serde_json::{Value, json};
+
+use super::{FakeToken, TOKEN};
+
+const SYSTEM: [&str; 8] = [
+    "IMPORTANT",
+    "INBOX",
+    "SENT",
+    "DRAFT",
+    "TRASH",
+    "SPAM",
+    "STARRED",
+    "UNREAD",
+];
+/// The records in one page of `history.list`.
+const HISTORY_PAGE: usize = 500;
+
+/// What a `batchModify` with the id of a Message that is gone does. Google does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnknownIds {
+    /// 400 for the whole request, and no Message changes.
+    #[default]
+    Refuse,
+    Skip,
+}
+
+/// What a `batchModify` that adds `TRASH` does. Google does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatchTrash {
+    #[default]
+    Works,
+    /// The answer is a success, and the Messages keep their labels.
+    Ignored,
+    Refused,
+}
+
+/// The answer to one change, in the place of the real one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The status, `Retry-After`, and Google's reason. Nothing changes.
+    Status(u16, Option<u64>, &'static str),
+    /// The change happens, and then the connection ends without an answer.
+    Cut,
+}
+
+#[derive(Default)]
+pub struct Mailbox {
+    /// The labels of each Message.
+    pub messages: BTreeMap<String, BTreeSet<String>>,
+    /// The person's own labels.
+    pub labels: BTreeSet<String>,
+    pub unknown_ids: UnknownIds,
+    pub batch_trash: BatchTrash,
+    /// By the number of the change, the first one is 0.
+    pub trouble: HashMap<usize, Trouble>,
+    /// The next `messages.get` gets this status.
+    pub fail_next_read: Option<u16>,
+    /// Before each answer.
+    pub delay: Duration,
+    /// Method and path below `users/me/`.
+    pub requests: Vec<String>,
+    pub units: u64,
+    /// The Messages in each `batchModify`.
+    pub batches: Vec<usize>,
+    /// Every POST and DELETE.
+    changes: usize,
+    history: Vec<Value>,
+}
+
+impl Mailbox {
+    pub fn add(&mut self, id: &str, labels: &[&str]) {
+        let labels = labels.iter().map(|label| (*label).to_owned()).collect();
+        self.messages.insert(id.to_owned(), labels);
+        self.record("messagesAdded", id);
+    }
+
+    /// Another program deletes the Message for good.
+    pub fn delete(&mut self, id: &str) {
+        if self.messages.remove(id).is_some() {
+            self.record("messagesDeleted", id);
+        }
+    }
+
+    /// Another program changes the labels, or a request does.
+    pub fn change(&mut self, id: &str, add: &[&str], remove: &[&str]) {
+        let Some(labels) = self.messages.get_mut(id) else {
+            return;
+        };
+        let before = labels.clone();
+        for label in remove {
+            labels.remove(*label);
+        }
+        labels.extend(add.iter().map(|label| (*label).to_owned()));
+        if add.contains(&"TRASH") {
+            labels.remove("INBOX");
+        }
+        if *labels != before {
+            self.record("labelsAdded", id);
+        }
+    }
+
+    pub fn has(&self, id: &str, label: &str) -> bool {
+        (self.messages.get(id)).is_some_and(|labels| labels.contains(label))
+    }
+
+    /// How many requests had this method and path. A `*` is any one part of the path.
+    pub fn count(&self, request: &str) -> usize {
+        let same = |sent: &&String| {
+            let (mut sent, mut want) = (sent.split(['/', ' ']), request.split(['/', ' ']));
+            loop {
+                match (sent.next(), want.next()) {
+                    (None, None) => return true,
+                    (Some(sent), Some(want)) if want == "*" || want == sent => {}
+                    _ => return false,
+                }
+            }
+        };
+        self.requests.iter().filter(same).count()
+    }
+
+    /// Forgets the requests until now.
+    pub fn count_from_now(&mut self) {
+        self.requests.clear();
+        self.units = 0;
+        self.batches.clear();
+        self.changes = 0;
+    }
+
+    pub fn history_id(&self) -> usize {
+        1000 + self.history.len()
+    }
+
+    fn record(&mut self, kind: &str, id: &str) {
+        let labels = self.messages.get(id);
+        let message = json!({"message": {"id": id, "threadId": id, "labelIds": labels}});
+        let record = json!({"id": (self.history_id() + 1).to_string(), kind: [message]});
+        self.history.push(record);
+    }
+
+    fn knows(&self, label: &str) -> bool {
+        SYSTEM.contains(&label) || self.labels.contains(label)
+    }
+
+    fn modify(&mut self, ids: &[&str], body: &Value, batch: bool) -> (u16, Value) {
+        let list = |key: &str| -> Vec<&str> {
+            let list = body[key].as_array().into_iter().flatten();
+            list.filter_map(Value::as_str).collect()
+        };
+        let (add, remove) = (list("addLabelIds"), list("removeLabelIds"));
+        let gone = ids.iter().any(|id| !self.messages.contains_key(*id));
+        if ids.is_empty() || ids.len() > 1000 {
+            return invalid("ids");
+        }
+        if !add.iter().chain(&remove).all(|label| self.knows(label)) {
+            return invalid("Invalid label");
+        }
+        if gone && !batch {
+            return (404, json!({}));
+        }
+        if gone && self.unknown_ids == UnknownIds::Refuse {
+            return invalid("Invalid ids");
+        }
+        if batch && add.contains(&"TRASH") {
+            match self.batch_trash {
+                BatchTrash::Works => {}
+                BatchTrash::Ignored => return (204, Value::Null),
+                BatchTrash::Refused => return invalid("Invalid label: TRASH"),
+            }
+        }
+        for id in ids {
+            self.change(id, &add, &remove);
+        }
+        (if batch { 204 } else { 200 }, json!({"id": ids[0]}))
+    }
+
+    fn answer(&mut self, request: &Request) -> (u16, Value) {
+        let path: Vec<&str> = request.path.split('/').collect();
+        let format = request.query("format").unwrap_or_default();
+        let (units, answer) = match (request.method.as_str(), &path[..]) {
+            ("GET", ["profile"]) => {
+                let profile = json!({
+                    "historyId": self.history_id().to_string(),
+                    "messagesTotal": self.messages.len(),
+                    "emailAddress": "me@example.com",
+                });
+                (1, (200, profile))
+            }
+            ("GET", ["labels"]) => {
+                let system = SYSTEM
+                    .iter()
+                    .map(|id| json!({"id": id, "name": id, "type": "system"}));
+                let own =
+                    (self.labels.iter()).map(|id| json!({"id": id, "name": id, "type": "user"}));
+                let labels: Vec<Value> = system.chain(own).collect();
+                (1, (200, json!({ "labels": labels })))
+            }
+            ("GET", ["history"]) => (2, (200, self.history_page(request))),
+            ("GET", ["messages"]) => (5, (200, self.list(request))),
+            ("GET", ["messages", id]) => {
+                let units = if format == "minimal" || format == "metadata" {
+                    20
+                } else {
+                    60
+                };
+                (units, self.message(id, &format))
+            }
+            ("DELETE", ["messages", id]) => {
+                let known = self.messages.contains_key(*id);
+                self.delete(id);
+                (10, (if known { 204 } else { 404 }, Value::Null))
+            }
+            ("POST", ["messages", "batchModify"]) => {
+                let ids = request.body["ids"].as_array().into_iter().flatten();
+                let ids: Vec<&str> = ids.filter_map(Value::as_str).collect();
+                self.batches.push(ids.len());
+                (50, self.modify(&ids, &request.body, true))
+            }
+            ("POST", ["messages", id, "modify"]) => (5, self.modify(&[id], &request.body, false)),
+            ("POST", ["messages", id, "trash"]) => (
+                20,
+                self.modify(&[id], &json!({"addLabelIds": ["TRASH"]}), false),
+            ),
+            _ => (0, (404, json!({}))),
+        };
+        self.units += units;
+        answer
+    }
+
+    fn history_page(&self, request: &Request) -> Value {
+        let number = |key| request.query(key).and_then(|n| n.parse::<usize>().ok());
+        let since = number("startHistoryId").unwrap_or(1000).max(1000) - 1000;
+        let from = number("pageToken").unwrap_or(since);
+        let to = (from + HISTORY_PAGE).min(self.history.len());
+        let mut page = json!({
+            "historyId": self.history_id().to_string(),
+            "history": self.history.get(from..to),
+        });
+        if to < self.history.len() {
+            page["nextPageToken"] = json!(to.to_string());
+        }
+        page
+    }
+
+    fn list(&self, request: &Request) -> Value {
+        let number = |key| request.query(key).and_then(|n| n.parse::<usize>().ok());
+        let label = request.query("labelIds");
+        let shown = |labels: &BTreeSet<String>| match &label {
+            Some(label) => labels.contains(label),
+            None => true,
+        };
+        let found = (self.messages.iter()).filter(|(_, labels)| shown(labels));
+        let ids: Vec<&String> = found.map(|(id, _)| id).collect();
+        let from = number("pageToken").unwrap_or(0).min(ids.len());
+        let to = (from + number("maxResults").unwrap_or(100)).min(ids.len());
+        let page: Vec<Value> = (ids[from..to].iter())
+            .map(|id| json!({"id": id, "threadId": id}))
+            .collect();
+        let mut page = json!({"messages": page, "resultSizeEstimate": ids.len()});
+        if to < ids.len() {
+            page["nextPageToken"] = json!(to.to_string());
+        }
+        page
+    }
+
+    fn message(&self, id: &str, format: &str) -> (u16, Value) {
+        let Some(labels) = self.messages.get(id) else {
+            return (404, json!({}));
+        };
+        let mut message = json!({"id": id, "threadId": id, "labelIds": labels});
+        if format == "raw" {
+            message["raw"] = json!("RnJvbTogbGluYUBleGFtcGxlLmNvbQ0KDQpIaQ0K");
+        } else if format != "minimal" {
+            message["internalDate"] = json!("1794391200000");
+            message["snippet"] = json!("Gate change");
+            message["payload"] = json!({"mimeType": "text/plain", "headers": [
+                {"name": "From", "value": "Lina Haddad <lina@example.com>"},
+                {"name": "Subject", "value": format!("Parcel {id}")},
+                {"name": "Message-ID", "value": format!("<{id}@example.com>")},
+            ]});
+        }
+        (200, message)
+    }
+}
+
+fn invalid(message: &str) -> (u16, Value) {
+    google_error(400, "invalidArgument", message)
+}
+
+fn google_error(code: u16, reason: &str, message: &str) -> (u16, Value) {
+    let error = json!({"code": code, "message": message, "errors": [{"reason": reason}]});
+    (code, json!({ "error": error }))
+}
+
+/// The mailbox behind a server on this machine. The server ends with the test process.
+pub struct FakeMailbox {
+    uri: String,
+    mailbox: Arc<Mutex<Mailbox>>,
+}
+
+impl FakeMailbox {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let mailbox = Arc::<Mutex<Mailbox>>::default();
+        let shared = Arc::clone(&mailbox);
+        std::thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                let shared = Arc::clone(&shared);
+                // An error is the end of the connection.
+                std::thread::spawn(move || serve(connection, &shared));
+            }
+        });
+        Self { uri, mailbox }
+    }
+
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub fn source(&self) -> GmailSource {
+        GmailSource::new(FakeToken::new(TOKEN), &self.uri).unwrap()
+    }
+
+    pub fn mailbox(&self) -> MutexGuard<'_, Mailbox> {
+        lock(&self.mailbox)
+    }
+}
+
+fn lock(mailbox: &Mutex<Mailbox>) -> MutexGuard<'_, Mailbox> {
+    mailbox.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Request {
+    method: String,
+    /// Below `users/me/`.
+    path: String,
+    query: Vec<(String, String)>,
+    body: Value,
+}
+
+impl Request {
+    fn query(&self, key: &str) -> Option<String> {
+        let found = self.query.iter().find(|(name, _)| name == key);
+        found.map(|(_, value)| value.clone())
+    }
+}
+
+fn read_request(from: &mut impl BufRead) -> std::io::Result<Option<Request>> {
+    let mut first = String::new();
+    if from.read_line(&mut first)? == 0 {
+        return Ok(None);
+    }
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        from.read_line(&mut line)?;
+        let Some((name, value)) = line.trim().split_once(':') else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length];
+    from.read_exact(&mut body)?;
+    let mut words = first.split(' ');
+    let method = words.next().unwrap_or_default().to_owned();
+    let target = format!("http://localhost{}", words.next().unwrap_or_default());
+    let url = reqwest::Url::parse(&target).map_err(std::io::Error::other)?;
+    Ok(Some(Request {
+        method,
+        path: url
+            .path()
+            .trim_start_matches("/gmail/v1/users/me/")
+            .to_owned(),
+        query: url.query_pairs().into_owned().collect(),
+        body: serde_json::from_slice(&body).unwrap_or_default(),
+    }))
+}
+
+fn serve(connection: TcpStream, mailbox: &Mutex<Mailbox>) -> std::io::Result<()> {
+    connection.set_nodelay(true)?;
+    let mut from = BufReader::new(connection.try_clone()?);
+    let mut to = connection;
+    while let Some(request) = read_request(&mut from)? {
+        let (delay, retry_after, (status, body)) = {
+            let mut mailbox = lock(mailbox);
+            (mailbox.requests).push(format!("{} {}", request.method, request.path));
+            let mut trouble = None;
+            if request.method == "GET" {
+                if request.path.starts_with("messages/") {
+                    let status = mailbox.fail_next_read.take();
+                    trouble = status.map(|status| Trouble::Status(status, None, "backendError"));
+                }
+            } else {
+                let number = mailbox.changes;
+                mailbox.changes += 1;
+                trouble = mailbox.trouble.remove(&number);
+            }
+            match trouble {
+                Some(Trouble::Status(status, retry_after, reason)) => {
+                    let error = google_error(status, reason, reason);
+                    (mailbox.delay, retry_after, error)
+                }
+                Some(Trouble::Cut) => {
+                    mailbox.answer(&request);
+                    return Ok(());
+                }
+                None => (mailbox.delay, None, mailbox.answer(&request)),
+            }
+        };
+        std::thread::sleep(delay);
+        let body = if status == 204 {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let retry_after = retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
+        let length = body.len();
+        write!(
+            to,
+            "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\n{retry_after}Content-Length: {length}\r\n\r\n{body}"
+        )?;
+    }
+    Ok(())
+}
