@@ -359,7 +359,7 @@ A folder can have more emails than the app has. Before v27 the app could change 
 
 How each source keeps an email from being missed when another one leaves between two pages:
 - **IMAP** has no pages: `UID SEARCH` names all emails in one answer. With `ESEARCH` (RFC 4731) the answer is a short set. The source checks the set against its count, and sends a plain search when they do not agree. When a search names fewer emails than the mailbox has, a `UID FETCH` of the UIDs completes it. An email with copies has the id from the state of the last sync, also when Hyperbox moved a copy after that sync. Before the first sync after a start the source has no state, so an email with a copy in another folder can have the id of the copy.
-- **Gmail API**: pages of 500. Google does not say what a page token points at. When the history id changed during a list of several pages, the source lists again, at most 3 times, and joins the lists.
+- **Gmail API**: pages of 500. Google does not say what a page token points at. When the history id changed during a list of several pages, the source lists again, at most 3 times, and joins the lists. In a mailbox that changes during each of the 3 lists, an email could still be missed when a page token is a position; no report of this is known.
 - **JMAP**: pages of up to 5,000 that go on from the last id (`anchor`), not from a position. When that email left, the list starts again and keeps the ids so far.
 - **Microsoft Graph**: pages of 1,000 from the oldest email, with `$skip`. Each page starts with the last email of the page before. When another email is there, the list starts again and keeps the ids so far. A list that starts again 5 times is an error, also for JMAP.
 
