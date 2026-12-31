@@ -153,7 +153,16 @@ pub async fn next(api: &Api, mut queue: FolderQueue, limit: usize) -> Result<Cha
     } else {
         FULL_PAGE
     };
-    let page = match list(api, Lane::Sync, q.as_deref(), id.as_slice(), token, limit.min(size)).await {
+    let page = match list(
+        api,
+        Lane::Sync,
+        q.as_deref(),
+        id.as_slice(),
+        token,
+        limit.min(size),
+    )
+    .await
+    {
         Ok(page) => page,
         // A label was removed, or its accelerator token lapsed. The complete stream
         // covers those messages using current memberships. Failure of that stream propagates.

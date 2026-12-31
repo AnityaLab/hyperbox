@@ -11,6 +11,7 @@ use hyperbox_gmail::GmailSource;
 use serde_json::{Value, json};
 
 use super::{FakeToken, TOKEN};
+use crate::listing::ListPages;
 
 const SYSTEM: [&str; 8] = [
     "IMPORTANT",
@@ -65,6 +66,8 @@ pub struct Mailbox {
     pub trouble: HashMap<usize, Trouble>,
     /// The next `messages.get` gets this status.
     pub fail_next_read: Option<u16>,
+    /// The pages of `messages.list`.
+    pub lists: ListPages<Mailbox>,
     /// Before each answer.
     pub delay: Duration,
     /// Method and path below `users/me/`.
@@ -205,7 +208,7 @@ impl Mailbox {
                 (1, (200, json!({ "labels": labels })))
             }
             ("GET", ["history"]) => (2, (200, self.history_page(request))),
-            ("GET", ["messages"]) => (5, (200, self.list(request))),
+            ("GET", ["messages"]) => (5, self.list(request)),
             ("GET", ["messages", id]) => {
                 let units = if format == "minimal" || format == "metadata" {
                     20
@@ -251,13 +254,15 @@ impl Mailbox {
         page
     }
 
-    fn list(&self, request: &Request) -> Value {
+    fn list(&self, request: &Request) -> (u16, Value) {
         let number = |key| request.query(key).and_then(|n| n.parse::<usize>().ok());
-        let label = request.query("labelIds");
-        let shown = |labels: &BTreeSet<String>| match &label {
-            Some(label) => labels.contains(label),
-            None => true,
-        };
+        let wanted: Vec<&String> = (request.query.iter())
+            .filter_map(|(key, value)| (key == "labelIds").then_some(value))
+            .collect();
+        if !wanted.iter().all(|label| self.knows(label)) {
+            return invalid("Invalid label");
+        }
+        let shown = |labels: &BTreeSet<String>| wanted.iter().all(|label| labels.contains(*label));
         let found = (self.messages.iter()).filter(|(_, labels)| shown(labels));
         let ids: Vec<&String> = found.map(|(id, _)| id).collect();
         let from = number("pageToken").unwrap_or(0).min(ids.len());
@@ -269,7 +274,7 @@ impl Mailbox {
         if to < ids.len() {
             page["nextPageToken"] = json!(to.to_string());
         }
-        page
+        (200, page)
     }
 
     fn message(&self, id: &str, format: &str) -> (u16, Value) {
@@ -401,6 +406,11 @@ fn serve(connection: TcpStream, mailbox: &Mutex<Mailbox>) -> std::io::Result<()>
                 if request.path.starts_with("messages/") {
                     let status = mailbox.fail_next_read.take();
                     trouble = status.map(|status| Trouble::Status(status, None, "backendError"));
+                } else if request.path == "messages" {
+                    trouble = mailbox.lists.ask().map(|refusal| match refusal.status() {
+                        Some((status, wait)) => Trouble::Status(status, wait, "refused"),
+                        None => Trouble::Cut,
+                    });
                 }
             } else {
                 let number = mailbox.changes;
@@ -416,7 +426,16 @@ fn serve(connection: TcpStream, mailbox: &Mutex<Mailbox>) -> std::io::Result<()>
                     mailbox.answer(&request);
                     return Ok(());
                 }
-                None => (mailbox.delay, None, mailbox.answer(&request)),
+                None => {
+                    let answer = mailbox.answer(&request);
+                    if request.method == "GET"
+                        && request.path == "messages"
+                        && let Some(change) = mailbox.lists.change()
+                    {
+                        change(&mut mailbox);
+                    }
+                    (mailbox.delay, None, answer)
+                }
             }
         };
         std::thread::sleep(delay);

@@ -7,6 +7,7 @@ mod hardening;
 mod imap;
 mod kept;
 mod limits;
+mod listing;
 mod long_sets;
 mod mail_gone;
 mod marks;

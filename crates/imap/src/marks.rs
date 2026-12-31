@@ -136,7 +136,13 @@ impl CopyMarks {
         self.read();
         let known = self.known.as_ref();
         let messages: HashMap<Loc, Loc> = known
-            .map(|known| known.copies.iter().map(|&(own, copy)| (copy, own)).collect())
+            .map(|known| {
+                known
+                    .copies
+                    .iter()
+                    .map(|&(own, copy)| (copy, own))
+                    .collect()
+            })
             .unwrap_or_default();
         let origins = self.recent.origins();
         let name = |id: &str| {

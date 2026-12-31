@@ -302,7 +302,7 @@ impl Session {
                 writable: None,
                 statuses: HashMap::new(),
                 unreadable: false,
-            extended: None,
+                extended: None,
                 refusal: None,
                 last_used,
                 handed_out,

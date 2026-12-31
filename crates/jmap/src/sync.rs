@@ -477,6 +477,7 @@ pub(crate) async fn folder_ids(api: &Api, folder: &str, unread_only: bool) -> Re
                 anchor = Some(last);
             }
             // Without a total, an empty page is the end.
+            None if !read_all && number("total").is_some() => return Err(error::unreadable()),
             _ => return Ok(ids.into_iter().collect()),
         }
     }
