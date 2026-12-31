@@ -3,8 +3,6 @@
 //! knew. So its row stayed. The sync corrects that now, but it cannot name the rows from before.
 //! The server is asked about them once for each Account.
 
-use std::collections::HashSet;
-
 use hyperbox_core::contract::Result;
 use hyperbox_core::contract::model::{AccountId, FolderId, FolderRole, MailBackend};
 use hyperbox_core::contract::source::Change;
@@ -59,22 +57,14 @@ pub(crate) fn unchecked(
     ))
 }
 
-/// Those of `ids` that the server is asked about. Each id is a look in the store: give a part of
-/// a Folder in one call.
-pub(crate) fn asked(s: &State, account: AccountId, ids: Vec<String>) -> Result<Vec<String>> {
-    let waiting = s.queue.pending(account)?;
-    only_there(s, account, ids, &waiting)
-}
-
 /// Keeps what the server says is gone, except Messages that got a job or another Folder while
 /// it answered.
 pub(crate) fn gone(s: &State, account: AccountId, changes: Vec<Change>) -> Result<Vec<Change>> {
-    let waiting = s.queue.pending(account)?;
     let ids = changes.into_iter().filter_map(|change| match change {
         Change::Deleted { remote_id } => Some(remote_id),
         _ => None,
     });
-    let ids = only_there(s, account, ids.collect(), &waiting)?;
+    let ids = asked(s, account, ids.collect())?;
     let deleted = ids.into_iter();
     Ok(deleted
         .map(|remote_id| Change::Deleted { remote_id })
@@ -90,13 +80,10 @@ fn thrown_away(s: &State, account: AccountId) -> Result<Vec<(FolderId, String)>>
         .collect())
 }
 
-/// Those of `ids` that are in no other Folder and wait for no job.
-fn only_there(
-    s: &State,
-    account: AccountId,
-    mut ids: Vec<String>,
-    waiting: &HashSet<String>,
-) -> Result<Vec<String>> {
+/// Those of `ids` that the server is asked about: they are in no other Folder and wait for no job.
+/// Each id is a look in the store: give a part of a Folder in one call.
+pub(crate) fn asked(s: &State, account: AccountId, mut ids: Vec<String>) -> Result<Vec<String>> {
+    let waiting = s.queue.pending(account, &ids)?;
     let there = thrown_away(s, account)?;
     let mut kept = Vec::new();
     ids.retain(|id| !waiting.contains(id));
