@@ -49,6 +49,7 @@ mod members;
 mod namespace;
 mod net;
 mod pin;
+mod rekey;
 mod session;
 mod settings;
 pub mod setup;
@@ -78,6 +79,7 @@ pub use clock::{Clock, SystemClock};
 pub use hyperbox_mime::headers::from_address;
 pub use hyperbox_providers::{ImapLimits, Rate};
 pub use pin::{CertPin, Fingerprint, is_loopback};
+pub use rekey::{GmailId, Rekeyed, rekey, unnamed};
 pub use rustls;
 pub use settings::{Credentials, ImapSettings, PasswordSource, Sasl, Security, Server};
 pub use smtp::SmtpSubmission;
@@ -138,6 +140,8 @@ pub struct ImapSource {
     closed_copies: std::sync::Mutex<ClosedCopies>,
     window_days: Option<u32>,
     gmail: bool,
+    /// Told when a server of an account without Gmail's ids has them.
+    has_gmail_ids: Option<Arc<dyn Fn() + Send + Sync>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -171,6 +175,7 @@ impl ImapSource {
             closed_copies: Default::default(),
             window_days: None,
             gmail: false,
+            has_gmail_ids: None,
             clock: Arc::new(SystemClock),
         }
     }
@@ -197,10 +202,17 @@ impl ImapSource {
         self
     }
 
-    /// Use stable Gmail identities and label operations for a Google OAuth Account.
-    /// Existing generic IMAP Accounts keep their mailbox-scoped identities.
+    /// Use stable Gmail identities and label operations: an Account that signs in with Google, or
+    /// one with a password whose stored mail has these identities already (module `rekey`).
     pub fn with_gmail_extensions(mut self) -> Self {
         self.gmail = true;
+        self
+    }
+
+    /// Calls `found` after each sign-in to a server that has Gmail's extensions, while this source
+    /// does not use them. It asks the server nothing.
+    pub fn on_gmail_ids(mut self, found: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.has_gmail_ids = Some(found);
         self
     }
 
@@ -247,6 +259,12 @@ impl ImapSource {
                 message: "Gmail did not advertise its IMAP extensions".into(),
                 retry_after: None,
             });
+        }
+        if !self.gmail
+            && session.has("X-GM-EXT-1")
+            && let Some(found) = &self.has_gmail_ids
+        {
+            found();
         }
         session.use_gmail = self.gmail;
         session.handed_out = Some(self.stamp());
