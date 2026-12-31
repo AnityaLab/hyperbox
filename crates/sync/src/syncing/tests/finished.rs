@@ -611,6 +611,100 @@ fn a_second_copy_drops_the_held_star_of_the_first() {
     assert_eq!(w.shown("u1"), Some((false, vec!["Archive"])));
 }
 
+#[test]
+fn two_new_copies_on_one_page_leave_the_email_as_it_is() {
+    let mut w = world();
+    w.save(vec![inbox(1)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    hold(&mut w, "Archive");
+    w.change(star("m1", true));
+    let there = |id| copy(id, 1, &["Archive"], Flags::default());
+    w.save_now(vec![there("u1"), there("u2")]);
+    assert_eq!(w.shown("m1"), Some((true, vec!["Archive"])));
+    assert_eq!(w.shown("u1"), Some((false, vec!["Archive"])));
+}
+
+/// Another device copied the email before the page that names it only by that copy.
+#[test]
+fn a_copy_of_another_device_gives_the_new_id() {
+    let mut w = world();
+    w.save(vec![inbox(1)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    hold(&mut w, "Archive");
+    // These cancel out, and the state under them stays.
+    w.change(mv("m1", &["INBOX"], &["Archive"]));
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    w.save_now(vec![Change::Folders {
+        remote_id: "m1".into(),
+        folders: vec!["Archive".into(), "Travel".into()],
+    }]);
+    let gone = Change::Deleted {
+        remote_id: "m1".into(),
+    };
+    w.save_now(vec![gone, copy("t1", 1, &["Travel"], Flags::default())]);
+    assert_eq!(w.shown("t1"), Some((false, vec!["Archive", "Travel"])));
+}
+
+/// Another device moved the email after it got its new id, and no change of the person waits.
+/// The end of the sync keeps the last state, also when a second copy came.
+#[test]
+fn the_end_of_the_sync_keeps_what_a_later_page_told() {
+    for second in [false, true] {
+        let mut w = world();
+        w.save(vec![inbox(1)]);
+        w.change(mv("m1", &["Archive"], &["INBOX"]));
+        hold(&mut w, "Archive");
+        let markers = w.s.queue.markers(w.account).unwrap();
+        let there = |id| copy(id, 1, &["Archive"], Flags::default());
+        let mut found = w.save(vec![there("u1")]).found;
+        // These cancel out, and the state under them stays.
+        w.change(mv("u1", &["INBOX"], &["Archive"]));
+        w.change(mv("u1", &["Archive"], &["INBOX"]));
+        w.save_now(vec![Change::Folders {
+            remote_id: "u1".into(),
+            folders: vec!["Travel".into()],
+        }]);
+        if second {
+            found.extend(w.save(vec![there("u2")]).found);
+        }
+        let decided = decide_held(&mut w.s, w.account, &markers, &found, &[]).unwrap();
+        assert_eq!(decided, (!second, 0));
+        let told = Some((false, vec!["Travel"]));
+        assert_eq!(w.shown("u1"), told, "second {second}");
+    }
+}
+
+/// Each page of a sync has the finished changes on top. A page that agrees with them answers what
+/// the sync had to ask, but only when its request was later than the change.
+#[test]
+fn a_later_page_that_agrees_answers_what_was_asked() {
+    for (change, on, flags) in [
+        (star("m1", true), "INBOX", starred()),
+        (
+            mv("m1", &["Archive"], &["INBOX"]),
+            "Archive",
+            Flags::default(),
+        ),
+    ] {
+        for form in 0..2 {
+            let mut w = world();
+            w.save(vec![inbox(1)]);
+            let old = w.asked();
+            w.change(change.clone());
+            w.done();
+            w.save_asked(vec![inbox(1)], old);
+            assert_eq!(w.asks(), ["m1"]);
+            let page = || forms("m1", 1, &[on], flags)[form].clone();
+            w.save_asked(page(), old);
+            assert_eq!(w.asks(), ["m1"], "from before the change");
+            let mut asked = w.asked();
+            asked.more = true;
+            w.save_asked(page(), asked);
+            assert!(w.asks().is_empty(), "form {form}, {on}");
+        }
+    }
+}
+
 /// The list of the sweep was made before the change ended.
 #[test]
 fn a_sweep_keeps_what_a_finished_move_put_into_a_folder() {
