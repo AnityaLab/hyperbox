@@ -1826,6 +1826,64 @@ fn unexpected(line: &[u8]) -> Error {
 mod tests {
     use super::*;
 
+    /// The pairs of a COPYUID in the answer to a command for the `asked` UIDs.
+    fn pairs(code: &str, asked: std::ops::RangeInclusive<u32>) -> Option<Vec<(u32, u32)>> {
+        let line = format!("* OK [COPYUID {code}] done\r\n");
+        let (_, answer) = Response::parse(line.as_bytes()).ok()?;
+        copyuid(&[answer], &asked.collect()).map(|landed| landed.uids)
+    }
+
+    #[test]
+    fn copyuid_pairs_the_uids_in_their_order() {
+        let all = Some(vec![(1, 10), (2, 11), (3, 12)]);
+        assert_eq!(pairs("9 1:3 10:12", 1..=3), all);
+        assert_eq!(pairs("9 1,2:3 10:11,12", 1..=3), all);
+        // A range has no direction (RFC 3501), but the order of a list counts.
+        assert_eq!(pairs("9 3:1 12:10", 1..=3), all);
+        assert_eq!(
+            pairs("9 3,1 10,12", 1..=3),
+            Some(vec![(3, 10), (1, 12)]),
+            "fewer than asked"
+        );
+    }
+
+    #[test]
+    fn a_copyuid_that_does_not_fit_gives_no_pair() {
+        for code in [
+            "0 1:3 10:12",
+            "9 1:3 10:11",
+            "9 1:3 10:13",
+            "9 1:3 10,10,11",
+            "9 1,1,2 10:12",
+            "9 2:4 10:12",
+            "9 0:2 10:12",
+            "9 1:4294967295 1:4294967295",
+            "9 1:3 1:4294967295",
+            "9 1:3 4294967295:1",
+            "9 1:3 1:2,4294967290:4294967295",
+        ] {
+            assert_eq!(pairs(code, 1..=3), None, "{code}");
+        }
+        let two = "* OK [COPYUID 9 1:2 10:11] done\r\n";
+        let answers = [two; 2].map(|line| Response::parse(line.as_bytes()).unwrap().1);
+        assert_eq!(copyuid(&answers, &(1..=2).collect()), None);
+    }
+
+    #[test]
+    fn copyuid_survives_garbage() {
+        for input in crate::fuzz::inputs(b"* OK [COPYUID 0123456789:,*] \r\n", 5000) {
+            let mut line = b"* OK [COPYUID ".to_vec();
+            line.extend(&input);
+            line.extend(b"] done\r\n");
+            if let Ok((_, answer)) = Response::parse(&line)
+                && let Some(landed) = copyuid(&[answer], &(1..=9).collect())
+            {
+                assert!(landed.uids.len() <= 9);
+                assert!(landed.uids.iter().all(|(old, _)| (1..=9).contains(old)));
+            }
+        }
+    }
+
     #[test]
     fn survives_garbage_from_the_server() {
         let alphabet =

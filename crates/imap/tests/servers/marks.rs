@@ -14,7 +14,7 @@ use hyperbox_imap::ImapSource;
 
 use crate::imap::{CONDSTORE, PLAIN, World, sync_all};
 
-const DAY1: &str = "01-Nov-2026 10:00:00 +0000";
+pub(crate) const DAY1: &str = "01-Nov-2026 10:00:00 +0000";
 const TEAM: &str = "Shared/Team";
 /// The longest command: RFC 7162 §4 asks for less than 8192 bytes with its end.
 const LONGEST: usize = 8190;
@@ -47,7 +47,7 @@ fn read(path: &str, uidvalidity: u32, uids: impl IntoIterator<Item = u32>) -> Ve
 }
 
 /// Puts `count` emails in `path`.
-fn fill(s: &mut Server, path: &str, count: u32) {
+pub(crate) fn fill(s: &mut Server, path: &str, count: u32) {
     for n in 1..=count {
         let raw = message(&format!("{n}.{path}@example.com"), "one");
         s.append(path, &raw, DAY1, &[]);
@@ -65,14 +65,14 @@ fn all_fine(results: &[Result<Applied>]) {
     assert_eq!(bad, None);
 }
 
-async fn bulk(source: &ImapSource, actions: &[Action]) -> Vec<Result<Applied>> {
+pub(crate) async fn bulk(source: &ImapSource, actions: &[Action]) -> Vec<Result<Applied>> {
     let results = source.apply_all(actions, Priority::Bulk).await;
     assert_eq!(results.len(), actions.len());
     results
 }
 
 /// The commands after the sign-in. None of them is too long.
-fn commands(s: &Server) -> Vec<String> {
+pub(crate) fn commands(s: &Server) -> Vec<String> {
     let work = ["SELECT", "EXAMINE", "UID", "LIST", "NAMESPACE"];
     let log = s.log.iter();
     let log = log.filter(|line| work.iter().any(|verb| line.starts_with(verb)));

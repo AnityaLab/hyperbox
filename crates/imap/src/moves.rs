@@ -19,7 +19,7 @@ use crate::gmail;
 use crate::limits::SearchForm;
 use crate::marks::{CopyMarks, Members, entry, of_server};
 use crate::session::{Budget, Fetched, Landed, Session, has_code, same_mailbox};
-use crate::sync::{Copies, copies_in, copies_selected};
+use crate::sync::{Copies, copies_in, copies_opened};
 use crate::uidset::{UidSet, chunks};
 
 /// What tells an email from another one with the same Message-ID.
@@ -580,7 +580,9 @@ async fn landed_in(
         return Ok(places);
     };
     let ids: Vec<&str> = identities.iter().map(|i| i.message_id.as_str()).collect();
-    let found = copies_selected(session, &ids).await?.unwrap_or_default();
+    let found = copies_opened(session, &mailbox, &ids)
+        .await?
+        .unwrap_or_default();
     let mut ids: HashMap<u32, String> = (found.into_iter())
         .filter(|copy| !copy.marked)
         .map(|copy| (copy.uid, copy.message_id))
@@ -1205,6 +1207,23 @@ impl Source<'_> {
         mails: &[Mail<'_>],
         done: &mut Done,
     ) -> Result<()> {
+        // A copy of an email that cannot go would be a second one, so ask for a change of its
+        // flags first. A server can also be wrong when it says that the mailbox is read-only.
+        let mut writable = Done::default();
+        if self.read_only {
+            let uids = members.iter().map(|(uid, _)| *uid).collect();
+            self.send(session, Do::Keep, "", uids, &mut writable)
+                .await?;
+        }
+        let members: Members = (members.iter().copied())
+            .filter(|(uid, _)| match writable.0.remove(uid) {
+                Some(failed @ End::Failed(_)) => {
+                    done.0.insert(*uid, failed);
+                    false
+                }
+                _ => true,
+            })
+            .collect();
         let asked = members.iter().filter(|(_, i)| mails[*i].twin);
         let asked = asked.filter_map(|(uid, i)| Some((*uid, mails[*i].identity.as_ref()?)));
         let asked: Vec<(u32, &Identity)> = asked.collect();
@@ -1293,13 +1312,13 @@ impl Source<'_> {
                     left
                 });
             }
-            if !matches!(error, Error::Rejected(_)) {
+            let Error::Rejected(text) = &error else {
                 parts.push(part);
                 fail(parts, &error, done);
                 return Ok(());
-            }
+            };
             let more = part.len() > 1 || !parts.is_empty();
-            let mut hopeless = more && self.is_hopeless(what, &error);
+            let mut hopeless = more && self.is_hopeless(what, text);
             if more
                 && !hopeless
                 && !target.is_empty()
@@ -1316,7 +1335,7 @@ impl Source<'_> {
                     }
                 };
             }
-            if part.len() == 1 && has_code(&error.to_string(), &["OVERQUOTA"]) {
+            if part.len() == 1 && has_code(text, &["OVERQUOTA"]) {
                 over_quota += 1;
                 hopeless |= over_quota == QUOTA_REFUSALS;
             }
@@ -1355,9 +1374,9 @@ impl Source<'_> {
     }
 
     /// The server gives this answer for each email.
-    fn is_hopeless(&self, what: Do, error: &Error) -> bool {
+    fn is_hopeless(&self, what: Do, text: &str) -> bool {
         let codes = ["TRYCREATE", "NONEXISTENT", "NOPERM"];
-        (self.read_only && what != Do::Copy) || has_code(&error.to_string(), &codes)
+        (self.read_only && what != Do::Copy) || has_code(text, &codes)
     }
 
     /// The end of each email of a command that worked. The ones that COPYUID leaves out did not
@@ -1397,6 +1416,8 @@ impl Source<'_> {
                     message: format!("the server {did} only some of the messages"),
                     retry_after: None,
                 }),
+                // Nobody knows its new id yet, or another app took it before.
+                false if what == Do::Move => End::Done(None),
                 false => End::Gone,
             };
             done.0.insert(uid, end);

@@ -68,6 +68,9 @@ use hyperbox_mime::headers;
 /// Message-IDs per UID SEARCH. Chaining `n` HEADER terms with `n - 1` ORs sends `2n - 1`
 /// sub-queries; 16 stays at 31, under GoDaddy/Titan IMAP's limit of 32.
 const SEARCH_BATCH: usize = 16;
+/// For many Message-IDs, a mailbox with at most so many messages for each of them is read once in
+/// place of the searches: it is one round trip.
+const READ_PER_ID: usize = 8;
 /// UIDs in one Message-ID header FETCH while filling an older cursor.
 const ID_FETCH_BATCH: usize = 200;
 /// UIDs one `sync` call tries to index, across mailboxes, before it returns.
@@ -2163,12 +2166,30 @@ pub(crate) async fn copies_in(session: &mut Session, path: &str, ids: &[&str]) -
     if session.search_refused(SearchForm::Header) {
         return Ok(Copies::Refused);
     }
-    if session.try_examine(path).await?.is_none() {
+    let Some(mailbox) = session.try_examine(path).await? else {
         return Ok(Copies::Unopened);
+    };
+    Ok(match copies_opened(session, &mailbox, ids).await? {
+        Some(copies) => Copies::Found(copies),
+        None => Copies::Refused,
+    })
+}
+
+/// [`copies_in`] for `mailbox`, which was opened a moment ago. `None` when the server refused the
+/// search.
+pub(crate) async fn copies_opened(
+    session: &mut Session,
+    mailbox: &Mailbox,
+    ids: &[&str],
+) -> Result<Option<Vec<Copy>>> {
+    if ids.len() <= SEARCH_BATCH || mailbox.exists as usize > ids.len() * READ_PER_ID {
+        return copies_selected(session, ids).await;
     }
-    match copies_selected(session, ids).await? {
-        Some(copies) => Ok(Copies::Found(copies)),
-        None => Ok(Copies::Refused),
+    match mailbox.exists {
+        0 => Ok(Some(Vec::new())),
+        _ => read_copies(session, "1:*", &searchable(ids))
+            .await
+            .map(Some),
     }
 }
 
@@ -2177,13 +2198,7 @@ pub(crate) async fn copies_selected(
     session: &mut Session,
     ids: &[&str],
 ) -> Result<Option<Vec<Copy>>> {
-    let mut ids: Vec<&str> = ids
-        .iter()
-        .copied()
-        .filter(|id| is_searchable_message_id(id))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let ids = searchable(ids);
     if ids.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -2225,14 +2240,31 @@ pub(crate) async fn copies_selected(
         return Ok(Some(Vec::new()));
     }
     let set: UidSet = hits.into_iter().collect();
+    // The search matches substrings; the header must match exactly.
+    read_copies(session, &set.to_string(), &ids).await.map(Some)
+}
+
+/// The Message-IDs that a search can have, sorted.
+fn searchable<'a>(ids: &[&'a str]) -> Vec<&'a str> {
+    let mut ids: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| is_searchable_message_id(id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Those messages of `set` in the open mailbox that have one of the sorted `ids`.
+async fn read_copies(session: &mut Session, set: &str, ids: &[&str]) -> Result<Vec<Copy>> {
     let answer = session
-        .uid_fetch(&set.to_string(), COPY_ITEMS, None, Budget::Listing)
+        .uid_fetch(set, COPY_ITEMS, None, Budget::Listing)
         .await?;
-    let copies = answer
+    Ok(answer
         .messages
         .into_iter()
         .filter_map(|fetched| {
-            // The search matches substrings; the header must match exactly.
             let message_id = fetched.header.as_deref().and_then(headers::message_id)?;
             ids.binary_search(&message_id.as_str()).ok()?;
             Some(Copy {
@@ -2241,8 +2273,7 @@ pub(crate) async fn copies_selected(
                 marked: fetched.marked,
             })
         })
-        .collect();
-    Ok(Some(copies))
+        .collect())
 }
 
 /// `UID SEARCH OR OR HEADER Message-ID "a" HEADER Message-ID "b" HEADER Message-ID "c"`.
