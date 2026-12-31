@@ -274,7 +274,8 @@ fn an_open_row_of_the_old_journal_survives_the_update() {
         "after_send":false}"#;
     let conn = &w.s.queue.conn;
     conn.execute_batch(
-        "DROP TABLE action_edits;
+        "DROP TABLE finished;
+         DROP TABLE action_edits;
          CREATE TABLE action_edits (
              id INTEGER PRIMARY KEY CHECK (id = 1),
              account INTEGER NOT NULL, remote_id TEXT NOT NULL, edit TEXT NOT NULL

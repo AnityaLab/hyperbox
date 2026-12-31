@@ -19,7 +19,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -308,6 +308,9 @@ impl Queue {
             }
             if version < 19 {
                 tx.execute_batch(crate::moving::gmail::SCHEMA).db()?;
+            }
+            if version < 20 {
+                tx.execute_batch(crate::finished::SCHEMA).db()?;
             }
             if tx
                 .prepare("PRAGMA foreign_key_check")
@@ -989,6 +992,7 @@ impl Queue {
             "sent_parts",
             "reply_watch",
             "deletes",
+            "finished",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE account = ?"),
@@ -1319,7 +1323,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(&format!(
-            "DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread; DROP TABLE actions;
              {}
              PRAGMA user_version=12;
@@ -1373,7 +1377,10 @@ mod tests {
             &queue.conn,
             AccountId(1),
             None,
-            &Job::Moved { folder: None },
+            &Job::Moved {
+                folder: None,
+                found: false,
+            },
             &[],
             "failed",
         )
@@ -1393,7 +1400,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
-            "DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread;
              PRAGMA user_version=11;
              INSERT INTO draft_mirrors(account,key,revision,deleted,pending,first_pending,due,attempted,location_revision,location) VALUES
@@ -1512,7 +1519,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; DROP TABLE imip_sent;
                  PRAGMA user_version=6;",
@@ -1546,7 +1553,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; PRAGMA user_version=7;",
             )
