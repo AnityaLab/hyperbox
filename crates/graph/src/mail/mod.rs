@@ -13,6 +13,7 @@
 mod apply;
 mod body;
 mod drafts;
+mod folder_changes;
 mod folders;
 mod keys;
 mod message;
@@ -39,6 +40,7 @@ pub struct GraphMail {
     api: Api,
     /// The ids of the well-known folders, once read.
     well_known: Mutex<Option<folders::WellKnown>>,
+    folders: Mutex<folders::Memory>,
     last_mime: body::LastMime,
     /// The id of the hidden folder of outgoing drafts (`outgoing.rs`), once found.
     outgoing: Mutex<Option<String>>,
@@ -95,6 +97,7 @@ impl GraphMail {
         Ok(Self {
             api,
             well_known: Mutex::default(),
+            folders: Mutex::default(),
             last_mime: body::LastMime::default(),
             outgoing: Mutex::default(),
             window: None,

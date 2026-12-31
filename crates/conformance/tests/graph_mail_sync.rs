@@ -107,24 +107,11 @@ async fn folders_have_roles_and_children_without_search_folders_or_the_outbox() 
             (CLIENTS, "Clients", None),
         ]
     );
-    // The well-known names are read once: a second list asks only for the lists.
+    // The well-known names are read once, and a list that did not change is one question.
     fake.take_seen();
     mail.folders().await.unwrap();
     let paths: Vec<String> = fake.take_seen().into_iter().map(|s| s.path).collect();
-    assert!(
-        paths
-            .iter()
-            .all(|p| p == "/v1.0/me/mailFolders" || p.ends_with("/childFolders")),
-        "{paths:?}"
-    );
-    // Three folders per page: the top list took three pages.
-    assert_eq!(
-        paths
-            .iter()
-            .filter(|p| *p == "/v1.0/me/mailFolders")
-            .count(),
-        3
-    );
+    assert_eq!(paths, ["/v1.0/me/mailFolders/delta"]);
 }
 
 #[tokio::test]
@@ -735,7 +722,8 @@ async fn folders_deleted_mid_round_leave_the_cursor_and_the_sync_ends() {
         assert!(inbox.iter().all(|id| got.contains(id)), "{got:?}");
         assert!(!ids(&rest).iter().any(|id| id.starts_with("pr")));
 
-        // The next round lists the folders again: no request to a gone folder.
+        // The next round has the new list, as in the engine: no request to a gone folder.
+        mail.folders().await.unwrap();
         fake.take_seen();
         let (changes, _) = drain(mail, Some(&last), 2).await;
         assert!(changes.is_empty(), "{changes:?}");

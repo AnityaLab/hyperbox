@@ -4,8 +4,9 @@
 //! The cursor holds every folder's link and is saved with each page:
 //!
 //! - A round gives each folder's changes since its delta link. A folder with no link yet (the
-//!   first sync, a new folder) starts with all its mail, newest first. At the start of a round
-//!   the folder list is read again: a new folder joins, a gone folder leaves the cursor. A
+//!   first sync, a new folder) starts with all its mail, newest first. A round
+//!   starts with the last folder list (`folders.rs`; the engine reads it before each sync): a
+//!   new folder joins, a gone folder leaves the cursor. A
 //!   folder deleted during a round (a 404 on its delta page, and Graph's `ErrorItemNotFound`
 //!   for the folder itself) leaves the cursor at once, and the call ends with no changes.
 //! - One folder never stops the others. When a turn fails for a reason of its folder or of one
@@ -381,9 +382,9 @@ impl GraphMail {
         }
     }
 
-    /// A new round: the folder list again, every folder pending, the Inbox first.
+    /// A new round: the last folder list, every folder pending, the Inbox first.
     async fn start_round(&self, state: &mut State) -> Result<()> {
-        let listed = self.list_folders().await?;
+        let listed = self.last_folders().await?;
         let mut old: HashMap<String, FolderState> =
             state.folders.drain(..).map(|f| (f.id.clone(), f)).collect();
         state.tag = CURSOR_TAG.into();
@@ -472,7 +473,7 @@ impl GraphMail {
         };
         let body = self.api.json(&Request::get(url, Asked::Read)).await?;
         let listed: HashSet<String> = self
-            .list_folders()
+            .last_folders()
             .await?
             .into_iter()
             .map(|f| f.remote_id)
