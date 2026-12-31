@@ -901,10 +901,15 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                     .filter(|m| in_set(&set, m.uid, max))
                     .map(|m| m.uid)
                     .collect();
-                let new: Vec<u32> = uids
-                    .iter()
-                    .map(|&uid| server.copy(&path, uid, &target))
-                    .collect();
+                let mut new = Vec::new();
+                for &uid in &uids {
+                    let copy = server.copy(&path, uid, &target);
+                    if let Some(gmail) = &mut server.message(&target, copy).gmail {
+                        let label = crate::gmail_imap::label(&target);
+                        gmail.labels.extend(label.map(str::to_owned));
+                    }
+                    new.push(copy);
+                }
                 // UIDPLUS: COPYUID in the tagged OK of COPY, in an untagged OK before the
                 // expunges of MOVE (RFC 4315, RFC 6851).
                 let list = |u: &[u32]| u.iter().map(u32::to_string).collect::<Vec<_>>().join(",");

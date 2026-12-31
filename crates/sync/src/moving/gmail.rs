@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hyperbox_core::archive;
 use hyperbox_core::contract::model::{
     AccountId, ArchiveMode, FolderId, MailSemantics, MessageBody, MessageMeta,
 };
@@ -491,7 +492,11 @@ pub(super) fn finish(s: &mut State, account: AccountId) -> Result<()> {
     record.semantics = MailSemantics {
         many_folders: true,
         no_folder: true,
-        archive: ArchiveMode::RemoveInbox,
+        // Archive goes on to the folder that the person chose.
+        archive: match archive::choice(&record.settings) {
+            Some(_) => record.semantics.archive,
+            None => ArchiveMode::RemoveInbox,
+        },
         ..record.semantics
     };
     s.store.update_account(&record)?;

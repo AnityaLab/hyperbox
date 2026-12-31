@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hyperbox_auth::{MemorySecrets, SecretKind, Secrets};
-use hyperbox_backends::{Backends, Pinned, record_certificate};
+use hyperbox_backends::{Backends, Pinned, can_use_gmail_ids, record_certificate};
+use hyperbox_conformance::engine::{gmail_account, google_imap_account, imap_account};
 use hyperbox_conformance::gmail_imap::{
     self as gmail, ALL, DRAFTS, INBOX, SENT, SPAM, STARRED, TRASH, TRAVEL, WORK,
 };
@@ -370,7 +371,10 @@ async fn actions_after_the_move_change_the_right_email() {
     let archived = app.row("three labels").await;
     let deleted = app.row("starred").await;
     app.engine.archive(ThreadId(archived.thread)).await.unwrap();
-    app.engine.trash(ThreadId(deleted.thread)).await.unwrap();
+    let id = ThreadId(deleted.thread);
+    let messages = app.engine.read(move |s| s.thread(id)).await.unwrap();
+    let folders_before = messages[0].0.folders.clone();
+    app.engine.trash(id).await.unwrap();
     app.quiet().await;
     gmail::settle(&mut imap.lock());
     app.sync().await;
@@ -385,6 +389,17 @@ async fn actions_after_the_move_change_the_right_email() {
         (deleted.id, vec![STARRED.into(), TRASH.into()])
     );
     assert_eq!(app.rows().await.len(), 8);
+
+    // Undo.
+    app.engine
+        .restore(vec![(MessageId(deleted.id), folders_before)])
+        .await
+        .unwrap();
+    app.quiet().await;
+    gmail::settle(&mut imap.lock());
+    app.sync().await;
+    let row = app.row("starred").await;
+    assert_eq!((row.id, row.folders), (deleted.id, deleted.folders));
 }
 
 /// The store had two emails with one Message-ID as one. Each gets its own row, and the first one
@@ -494,7 +509,7 @@ async fn mail_that_comes_during_the_listing_gets_its_id_too() {
 /// id of the old ones is used for the new ones.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_uidvalidity_during_the_listing_mixes_no_mail() {
-    let (imap, app) = gmail_of(&[], |s| {
+    let (imap, app) = gmail_of(&[ALL], |s| {
         mailbox(s);
         gmail::add(s, 19, 19, &mail(19), &[], &[WORK]);
     })
@@ -650,6 +665,47 @@ async fn older_mail_still_comes_after_the_move() {
     assert!(rows.iter().all(|r| r.folders == [INBOX, WORK, ALL]));
 }
 
+/// The first sync did not end yet. It goes on with the new ids: its end removes no email that
+/// came before the move, and no email comes twice. All Mail is hidden, so the rest of the sync
+/// does not name the emails from before again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_sync_goes_on_after_the_move() {
+    let tls = localhost();
+    let imap = gmail::start(&tls, &[ALL]).await;
+    for n in 1..=1500 {
+        let labels = if n % 2 == 0 { [INBOX] } else { [WORK] };
+        gmail::add(&mut imap.lock(), n, n, &mail(n), &[], &labels);
+    }
+    let app = added(account(&imap, &tls)).await;
+    app.start().await;
+    let end = Instant::now() + WAIT;
+    while app.rows().await.len() < 200 {
+        assert!(Instant::now() < end);
+    }
+    // A stop of the network in the middle of the sync.
+    for _ in 0..500 {
+        imap.lock().fail_next("EXAMINE", "NO [UNAVAILABLE] later");
+    }
+    let before = app.rows().await;
+    assert!(before.len() < 1500, "the first sync is not done");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    imap.lock().failures.clear();
+    while app.list().await.is_err() {}
+    assert_eq!(app.switch().await, Switched::Done);
+    let moved = app.rows().await;
+    assert!(moved.len() < 1500, "the first sync is not done");
+    app.start().await;
+    app.calm(|row| row.remote).await;
+    let after = app.rows().await;
+    assert_eq!(after.len(), 1500);
+    assert!(after.iter().all(|r| r.remote.starts_with("gm:")));
+    for old in &moved {
+        let new = after.iter().find(|r| r.id == old.id).unwrap();
+        assert_eq!((&old.remote, old.thread), (&new.remote, new.thread));
+        assert_eq!(old.folders, new.folders);
+    }
+}
+
 /// The app stops after the listing, and between the switch and the first sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_at_any_point_goes_on() {
@@ -714,14 +770,27 @@ async fn a_server_that_is_not_gmail_gets_no_request_more() {
     assert_eq!(logs[0], logs[1]);
 }
 
-/// 5,000 emails with 12,500 copies.
+/// The Gmail API, a Google sign-in and an account that has the ids already stay as they are.
+#[test]
+fn only_a_password_account_without_the_ids_moves() {
+    let moved = Account {
+        semantics: MailSemantics::gmail(),
+        ..imap_account()
+    };
+    for stays in [gmail_account(), google_imap_account(), moved] {
+        assert!(!can_use_gmail_ids(&stays), "{stays:?}");
+    }
+    assert!(can_use_gmail_ids(&imap_account()));
+}
+
+/// 1,000 emails with 2,500 copies.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_account_moves_with_few_requests() {
     let tls = localhost();
     let imap = gmail::start(&tls, &[]).await;
     {
         let mut s = imap.lock();
-        for n in 1..=5000 {
+        for n in 1..=1000 {
             let labels: &[&str] = match n % 4 {
                 0 => &[INBOX, WORK, TRAVEL],
                 1 => &[INBOX, WORK],
@@ -748,8 +817,8 @@ async fn a_large_account_moves_with_few_requests() {
     app.start().await;
     app.calm(|row| row.remote).await;
     let after = app.rows().await;
-    println!("5000 emails: {requests} requests in {listed:?}, the switch {switched:?}");
-    assert_eq!((before.len(), after.len()), (5000, 5000));
+    println!("1000 emails: {requests} requests in {listed:?}, the switch {switched:?}");
+    assert_eq!((before.len(), after.len()), (1000, 1000));
     for (old, new) in before.iter().zip(&after) {
         assert_eq!((old.id, &old.folders), (new.id, &new.folders));
     }

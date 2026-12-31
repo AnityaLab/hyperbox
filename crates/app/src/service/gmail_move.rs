@@ -115,7 +115,7 @@ mod tests {
     use std::time::Instant;
 
     use hyperbox_auth::MemorySecrets;
-    use hyperbox_conformance::gmail_imap::{self, ALL, INBOX, WORK};
+    use hyperbox_conformance::gmail_imap::{self, INBOX, TRAVEL, WORK};
     use hyperbox_conformance::imap::{FakeImap, PASSWORD, USER};
     use hyperbox_conformance::servers::{Mode, message, settings};
     use hyperbox_conformance::tls::localhost;
@@ -182,18 +182,18 @@ mod tests {
     }
 
     /// The Folders keep their ids, so every choice that names one stays: the order, the archive
-    /// folder, the notifications, the open folder.
+    /// folder, the notifications, the open folder. Archive still goes to the chosen folder.
     #[test]
     fn an_account_from_before_moves_by_itself_and_keeps_its_choices() {
         let files = tempfile::tempdir().unwrap();
-        let (_imap, service, account) = with_gmail(files.path(), false);
+        let (imap, service, account) = with_gmail(files.path(), false);
         let id = account.id;
         idle(service, id, false);
         let (mails, folders) = stored(service, id);
         assert_eq!(mails, [format!("{INBOX}/101:1")]);
-        let archive = folders.iter().find(|f| f.1 == ALL).unwrap().0;
         let mut chosen = service.account(id).unwrap();
-        chosen.settings = json!({ "archive_folder": archive.0, "sync_days": "all" });
+        let archive = json!({ "id": TRAVEL, "name": TRAVEL });
+        chosen.settings = json!({ "archive_folder": archive, "sync_days": "all" });
         service
             .runtime
             .block_on(service.engine.update_account(chosen.clone()))
@@ -206,6 +206,20 @@ mod tests {
         assert_eq!(moved.settings, chosen.settings);
         assert_eq!(moved.mail, chosen.mail);
         assert_eq!(service.engine.selected_folder(id), Some(WORK.into()));
+
+        let thread = service.engine.read(move |s| {
+            let threads = s.threads_for_remote(id, &["gm:1".into()])?;
+            Ok(threads[0])
+        });
+        let thread = service.runtime.block_on(thread).unwrap();
+        let archived = service.engine.archive(thread);
+        service.runtime.block_on(archived).unwrap();
+        let asked = Instant::now();
+        let labelled = |l: &String| l.contains("+X-GM-LABELS") && l.contains(TRAVEL);
+        while !imap.lock().log.iter().any(labelled) {
+            assert!(asked.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(20));
+        }
         end(service);
     }
 

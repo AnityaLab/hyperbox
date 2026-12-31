@@ -30,16 +30,18 @@ const MAILBOXES: [(&str, &[&str]); 9] = [
     (TRAVEL, &[]),
 ];
 
-fn label(mailbox: &str) -> Option<&str> {
+/// The label that an email in this mailbox has. `None`: All Mail, and a mailbox that is not of
+/// this module.
+pub(crate) fn label(mailbox: &str) -> Option<&str> {
     Some(match mailbox {
-        ALL => return None,
         INBOX => "\\Inbox",
         SENT => "\\Sent",
         DRAFTS => "\\Draft",
         STARRED => "\\Starred",
         SPAM => "\\Spam",
         TRASH => "\\Trash",
-        label => label,
+        WORK | TRAVEL => mailbox,
+        _ => return None,
     })
 }
 
@@ -102,20 +104,20 @@ pub fn settle(s: &mut Server) {
         let (path, uid, _) = copies.iter().max_by_key(|c| c.2).unwrap().clone();
         let newest = s.message(&path, uid);
         let (mut gmail, flags) = (newest.gmail.clone().unwrap(), newest.flags.clone());
-        gmail.labels.extend(label(&path).map(str::to_owned));
         if flags.contains("\\Flagged") {
             gmail.labels.insert("\\Starred".into());
         } else {
             gmail.labels.remove("\\Starred");
         }
-        // A label that every copy still names, without a copy in its mailbox: a client moved
+        // A label that several copies still name, without a copy in its mailbox: a client moved
         // that copy away.
         let labels: Vec<BTreeSet<String>> = (copies.iter())
             .map(|(path, uid, _)| s.message(path, *uid).gmail.clone().unwrap().labels)
             .collect();
         let moved_away = |l: &str| {
             let home = s.mailboxes.iter().find(|b| label(&b.path) == Some(l));
-            home.is_some_and(|b| copies.iter().all(|c| c.0 != b.path))
+            labels.len() > 1
+                && home.is_some_and(|b| copies.iter().all(|c| c.0 != b.path))
                 && labels.iter().all(|labels| labels.contains(l))
         };
         gmail.labels.retain(|l| !moved_away(l));
@@ -129,8 +131,10 @@ pub fn settle(s: &mut Server) {
                 s.message(home, new).gmail = Some(gmail.clone());
             }
         }
-        for (path, uid, _) in copies {
-            if !homes.contains(&path) {
+        for (path, uid, _) in copies.clone() {
+            // A copy that a client put beside the one that was there is no second email.
+            let first = copies.iter().filter(|c| c.0 == path).map(|c| c.1).min();
+            if !homes.contains(&path) || first != Some(uid) {
                 s.expunge(&path, uid);
                 continue;
             }
