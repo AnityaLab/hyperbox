@@ -761,7 +761,9 @@ impl MailSource for ImapSource {
         Box::pin(async move {
             let mut slot = self.connection.lock().await;
             let mut c = self.connection(&mut slot).await?;
-            let result = sync::folder_page(&mut c, folder, from, limit, account, stored).await;
+            let landed = self.copy_marks.lock().await.recent.landed();
+            let result =
+                sync::folder_page(&mut c, folder, from, limit, account, stored, &landed).await;
             if let Ok((_, Some(cursor))) = &result {
                 self.learn_copies(cursor).await;
             }

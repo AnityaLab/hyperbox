@@ -13,6 +13,7 @@ use hyperbox_core::contract::{Error, Result};
 use hyperbox_imap::ImapSource;
 
 use crate::imap::{PLAIN, QRESYNC, World, new_messages, sync_all};
+use crate::mail_gone::AllStored;
 use crate::marks::{DAY1, bulk, commands, fill};
 
 const MOVE_ONLY: &[&str] = &["MOVE"];
@@ -785,6 +786,13 @@ async fn the_page_without_the_old_id_names_the_new_mailbox() {
     }
 }
 
+/// The `remote_id` of each new email.
+fn ids_of(calls: &[Vec<Change>]) -> BTreeMap<String, String> {
+    (calls.iter().flat_map(|changes| new_messages(changes)))
+        .map(|mail| (name(&mail.headers), mail.remote_id.clone()))
+        .collect()
+}
+
 /// The same for an email that another copy names: that one stays, and its copy in the archive goes
 /// back to the inbox.
 #[tokio::test]
@@ -802,9 +810,7 @@ async fn the_first_page_after_a_move_of_the_other_copies_names_the_new_mailbox()
     let actions: Vec<Action> = (1..=200).map(|uid| move_to("Archive", uid)).collect();
     bulk(&source, &actions).await;
     let (calls, cursor) = sync_all(&source, Some(cursor), 500).await;
-    let ids: BTreeMap<_, _> = (calls.iter().flat_map(|changes| new_messages(changes)))
-        .map(|mail| (name(&mail.headers), mail.remote_id.clone()))
-        .collect();
+    let ids = ids_of(&calls);
     let back = |add: &str, remove: &str| -> Vec<Action> {
         let ids = (1..=200).map(|uid| ids[&original(uid)].clone());
         ids.map(|remote_id| Action::Move {
@@ -840,6 +846,84 @@ async fn the_first_page_after_a_move_of_the_other_copies_names_the_new_mailbox()
     for uid in 1..=70 {
         let folders = &told[&ids[&original(uid)]];
         assert_eq!(folders, &BTreeSet::from(["Copies", "INBOX"]), "{uid}");
+    }
+}
+
+/// The app refreshes the open list while the queue still works. That page reads one mailbox, so it
+/// cannot tell where the moved copy is now, and it says nothing of it. The next sync names it.
+#[tokio::test]
+async fn a_page_of_the_open_folder_does_not_hide_a_moved_email() {
+    for capabilities in [QRESYNC, PLAIN] {
+        // The email has the id of the copy that moves. After a move, it has the id of the other one.
+        for own in ["INBOX", "Copies"] {
+            let world = inbox(capabilities, 120).await;
+            {
+                let mut s = world.imap.lock();
+                s.add_mailbox("Copies", &[], 201);
+                for uid in 1..=70 {
+                    s.copy("INBOX", uid, "Copies");
+                }
+            }
+            let source = world.source();
+            let (calls, mut cursor) = sync_all(&source, None, 500).await;
+            let mut ids = ids_of(&calls);
+            let moves = |ids: &BTreeMap<String, String>, add: &str, remove: &str| -> Vec<Action> {
+                let ids = (1..=70).map(|uid| ids[&original(uid)].clone());
+                ids.map(|remote_id| Action::Move {
+                    remote_id,
+                    add: vec![add.into()],
+                    remove: vec![remove.into()],
+                })
+                .collect()
+            };
+            if own == "Copies" {
+                bulk(&source, &moves(&ids, "Archive", "INBOX")).await;
+                let (calls, next) = sync_all(&source, Some(cursor), 500).await;
+                ids.extend(ids_of(&calls));
+                bulk(&source, &moves(&ids, "INBOX", "Archive")).await;
+                (_, cursor) = sync_all(&source, Some(next), 500).await;
+            }
+            assert!(ids[&original(1)].starts_with(own));
+            bulk(&source, &moves(&ids, "Archive", "INBOX")).await;
+
+            let page = source.folder_page_cached("INBOX", None, 50, Some(&cursor), &AllStored);
+            let (page, account) = page.await.unwrap();
+            for uid in 1..=70 {
+                let id = &ids[&original(uid)];
+                let told = page.changes.iter().find(|change| match change {
+                    Change::Deleted { remote_id } | Change::Folders { remote_id, .. } => {
+                        remote_id == id
+                    }
+                    _ => false,
+                });
+                assert!(told.is_none(), "{own}: {told:?}");
+            }
+
+            let (calls, _) = sync_all(&source, account, 50).await;
+            let mut places = BTreeMap::new();
+            for change in calls.iter().flatten() {
+                match change {
+                    Change::Summary(mail) => {
+                        places.insert(name(&mail.headers), mail.folders.clone());
+                    }
+                    Change::Folders { remote_id, folders } => {
+                        for (name, _) in ids.iter().filter(|(_, id)| *id == remote_id) {
+                            places.insert(name.clone(), folders.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for uid in 1..=70 {
+                let folders =
+                    BTreeSet::from_iter(places[&original(uid)].iter().map(String::as_str));
+                assert_eq!(
+                    folders,
+                    BTreeSet::from(["Copies", "Archive"]),
+                    "{own} {uid}"
+                );
+            }
+        }
     }
 }
 

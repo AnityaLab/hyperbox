@@ -388,6 +388,7 @@ pub(crate) async fn folder_page(
     limit: usize,
     account: Option<&SyncCursor>,
     stored: &dyn StoredMessages,
+    landed: &HashMap<String, String>,
 ) -> Result<(Changes, Option<SyncCursor>)> {
     let mut state = account_state(account)?;
     let boundaries = delivery_boundaries(&state);
@@ -409,11 +410,19 @@ pub(crate) async fn folder_page(
             } else {
                 session.uid_present(&known.to_string()).await?
             };
-            let gone = known
+            let mut gone: BTreeSet<_> = known
                 .iter()
                 .filter(|uid| !present.contains(uid))
                 .map(|uid| Loc { folder: id, uid })
                 .collect();
+            // This page reads one mailbox, so it cannot tell the new one of a copy that Hyperbox
+            // moved: the email would be in no list. The next sync reads both together.
+            if !replaced {
+                let moved: Vec<_> = (gone.iter().copied())
+                    .filter(|&loc| new_place(&state, &gone, landed, loc).is_some())
+                    .collect();
+                gone.retain(|loc| moved.binary_search(loc).is_err());
+            }
             let promoted = resolve_gone(&mut state, &mut run, &gone, true);
             if !promoted.is_empty() {
                 save_promoted(session, &mut state, &mut run, promoted).await?;
@@ -1275,26 +1284,34 @@ fn moved_copies(
     vanished: &BTreeSet<Loc>,
     landed: &HashMap<String, String>,
 ) -> HashSet<Loc> {
-    if landed.is_empty() {
-        return HashSet::new();
-    }
-    let new_place = |&loc: &Loc| {
-        let first = landed
-            .get(&state.remote_id(loc))
-            .or_else(|| landed.get(&state.place_id(loc)))?;
-        // It can have moved again before this sync.
-        let ids = std::iter::successors(Some(first), |id| landed.get(*id));
-        let (path, uidvalidity, uid) = parse_remote_id(ids.take(MOST_HOPS).last()?)?;
-        let folder = state.by_path(path)?;
-        let mut copies = state.aliases_of(loc);
-        copies.push(state.canonical(loc));
-        let stays = copies.iter().any(|copy| !vanished.contains(copy));
-        (stays && folder.uidvalidity == uidvalidity).then_some(Loc {
-            folder: folder.id,
-            uid,
-        })
-    };
+    let new_place = |&loc: &Loc| new_place(state, vanished, landed, loc);
     vanished.iter().filter_map(new_place).collect()
+}
+
+/// Where Hyperbox moved one gone copy, when another copy of its Message stays.
+fn new_place(
+    state: &State,
+    vanished: &BTreeSet<Loc>,
+    landed: &HashMap<String, String>,
+    loc: Loc,
+) -> Option<Loc> {
+    if landed.is_empty() {
+        return None;
+    }
+    let first = landed
+        .get(&state.remote_id(loc))
+        .or_else(|| landed.get(&state.place_id(loc)))?;
+    // It can have moved again before this sync.
+    let ids = std::iter::successors(Some(first), |id| landed.get(*id));
+    let (path, uidvalidity, uid) = parse_remote_id(ids.take(MOST_HOPS).last()?)?;
+    let folder = state.by_path(path)?;
+    let mut copies = state.aliases_of(loc);
+    copies.push(state.canonical(loc));
+    let stays = copies.iter().any(|copy| !vanished.contains(copy));
+    (stays && folder.uidvalidity == uidvalidity).then_some(Loc {
+        folder: folder.id,
+        uid,
+    })
 }
 
 /// The candidates among `locs`, as (scan, candidate) pairs, without the mailboxes in `unread`.
