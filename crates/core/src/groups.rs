@@ -40,22 +40,22 @@ pub async fn one_by_one<S: MailSource + ?Sized>(
 }
 
 /// Finds the Messages that a server refuses, for a source whose request changes many Messages and
-/// gets one answer. `send` sends one request for a part of the actions and gives one [`Applied`]
+/// gets one answer. `send` sends one request for a part of the changes and gives one [`Applied`]
 /// for each. A part that the server refuses for good goes again in two halves, until the refused
 /// Message is alone: one of 1,000 costs about 20 more requests.
 ///
 /// Any other error can be the server's or the connection's, so more requests do not help: this
 /// part and all that is left get it.
-pub async fn split<'a, F>(
-    actions: &'a [Action],
-    mut send: impl FnMut(&'a [Action]) -> F,
+pub async fn split<'a, T, F>(
+    changes: &'a [T],
+    mut send: impl FnMut(&'a [T]) -> F,
 ) -> Vec<Result<Applied>>
 where
     F: Future<Output = Result<Vec<Applied>>>,
 {
-    let mut results = Vec::with_capacity(actions.len());
+    let mut results = Vec::with_capacity(changes.len());
     // The parts that are left, the first one last.
-    let mut parts = vec![actions];
+    let mut parts = vec![changes];
     while let Some(part) = parts.pop() {
         if part.is_empty() {
             continue;
@@ -68,7 +68,7 @@ where
                 let message = format!("{} answers for {} changes", applied.len(), part.len());
                 let retry_after = None;
                 results.resize(
-                    actions.len(),
+                    changes.len(),
                     Err(Error::Server {
                         message,
                         retry_after,
@@ -77,7 +77,7 @@ where
                 break;
             }
             Err(error) if stops_account(&error) || matches!(error, Error::Server { .. }) => {
-                results.resize(actions.len(), Err(error));
+                results.resize(changes.len(), Err(error));
                 break;
             }
             Err(error) if part.len() == 1 => results.push(Err(error)),

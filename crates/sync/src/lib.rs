@@ -53,6 +53,7 @@ mod leftovers;
 mod local;
 pub use local::{Change, Mark, Marked, Moved};
 mod moving;
+pub use moving::gmail::{GmailCopy, GmailIds, GmailName, GmailRow};
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
 mod outbox_lane;
 mod outcomes;
@@ -502,7 +503,7 @@ impl Engine {
                 .await
                 .map_err(|e| Error::Storage(format!("the queue task stopped: {e}")))??;
         let db = Db::new(store, queue);
-        // A move to Graph that a stop cut ends before any loop starts.
+        // A move to other ids that a stop cut ends before any loop starts.
         db.call(moving::resume).await?;
         let synced = Arc::new(replies::Synced::default());
         let watcher = tokio::spawn(watch_replies(
@@ -823,6 +824,14 @@ impl Engine {
                 Fetched::Busy => {}
             }
         }
+    }
+
+    /// The folder that [`Engine::select_folder`] named last, for the caller that starts the loop
+    /// again with another session.
+    pub fn selected_folder(&self, account: AccountId) -> Option<String> {
+        let loops = self.loops();
+        let selected = loops.running.get(&account)?.worker.signals.active_folder();
+        selected.map(|(folder, _)| folder)
     }
 
     /// The folder the reader is watching. Closing or changing it stops its idle prefetch.

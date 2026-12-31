@@ -8,7 +8,8 @@
 //! - `sync`: every selectable mailbox, newest first, at most `limit` new Messages per call. One
 //!   Message-ID is one Message across mailboxes. Later syncs use QRESYNC or CONDSTORE when the
 //!   server has them, else a UID and flag diff (module `sync`; the cursor is in module `cursor`).
-//! - `apply`: UID STORE of the changed flags only; UID MOVE (or COPY, `\Deleted` and expunge)
+//! - `apply`: UID STORE of the changed flags only, one for many Messages in `apply_all` (module
+//!   `marks`); UID MOVE (or COPY, `\Deleted` and expunge)
 //!   for moves and the trash (module `actions`). The trash takes only the person's own copies
 //!   (module `namespace`), and a permanent delete only the own copies in Trash and Spam (module
 //!   `delete`).
@@ -45,10 +46,12 @@ mod drafts;
 mod folders;
 mod gmail;
 mod limits;
+mod marks;
 mod members;
 mod namespace;
 mod net;
 mod pin;
+mod rekey;
 mod session;
 mod settings;
 pub mod setup;
@@ -64,13 +67,14 @@ use std::time::Duration;
 use hyperbox_core::debug_fetch::{self, Tag};
 use tokio::time::{Instant, timeout};
 
-use hyperbox_core::contract::model::{Flags, MailSemantics};
+use hyperbox_core::contract::model::{FlagChanges, Flags, MailSemantics};
 use hyperbox_core::contract::query::Query;
 use hyperbox_core::contract::source::{
     Action, Applied, Change, Changes, MailCapabilities, MailSource, Priority, Progress, PushKind,
     RemoteFolder, SearchPage, SyncCursor,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
+use hyperbox_core::groups::stops_account;
 use hyperbox_net::Lane;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -78,12 +82,14 @@ pub use clock::{Clock, SystemClock};
 pub use hyperbox_mime::headers::from_address;
 pub use hyperbox_providers::{ImapLimits, Rate};
 pub use pin::{CertPin, Fingerprint, is_loopback};
+pub use rekey::{GmailId, Rekeyed, rekey, unnamed};
 pub use rustls;
 pub use settings::{Credentials, ImapSettings, PasswordSource, Sasl, Security, Server};
 pub use smtp::SmtpSubmission;
 
 use actions::Content;
 use limits::Limits;
+use marks::CopyMarks;
 use session::Session;
 use sync::ClosedCopies;
 
@@ -96,6 +102,9 @@ const ALIVE_CHECK: Duration = Duration::from_secs(5);
 
 /// Reader connections at most, when the cap leaves room for them.
 const READERS: usize = 2;
+
+/// Marks in one hold of the command connection. Between two parts, the others get their turn.
+const MARKS_AT_ONCE: usize = 1000;
 
 /// A reader owns its protocol stream for the entire body request. If a connection limit is
 /// reached, this slot can borrow an idle command session before trying another sign-in.
@@ -136,8 +145,12 @@ pub struct ImapSource {
     refresh: RefreshCount,
     /// What the last sync knows about Messages in closed mailboxes. Empty until the first sync.
     closed_copies: std::sync::Mutex<ClosedCopies>,
+    /// Locked only by the holder of `connection`.
+    copy_marks: Mutex<CopyMarks>,
     window_days: Option<u32>,
     gmail: bool,
+    /// Told when a server of an account without Gmail's ids has them.
+    has_gmail_ids: Option<Arc<dyn Fn() + Send + Sync>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -169,8 +182,10 @@ impl ImapSource {
             readers_share: AtomicBool::new(false),
             refresh: RefreshCount::default(),
             closed_copies: Default::default(),
+            copy_marks: Default::default(),
             window_days: None,
             gmail: false,
+            has_gmail_ids: None,
             clock: Arc::new(SystemClock),
         }
     }
@@ -197,10 +212,17 @@ impl ImapSource {
         self
     }
 
-    /// Use stable Gmail identities and label operations for a Google OAuth Account.
-    /// Existing generic IMAP Accounts keep their mailbox-scoped identities.
+    /// Use stable Gmail identities and label operations: an Account that signs in with Google, or
+    /// one with a password whose stored mail has these identities already (module `rekey`).
     pub fn with_gmail_extensions(mut self) -> Self {
         self.gmail = true;
+        self
+    }
+
+    /// Calls `found` after each sign-in to a server that has Gmail's extensions, while this source
+    /// does not use them. It asks the server nothing.
+    pub fn on_gmail_ids(mut self, found: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.has_gmail_ids = Some(found);
         self
     }
 
@@ -247,6 +269,12 @@ impl ImapSource {
                 message: "Gmail did not advertise its IMAP extensions".into(),
                 retry_after: None,
             });
+        }
+        if !self.gmail
+            && session.has("X-GM-EXT-1")
+            && let Some(found) = &self.has_gmail_ids
+        {
+            found();
         }
         session.use_gmail = self.gmail;
         session.handed_out = Some(self.stamp());
@@ -295,21 +323,17 @@ impl ImapSource {
 
     /// Keeps the connection unless the error leaves its state unknown.
     fn settle<T>(slot: &mut Option<Session>, connection: Session, result: Result<T>) -> Result<T> {
-        let keep = connection.usable()
-            && match &result {
-                Ok(_) => true,
-                Err(e) => matches!(
-                    e,
-                    Error::Rejected(_)
-                        | Error::NotFound(_)
-                        | Error::CursorExpired(_)
-                        | Error::Parse(_)
-                ),
-            };
-        if keep {
+        if connection.usable() && result.as_ref().err().is_none_or(Self::keeps_connection) {
             *slot = Some(connection);
         }
         result
+    }
+
+    fn keeps_connection(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Rejected(_) | Error::NotFound(_) | Error::CursorExpired(_) | Error::Parse(_)
+        )
     }
 
     /// Saves a message in a mailbox with these flags (IMAP APPEND): the sent copy of an
@@ -338,7 +362,20 @@ impl ImapSource {
         let mut c = self.connection(&mut slot).await?;
         let now = self.clock.now();
         let result = sync::sync(&mut c, since, limit, self.window_days, now, full).await;
-        let (changes, copies) = Self::settle(&mut slot, c, result)?;
+        let mut waiting = Ok(());
+        if let Ok((changes, _)) = &result {
+            self.learn_copies(&changes.cursor).await;
+            let mut marks = self.copy_marks.lock().await;
+            waiting = marks.send_waiting(&mut c, !changes.more).await;
+        }
+        let (changes, copies) = match waiting {
+            Ok(()) => Self::settle(&mut slot, c, result)?,
+            // The sync itself worked, and the next one marks the copies.
+            Err(e) => {
+                log::info!("IMAP: the marks of other copies wait: {e}");
+                result?
+            }
+        };
         {
             let mut known = self.closed_copies.lock().expect("no panic holds it");
             // Only the last page knows every closed mailbox.
@@ -351,6 +388,13 @@ impl ImapSource {
             self.refresh.done.store(seen, Ordering::Relaxed);
         }
         Ok(changes)
+    }
+
+    /// Where the copies of each Message are, for the next marks. A Gmail message has none.
+    async fn learn_copies(&self, cursor: &SyncCursor) {
+        if !self.gmail {
+            self.copy_marks.lock().await.learn(cursor);
+        }
     }
 
     /// The command connection for a download ahead of need: only while sync leaves it free,
@@ -439,8 +483,60 @@ impl ImapSource {
     async fn apply_action(&self, action: &Action) -> Result<Applied> {
         let mut slot = self.connection.lock().await;
         let mut c = self.connection_in(&mut slot, Lane::Now).await?;
-        let result = actions::apply(&mut c, action).await;
+        let mut copies = self.copy_marks.lock().await;
+        let result = actions::apply(&mut c, &mut copies, action).await;
         Self::settle(&mut slot, c, result)
+    }
+
+    /// The flag changes go in groups, the other actions one after the other.
+    async fn apply_actions(&self, actions: &[Action], lane: Lane) -> Vec<Result<Applied>> {
+        let mut results = vec![None; actions.len()];
+        let (mut marks, mut others) = (Vec::new(), Vec::new());
+        for (at, action) in actions.iter().enumerate() {
+            match action {
+                Action::SetFlags { remote_id, changes } => {
+                    marks.push((at, (remote_id.as_str(), *changes)));
+                }
+                _ => others.push(at),
+            }
+        }
+        let mut stop = None;
+        for part in marks.chunks(MARKS_AT_ONCE) {
+            if stop.is_none() {
+                let (places, marks): (Vec<usize>, Vec<_>) = part.iter().copied().unzip();
+                for (at, result) in places.into_iter().zip(self.mark(&marks, lane).await) {
+                    stop = stop.or(result.as_ref().err().filter(|e| stops_account(e)).cloned());
+                    results[at] = Some(result);
+                }
+            }
+        }
+        for at in others {
+            if stop.is_none() {
+                let result = self.apply_action(&actions[at]).await;
+                stop = result.as_ref().err().filter(|e| stops_account(e)).cloned();
+                results[at] = Some(result);
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| result.or_else(|| stop.clone().map(Err)))
+            .map(|result| result.expect("only a stop leaves an action out"))
+            .collect()
+    }
+
+    async fn mark(&self, marks: &[(&str, FlagChanges)], lane: Lane) -> Vec<Result<Applied>> {
+        let mut slot = self.connection.lock().await;
+        let mut c = match self.connection_in(&mut slot, lane).await {
+            Ok(connection) => connection,
+            Err(e) => return vec![Err(e); marks.len()],
+        };
+        let mut copies = self.copy_marks.lock().await;
+        let results = marks::mark(&mut c, &mut copies, marks).await;
+        let mut errors = results.iter().filter_map(|result| result.as_ref().err());
+        if c.usable() && errors.all(Self::keeps_connection) {
+            *slot = Some(c);
+        }
+        results
     }
 }
 
@@ -494,6 +590,11 @@ impl MailSource for ImapSource {
             let mut session = self.connection(&mut slot).await?;
             let result =
                 sync::search::run(&mut session, query, limit, account_cursor, stored).await;
+            if let Ok(page) = &result
+                && let Some(cursor) = &page.identity_state
+            {
+                self.learn_copies(cursor).await;
+            }
             Self::settle(&mut slot, session, result)
         })
     }
@@ -629,6 +730,9 @@ impl MailSource for ImapSource {
             let mut slot = self.connection.lock().await;
             let mut c = self.connection(&mut slot).await?;
             let result = sync::folder_page(&mut c, folder, from, limit, account, stored).await;
+            if let Ok((_, Some(cursor))) = &result {
+                self.learn_copies(cursor).await;
+            }
             Self::settle(&mut slot, c, result)
         })
     }
@@ -761,6 +865,18 @@ impl MailSource for ImapSource {
 
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(self.apply_action(action))
+    }
+
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<Result<Applied>>> {
+        let lane = match priority {
+            Priority::Bulk => Lane::Sync,
+            _ => Lane::Now,
+        };
+        Box::pin(self.apply_actions(actions, lane))
     }
 
     fn mirror_draft<'a>(

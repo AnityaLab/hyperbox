@@ -28,6 +28,7 @@
 //! list clears `id_retry`.
 //! `stored_ids` (UID to `remote_id`) names the Messages that the store still has under the
 //! `remote_id` of a gone copy, because the mailbox of the copy that is left did not open.
+//! For Gmail it names the copies whose header is still to be read (module `rekey`).
 //! `never_opened` names the listed mailboxes that did not open yet, so nobody knows which
 //! Messages have a copy there.
 //! `pending_deletes` and `pending_folders` are structural changes a search
@@ -281,6 +282,12 @@ impl State {
         }
     }
 
+    pub(crate) fn set_gmail_id(&mut self, loc: Loc, id: u64) {
+        if let Some(f) = self.folder_mut(loc.folder) {
+            f.gmail_ids.insert(loc.uid, id);
+        }
+    }
+
     /// Starts tracking a mailbox. Nothing in it is known yet: every UID under its UIDNEXT
     /// waits. The Message-ID index starts complete, because there is nothing to index;
     /// only a mailbox decoded from an older cursor needs a backfill.
@@ -515,6 +522,36 @@ impl State {
         }
     }
 
+    /// Names every copy by its Gmail id from now on: a copy is no alias of another one, and
+    /// nothing of the Message-ID search is left.
+    pub(crate) fn use_gmail_ids(&mut self, ids: HashMap<Loc, u64>) {
+        for f in &mut self.folders {
+            f.gmail_ids.clear();
+            f.aliases.clear();
+            f.stored_ids.clear();
+            f.marked.clear();
+            f.message_ids.clear();
+            f.ids_indexed = true;
+            f.id_after = 0;
+            f.id_defer.clear();
+            f.id_retry = 0;
+        }
+        for (loc, id) in ids {
+            if let Some(f) = self.folder_mut(loc.folder) {
+                f.gmail_ids.insert(loc.uid, id);
+            }
+        }
+        self.clear_pending();
+    }
+
+    /// The next sync that opens its mailbox reads the header of this copy
+    /// ([`Self::not_renamed`]). `name`: how the store names it until then.
+    pub(crate) fn read_header(&mut self, loc: Loc, name: String) {
+        if let Some(f) = self.folder_mut(loc.folder) {
+            f.stored_ids.insert(loc.uid, name);
+        }
+    }
+
     /// The Messages whose own copy is in a mailbox of `closed`, by `remote_id`, with the id of a
     /// copy in an open mailbox. `None`: the store has the Message under the id of a gone copy,
     /// and no copy in an open mailbox is known.
@@ -543,7 +580,9 @@ impl State {
         copies
     }
 
-    /// The copies in `folders` that still name their Message by the `remote_id` of a gone one.
+    /// The copies in `folders` whose header a sync has to read: they still name their Message by
+    /// the `remote_id` of a gone one, or their email is not in the store yet
+    /// ([`Self::read_header`]).
     pub(crate) fn not_renamed(&self, folders: &HashSet<u32>) -> Vec<Loc> {
         self.folders
             .iter()

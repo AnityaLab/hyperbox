@@ -279,6 +279,9 @@ fn an_open_row_of_the_old_journal_survives_the_update() {
              id INTEGER PRIMARY KEY CHECK (id = 1),
              account INTEGER NOT NULL, remote_id TEXT NOT NULL, edit TEXT NOT NULL
          );
+         DROP TABLE gmail_copies;
+         ALTER TABLE moves DROP COLUMN gmail;
+         ALTER TABLE move_plan DROP COLUMN thread;
          PRAGMA user_version = 17;",
     )
     .unwrap();

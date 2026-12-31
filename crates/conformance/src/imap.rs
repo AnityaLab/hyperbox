@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -129,6 +130,10 @@ pub struct Server {
     /// Mailboxes that open and refuse each command that has the text in it, with the answer
     /// (the mail files cannot be read).
     pub refused_mail: Vec<(String, String, String)>,
+    /// UIDs, and the answer to each UID STORE with one of them in its set.
+    pub refused_uids: Vec<(u32, String)>,
+    /// Mailboxes that SELECT opens only to read.
+    pub read_only: Vec<String>,
 }
 
 impl Server {
@@ -320,6 +325,8 @@ impl FakeImap {
             message_id_fetch_no: false,
             refused: Vec::new(),
             refused_mail: Vec::new(),
+            refused_uids: Vec::new(),
+            read_only: Vec::new(),
             stale_status: Vec::new(),
             alpn: Vec::new(),
         }));
@@ -789,8 +796,8 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                     if condstore || server.examine_modseq {
                         out += &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", highest.unwrap());
                     }
+                    conn.read_only = command == "EXAMINE" || server.read_only.contains(&path);
                     conn.selected = Some(path);
-                    conn.read_only = command == "EXAMINE";
                     out += &ok(if conn.read_only {
                         "[READ-ONLY] done"
                     } else {
@@ -851,7 +858,7 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
             }
         }
         "UID STORE" | "UID MOVE" | "UID EXPUNGE" | "EXPUNGE" if conn.read_only => {
-            out += &format!("{tag} NO [READ-ONLY] the mailbox is open with EXAMINE\r\n");
+            out += &format!("{tag} NO [READ-ONLY] the mailbox is open only to read\r\n");
         }
         "UID STORE" => {
             let path = conn.selected.clone().unwrap();
@@ -861,15 +868,22 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                 Tok::List(l) => l.iter().map(Tok::text).collect(),
                 t => vec![t.text()],
             };
+            let max = (server.mailbox(&path).messages.iter())
+                .map(|m| m.uid)
+                .max()
+                .unwrap_or(0);
+            let set = ranges(&set, max);
+            let refused = server
+                .refused_uids
+                .iter()
+                .find(|(uid, _)| holds(&set, *uid));
+            if let Some((_, answer)) = refused {
+                return (format!("{tag} {answer}\r\n"), Next::Continue);
+            }
             server.modseq += 1;
             let modseq = server.modseq;
             let mailbox = server.mailbox(&path);
-            let max = mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0);
-            for m in mailbox
-                .messages
-                .iter_mut()
-                .filter(|m| in_set(&set, m.uid, max))
-            {
+            for m in mailbox.messages.iter_mut().filter(|m| holds(&set, m.uid)) {
                 let target = if change.ends_with("X-GM-LABELS") {
                     &mut m.gmail.as_mut().expect("Gmail attributes").labels
                 } else {
@@ -895,16 +909,22 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
             } else {
                 let mailbox = server.mailbox(&path);
                 let max = mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0);
+                let set = ranges(&set, max);
                 let uids: Vec<u32> = mailbox
                     .messages
                     .iter()
-                    .filter(|m| in_set(&set, m.uid, max))
+                    .filter(|m| holds(&set, m.uid))
                     .map(|m| m.uid)
                     .collect();
-                let new: Vec<u32> = uids
-                    .iter()
-                    .map(|&uid| server.copy(&path, uid, &target))
-                    .collect();
+                let mut new = Vec::new();
+                for &uid in &uids {
+                    let copy = server.copy(&path, uid, &target);
+                    if let Some(gmail) = &mut server.message(&target, copy).gmail {
+                        let label = crate::gmail_imap::label(&target);
+                        gmail.labels.extend(label.map(str::to_owned));
+                    }
+                    new.push(copy);
+                }
                 // UIDPLUS: COPYUID in the tagged OK of COPY, in an untagged OK before the
                 // expunges of MOVE (RFC 4315, RFC 6851).
                 let list = |u: &[u32]| u.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -1016,8 +1036,9 @@ fn fetch(server: &mut Server, conn: &Conn, tag: &str, args: &[Tok]) -> String {
             out += &format!("* VANISHED (EARLIER) {}\r\n", gone.join(","));
         }
     }
+    let wanted = ranges(&set, max);
     for (i, m) in mailbox.messages.iter().enumerate() {
-        if !in_set(&set, m.uid, max) || changed_since.is_some_and(|s| m.modseq <= s) {
+        if !holds(&wanted, m.uid) || changed_since.is_some_and(|s| m.modseq <= s) {
             continue;
         }
         if id_header_only && m.stuck_message_id {
@@ -1028,9 +1049,15 @@ fn fetch(server: &mut Server, conn: &Conn, tag: &str, args: &[Tok]) -> String {
             let upper = item.to_uppercase();
             match upper.as_str() {
                 "UID" => {}
-                "X-GM-MSGID" => parts.push(format!("X-GM-MSGID {}", m.gmail.as_ref().unwrap().id)),
+                "X-GM-MSGID" => {
+                    if let Some(gmail) = &m.gmail {
+                        parts.push(format!("X-GM-MSGID {}", gmail.id));
+                    }
+                }
                 "X-GM-THRID" => {
-                    parts.push(format!("X-GM-THRID {}", m.gmail.as_ref().unwrap().thread))
+                    if let Some(gmail) = &m.gmail {
+                        parts.push(format!("X-GM-THRID {}", gmail.thread));
+                    }
                 }
                 "X-GM-LABELS" => {
                     let labels = m
@@ -1298,17 +1325,22 @@ fn search_key(keys: &[Tok], i: &mut usize, m: &Message, max: u32) -> bool {
 }
 
 /// A UID set with `*` as the highest UID; `n:*` with `*` under `n` is `*:n` (RFC 3501).
+fn ranges(set: &str, max: u32) -> Vec<RangeInclusive<u32>> {
+    let value = |s: &str| if s == "*" { max } else { s.parse().unwrap() };
+    let range = |item: &str| {
+        let (a, b) = item.split_once(':').unwrap_or((item, item));
+        let (a, b) = (value(a), value(b));
+        a.min(b)..=a.max(b)
+    };
+    set.split(',').map(range).collect()
+}
+
 fn in_set(set: &str, uid: u32, max: u32) -> bool {
-    set.split(',').any(|item| {
-        let value = |s: &str| if s == "*" { max } else { s.parse().unwrap() };
-        match item.split_once(':') {
-            Some((a, b)) => {
-                let (a, b) = (value(a), value(b));
-                (a.min(b)..=a.max(b)).contains(&uid)
-            }
-            None => value(item) == uid,
-        }
-    })
+    holds(&ranges(set, max), uid)
+}
+
+fn holds(set: &[RangeInclusive<u32>], uid: u32) -> bool {
+    set.iter().any(|range| range.contains(&uid))
 }
 
 fn word(args: &[Tok], i: usize) -> String {

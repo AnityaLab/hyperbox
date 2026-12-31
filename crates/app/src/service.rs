@@ -52,6 +52,7 @@ mod changes;
 mod fastmail;
 mod file;
 mod gmail;
+mod gmail_move;
 mod graph_move;
 mod microsoft;
 mod opening;
@@ -216,6 +217,7 @@ fn start_once() -> std::result::Result<&'static Service, OpenFailure> {
     service.save_first_certificates();
     if moves_run() {
         service.start_moves();
+        service.watch_for_gmail();
         crate::migrate::file::Working::clean();
     }
     let waiting = std::mem::take(&mut *WHEN_STARTED.lock().unwrap_or_else(PoisonError::into_inner));
@@ -225,7 +227,7 @@ fn start_once() -> std::result::Result<&'static Service, OpenFailure> {
     Ok(service)
 }
 
-/// Only Accounts whose loops run move to Graph: real mode, not offline.
+/// Only Accounts whose loops run move to other ids: real mode, not offline.
 fn moves_run() -> bool {
     matches!(MODE.get(), Some(Mode::Real { offline: false, .. }))
 }
@@ -457,6 +459,7 @@ impl Service {
 
     /// Saves a new IMAP Account of `profile` (the chooser's or discovery's provider) with its
     /// password in the keyring and starts syncing it, with the CalDAV calendar that setup found.
+    /// `gmail`: the server has Gmail's ids, so the Account uses them from its first sync.
     /// Its color is the first one no Account has (else the least used). When the keyring
     /// refuses a password, the Account is removed again, so none is left without one.
     #[allow(clippy::too_many_arguments)]
@@ -469,6 +472,7 @@ impl Service {
         password: String,
         calendar: Option<NewCalendar>,
         certificate: Option<bridge::Trusted>,
+        gmail: bool,
     ) -> Result<Account> {
         let make = |tone| {
             let mut account = password_account(
@@ -483,6 +487,9 @@ impl Service {
             // only it.
             if let Some(trusted) = &certificate {
                 bridge::record_trusted(&mut account, trusted);
+            }
+            if gmail {
+                account.semantics = MailSemantics::gmail();
             }
             account
         };
@@ -1668,6 +1675,7 @@ pub(crate) mod tests {
                 "app-password".into(),
                 None,
                 None,
+                false,
             ))
             .unwrap();
         before.runtime.block_on(async {
@@ -1715,6 +1723,7 @@ pub(crate) mod tests {
                         "test".into(),
                         None,
                         None,
+                        false,
                     )
                     .await
                     .unwrap();
@@ -1770,6 +1779,7 @@ pub(crate) mod tests {
                         "mail-app-password".into(),
                         Some(calendar),
                         None,
+                        false,
                     )
                     .await
                     .unwrap();
@@ -1836,6 +1846,7 @@ pub(crate) mod tests {
                     "app-password".into(),
                     None,
                     None,
+                    false,
                 ))
                 .unwrap()
         };
@@ -1886,6 +1897,7 @@ pub(crate) mod tests {
                     "app-password".into(),
                     None,
                     None,
+                    false,
                 ))
                 .unwrap()
         };
@@ -1942,6 +1954,7 @@ pub(crate) mod tests {
             "app-password".into(),
             None,
             None,
+            false,
         ));
         assert!(matches!(result, Err(Error::Storage(_))));
         assert!(refused.needs_setup());
@@ -1964,6 +1977,7 @@ pub(crate) mod tests {
                 "app-password".into(),
                 None,
                 None,
+                false,
             ))
             .unwrap();
         assert_eq!(
@@ -2016,6 +2030,7 @@ pub(crate) mod tests {
                 "pw-a".into(),
                 None,
                 None,
+                false,
             ))
             .unwrap();
         let b = service
@@ -2028,6 +2043,7 @@ pub(crate) mod tests {
                 "pw-b".into(),
                 None,
                 None,
+                false,
             ))
             .unwrap();
         let c = service
@@ -2040,6 +2056,7 @@ pub(crate) mod tests {
                 "pw-c".into(),
                 None,
                 None,
+                false,
             ))
             .unwrap();
 
@@ -2098,6 +2115,7 @@ pub(crate) mod tests {
                 "pw-d".into(),
                 None,
                 None,
+                false,
             ))
             .unwrap();
         assert_eq!(ids(&reopened), vec![c.id, a.id, b.id, d.id]);
