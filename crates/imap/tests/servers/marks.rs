@@ -243,15 +243,16 @@ async fn a_busy_mailbox_waits_and_the_others_go_on() {
     assert!(results[..4].iter().all(busy), "{results:?}");
     all_fine(&results[4..]);
 
-    let mut s = world.imap.lock();
-    assert_eq!(
-        s.logged("UID STORE").len(),
-        2,
-        "a busy server gets no halves"
-    );
-    s.give_mail("Archive");
-    s.open_again("INBOX");
-    drop(s);
+    {
+        let mut s = world.imap.lock();
+        assert_eq!(
+            s.logged("UID STORE").len(),
+            2,
+            "a busy server gets no halves"
+        );
+        s.give_mail("Archive");
+        s.open_again("INBOX");
+    }
     all_fine(&bulk(&source, &actions).await);
 }
 
@@ -476,21 +477,19 @@ async fn a_mark_before_the_first_sync_reaches_the_copies_with_it() {
     assert_eq!(seen(&mut world.imap.lock(), "Projects"), [0; 0]);
 
     // The sync works although the connection ends at the copies, and the next one marks them.
-    let mut s = world.imap.lock();
-    s.fail_next("UID STORE", "* BYE stop");
-    drop(s);
+    world.imap.lock().fail_next("UID STORE", "* BYE stop");
     let (_, cursor) = sync_all(&source, Some(cursor), 50).await;
     assert_eq!(seen(&mut world.imap.lock(), "Projects"), [0; 0]);
     // This mark comes after the ones that wait.
     all_fine(&bulk(&source, &[set(&ids[2], UNREAD)]).await);
     sync_all(&source, Some(cursor), 50).await;
-    let mut s = world.imap.lock();
-    let copies: Vec<u32> = [8].into_iter().chain(11..=27).collect();
-    assert_eq!(seen(&mut s, "Projects"), copies);
-    assert_eq!(s.flags_of("Projects", 8), ["\\Flagged", "\\Seen"]);
-    assert_eq!(seen(&mut s, TEAM), [0; 0]);
-    s.log.clear();
-    drop(s);
+    {
+        let mut s = world.imap.lock();
+        let copies: Vec<u32> = [8].into_iter().chain(11..=27).collect();
+        assert_eq!(seen(&mut s, "Projects"), copies);
+        assert_eq!(s.flags_of("Projects", 8), ["\\Flagged", "\\Seen"]);
+        assert_eq!(seen(&mut s, TEAM), [0; 0]);
+    }
     all_fine(&bulk(&source, &[set(&ids[2], READ)]).await);
     assert!(seen(&mut world.imap.lock(), "Projects").contains(&10));
 }
