@@ -533,7 +533,9 @@ mod tests {
             semantics(true, false),
             semantics(false, false),
         );
-        let cases: [(&[&[i64]], [&[&str]; 3]); 8] = [
+        // The folders of each email, and the chips at Gmail, over JMAP and at a server with one folder.
+        type Case<'a> = (&'a [&'a [i64]], [&'a [&'a str]; 3]);
+        let cases: [Case; 8] = [
             (&[&[1]], [&["Legal"], &["Legal!"], &["Legal-"]]),
             (&[&[3]], [&["Inbox"], &["Inbox!"], &["Inbox-"]]),
             (
