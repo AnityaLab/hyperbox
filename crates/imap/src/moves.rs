@@ -1153,7 +1153,7 @@ async fn open_copies(
     path: &str,
     uidvalidity: Option<u32>,
 ) -> Result<Mailbox> {
-    let mailbox = session.select(path).await.map_err(of_server)?;
+    let mailbox = session.keep_selected(path).await.map_err(of_server)?;
     if uidvalidity.is_some_and(|known| known != mailbox.uidvalidity) {
         return Err(not_found());
     }

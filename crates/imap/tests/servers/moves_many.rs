@@ -843,6 +843,19 @@ async fn the_first_page_after_a_move_of_the_other_copies_names_the_new_mailbox()
     }
 }
 
+/// The queue sends the first move alone and makes the groups larger when the server is fast.
+#[tokio::test]
+async fn one_move_opens_its_mailbox_once() {
+    let world = inbox(QRESYNC, 1).await;
+    let source = world.source();
+    sync_all(&source, None, 50).await;
+    world.imap.lock().log.clear();
+    let results = bulk(&source, &[move_to("Archive", 1)]).await;
+    assert_eq!(right_ids(&world, &results), 0);
+    let selects = |line: &&String| line.contains("SELECT");
+    assert_eq!(world.imap.lock().log.iter().filter(selects).count(), 1);
+}
+
 const FIRST: u64 = 1_800_000_000_000_000_000;
 
 async fn gmail(count: u64) -> (FakeImap, ImapSource) {

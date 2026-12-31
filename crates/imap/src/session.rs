@@ -176,6 +176,8 @@ pub(crate) struct Session {
     /// The mailbox of the last successful SELECT or EXAMINE. STATUS is not used on it
     /// (RFC 3501 §6.3.10).
     selected: Option<String>,
+    /// What SELECT said about `selected`. `None` after EXAMINE: that one cannot change mail.
+    writable: Option<Mailbox>,
     /// The last STATUS answer of each mailbox, for a server whose EXAMINE has no UIDNEXT.
     statuses: HashMap<String, Mailbox>,
     /// The last command got a FETCH or VANISHED line that could not be read.
@@ -256,6 +258,7 @@ impl Session {
             namespaces: None,
             qresync: false,
             selected: None,
+            writable: None,
             statuses: HashMap::new(),
             unreadable: false,
             refusal: None,
@@ -292,6 +295,7 @@ impl Session {
                 gmail_folders: None,
                 namespaces: None,
                 selected: None,
+                writable: None,
                 statuses: HashMap::new(),
                 unreadable: false,
                 refusal: None,
@@ -678,6 +682,14 @@ impl Session {
             .map_err(ReplyError::into_error)
     }
 
+    /// [`Self::select`], without a command when that mailbox is open to change it.
+    pub(crate) async fn keep_selected(&mut self, path: &str) -> Result<Mailbox> {
+        match self.writable {
+            Some(mailbox) if self.selected.as_deref() == Some(path) => Ok(mailbox),
+            _ => self.select(path).await,
+        }
+    }
+
     /// [`Self::select`], or `None` in the cases of [`Self::try_examine`].
     pub(crate) async fn try_select(&mut self, path: &str) -> Result<Option<Mailbox>> {
         match self.open_mailbox("SELECT", path).await {
@@ -756,6 +768,7 @@ impl Session {
     ) -> std::result::Result<Mailbox, ReplyError> {
         // A failed SELECT or EXAMINE leaves no mailbox selected (RFC 3501 §6.3.1).
         self.selected = None;
+        self.writable = None;
         let mut command = Command::new(verb).string(path);
         if self.condstore() {
             command = command.raw("(CONDSTORE)");
@@ -802,6 +815,9 @@ impl Session {
             return Err(ReplyError::Busy(format!(
                 "{verb} {path}: the server gave no UIDVALIDITY"
             )));
+        }
+        if verb == "SELECT" {
+            self.writable = Some(mailbox);
         }
         Ok(mailbox)
     }
