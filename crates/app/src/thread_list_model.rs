@@ -243,12 +243,19 @@ pub mod qobject {
         #[cxx_name = "codeOf"]
         fn code_of(self: &ThreadListModel, thread: f64) -> QString;
 
-        /// Archives the Thread: its row goes at once, the engine follows (local-first).
+        /// Archives the Thread without a word (Send and archive): its row goes at once, the engine
+        /// follows (local-first).
         #[qinvokable]
         fn archive(self: Pin<&mut ThreadListModel>, thread: f64);
-        /// Moves the Thread to the trash: its row goes at once, the engine follows.
+        /// Archives the Threads, JSON `[id]`: the rows go at once, the engine follows, then
+        /// `threadsLeft` says how it went.
         #[qinvokable]
-        fn trash(self: Pin<&mut ThreadListModel>, thread: f64);
+        #[cxx_name = "archiveThreads"]
+        fn archive_threads(self: Pin<&mut ThreadListModel>, threads: &QString);
+        /// Moves the Threads to the trash, as `archiveThreads`.
+        #[qinvokable]
+        #[cxx_name = "trashThreads"]
+        fn trash_threads(self: Pin<&mut ThreadListModel>, threads: &QString);
         /// Deletes Messages for good, JSON `[{ id, messages }]` by Thread: only the ones that are
         /// still in the trash or Spam, with no Undo. The rows go at once, the engine follows.
         #[qinvokable]
@@ -322,7 +329,7 @@ pub mod qobject {
         /// A `moveThreads` of `asked` Threads ended and `changed` of them moved: the others were
         /// in the Folder already, or `notice` came before. `undo` is the action's number for
         /// `MailService.undoAction` (0: nothing to undo), and `thread` the first one that moved
-        /// (-1: none, or the list shows another place by now).
+        /// (-1: none, or the list shows another place by now). `refused`: `notice` came before.
         #[qsignal]
         #[cxx_name = "threadsMoved"]
         fn threads_moved(
@@ -332,6 +339,19 @@ pub mod qobject {
             name: QString,
             undo: i32,
             thread: f64,
+            refused: bool,
+        );
+        /// An `archiveThreads` (`action` "archive") or a `trashThreads` ("delete") changed
+        /// `changed` Threads. The rest as in `threadsMoved`.
+        #[qsignal]
+        #[cxx_name = "threadsLeft"]
+        fn threads_left(
+            self: Pin<&mut ThreadListModel>,
+            action: QString,
+            changed: i32,
+            undo: i32,
+            thread: f64,
+            refused: bool,
         );
     }
 }
@@ -352,6 +372,7 @@ use hyperbox_sync::{AccountState, Event};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::AbortHandle;
 
+use crate::commands::{self, MovedThreads};
 use crate::mailbox::{self, Mailbox};
 use crate::service::{Service, service};
 use crate::view;
@@ -376,6 +397,16 @@ enum Hidden {
     Until(u64),
 }
 
+impl Hidden {
+    /// Whether the answer of reload `number` may still have the Thread.
+    fn holds(self, number: u64) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Until(n) => number < n,
+        }
+    }
+}
+
 /// One Thread of `deleteForever`.
 #[derive(serde::Deserialize)]
 struct Doomed {
@@ -390,6 +421,17 @@ struct Move {
     to: i64,
     from: i64,
     leaves: bool,
+}
+
+/// How an action on the list's Threads went, for its toast.
+struct Done {
+    changed: i32,
+    /// The number of its undo (0: nothing to undo).
+    undo: i32,
+    /// The first Thread that changed, or -1: none, or the list shows another place by now.
+    first: f64,
+    /// A `notice` said why some did not change.
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -471,9 +513,24 @@ struct Loaded {
     total: Count,
     matches: Count,
     kept: Vec<ThreadId>,
+    /// How many of `rows` an action takes out of the list: they come on top of `limit`.
+    leaving: usize,
     folders: Vec<(AccountId, Option<String>)>,
     drafts: Option<(String, bool)>,
     sending: HashMap<ThreadId, SendingThread>,
+}
+
+/// The first `limit` Threads that stay, with the `leaving` ones between them.
+fn window(threads: &mut Vec<ThreadRow>, limit: u32, leaving: &HashSet<ThreadId>) {
+    let mut room = limit;
+    threads.retain(|t| {
+        if leaving.contains(&t.id) {
+            return true;
+        }
+        let fits = room > 0;
+        room = room.saturating_sub(1);
+        fits
+    });
 }
 
 impl Drop for ThreadListModelRust {
@@ -808,13 +865,20 @@ impl qobject::ThreadListModel {
         let sending = self.sending_ids();
         let number = self.started + 1;
         self.as_mut().rust_mut().started = number;
+        // The store can still list the Threads that leave: without them the page is short, and an
+        // Inbox with more mail looks empty.
+        let leaving: HashSet<ThreadId> = (self.hidden.iter())
+            .filter(|(_, h)| h.holds(number))
+            .map(|(id, _)| *id)
+            .collect();
         let qt = self.qt_thread();
         let s = service();
         s.spawn(async move {
             let page = Page {
                 before: None,
-                limit,
+                limit: limit.saturating_add(u32::try_from(leaving.len()).unwrap_or(u32::MAX)),
             };
+            let gone = leaving.clone();
             let pinned = pinned(s, &view).await;
             let pinned_ids: HashSet<ThreadId> = pinned.keys().copied().collect();
             let read = s
@@ -851,6 +915,7 @@ impl qobject::ThreadListModel {
                     }
                     let query = view.query(store)?;
                     let mut threads = store.threads(&query, page)?;
+                    window(&mut threads, limit, &leaving);
                     let matches = store.count(&query)?;
                     if !view.only.any() {
                         // The Threads of fired reminders are on top; one the store's Inbox
@@ -889,7 +954,9 @@ impl qobject::ThreadListModel {
                     for row in &mut rows {
                         row.no_reply = pinned_ids.contains(&row.thread.id);
                     }
+                    let leaving = rows.iter().filter(|r| gone.contains(&r.thread.id)).count();
                     let loaded = Loaded {
+                        leaving,
                         number,
                         generation,
                         limit,
@@ -942,6 +1009,7 @@ impl qobject::ThreadListModel {
             total,
             matches,
             kept,
+            leaving,
             folders,
             drafts,
             sending,
@@ -973,7 +1041,8 @@ impl qobject::ThreadListModel {
             self.as_mut().open_folders(folders, number);
         }
         let loaded = rows.len() - kept.len();
-        let more = loaded >= limit as usize && (limit as usize) < matches.threads as usize;
+        let full = loaded.saturating_sub(leaving) >= limit as usize;
+        let more = full && loaded < matches.threads as usize;
         let mut rust = self.as_mut().rust_mut();
         rust.matches = matches.threads as usize;
         rust.kept = kept.into_iter().collect();
@@ -1216,10 +1285,7 @@ impl qobject::ThreadListModel {
         let new = {
             let mut rust = self.as_mut().rust_mut();
             rust.applied = number;
-            rust.hidden.retain(|_, h| match h {
-                Hidden::Pending => true,
-                Hidden::Until(n) => number < *n,
-            });
+            rust.hidden.retain(|_, h| h.holds(number));
             let hidden = &rust.hidden;
             let (gone, shown): (Vec<Row>, Vec<Row>) = new
                 .into_iter()
@@ -1374,94 +1440,91 @@ impl qobject::ThreadListModel {
     }
 
     fn archive(self: Pin<&mut Self>, thread: f64) {
-        self.act(thread, |s, id| async move {
-            crate::commands::archive(&s.engine, id).await.map(drop)
-        });
-    }
-
-    fn trash(self: Pin<&mut Self>, thread: f64) {
-        if thread < 0.0 {
-            return;
+        if thread >= 0.0 {
+            let thread = ThreadId(thread as i64);
+            let work =
+                move |s: &'static Service| commands::archive_threads(&s.engine, vec![thread]);
+            self.act(vec![thread], work, |_, _| {});
         }
-        let done = service().trashed.start(ThreadId(thread as i64));
-        self.act(thread, |s, id| async move {
-            let _ = done.send(crate::commands::trash(&s.engine, id).await?);
-            Ok(())
+    }
+
+    fn archive_threads(self: Pin<&mut Self>, threads: &QString) {
+        self.leave("archive", threads, |s, threads| {
+            commands::archive_threads(&s.engine, threads)
         });
     }
 
-    fn delete_forever(mut self: Pin<&mut Self>, threads: &QString) {
+    fn trash_threads(self: Pin<&mut Self>, threads: &QString) {
+        self.leave("delete", threads, |s, threads| {
+            commands::trash_threads(&s.engine, threads)
+        });
+    }
+
+    /// Runs `action` on the Threads of the JSON `threads`, then `threadsLeft`.
+    fn leave<Fut>(
+        self: Pin<&mut Self>,
+        name: &'static str,
+        threads: &QString,
+        action: impl FnOnce(&'static Service, Vec<ThreadId>) -> Fut + Send + 'static,
+    ) where
+        Fut: Future<Output = MovedThreads> + Send + 'static,
+    {
+        let threads: Vec<ThreadId> = match serde_json::from_str(&threads.to_string()) {
+            Ok(threads) => threads,
+            Err(e) => return log::warn!("{name}: {e}"),
+        };
+        let left = threads.clone();
+        let work = move |s: &'static Service| action(s, threads);
+        self.act(left, work, move |model, done| {
+            if done.changed > 0 {
+                let name = QString::from(name);
+                model.threads_left(name, done.changed, done.undo, done.first, done.refused);
+            }
+        });
+    }
+
+    fn delete_forever(self: Pin<&mut Self>, threads: &QString) {
         let threads: Vec<Doomed> = match serde_json::from_str(&threads.to_string()) {
             Ok(threads) => threads,
             Err(e) => return log::warn!("delete forever: {e}"),
         };
         let left: Vec<ThreadId> = threads.iter().map(|t| ThreadId(t.id)).collect();
-        for &id in &left {
-            self.as_mut().take_out(id);
-        }
         let messages = threads.into_iter().flat_map(|t| t.messages);
         let messages = messages.map(MessageId).collect();
-        let qt = self.qt_thread();
-        let s = service();
-        s.spawn_change(async move {
-            let result = s.engine.delete_forever(messages).await;
-            let _ = qt.queue(move |mut model| {
-                // The reload shows a Thread that has other mail in this list.
-                let next = model.started + 1;
-                let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
-                model.as_mut().rust_mut().hidden.extend(settled);
-                if let Err(e) = result {
-                    let text = e.to_string();
-                    model.as_mut().notice(QString::from(text.as_str()));
-                }
-                model.reload();
-            });
-        });
+        let work = |s: &'static Service| async move {
+            MovedThreads {
+                error: s.engine.delete_forever(messages).await.err(),
+                ..Default::default()
+            }
+        };
+        self.act(left, work, |_, _| {});
     }
 
-    fn move_threads(mut self: Pin<&mut Self>, moves: &QString, name: &QString) {
+    fn move_threads(self: Pin<&mut Self>, moves: &QString, name: &QString) {
         let moves: Vec<Move> = match serde_json::from_str(&moves.to_string()) {
             Ok(moves) => moves,
             Err(e) => return log::warn!("move: {e}"),
         };
         let leaving = moves.iter().filter(|m| m.leaves);
         let left: Vec<ThreadId> = leaving.map(|m| ThreadId(m.id)).collect();
-        for &id in &left {
-            self.as_mut().take_out(id);
-        }
         let moves = moves.into_iter().map(|m| {
             let from = (m.from >= 0).then_some(FolderId(m.from));
             (ThreadId(m.id), FolderId(m.to), from)
         });
         let moves: Vec<_> = moves.collect();
         let (asked, name) = (count(moves.len()), name.to_string());
-        let place = (self.view.mailbox.clone(), self.view.scope);
-        let qt = self.qt_thread();
-        let s = service();
-        s.spawn_change(async move {
-            let moved = crate::commands::move_threads(&s.engine, moves).await;
-            let undo = s.undo_log.keep(moved.undo);
-            let _ = qt.queue(move |mut model| {
-                // The reload shows a Thread that did not leave.
-                let next = model.started + 1;
-                let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
-                model.as_mut().rust_mut().hidden.extend(settled);
-                if let Some(e) = &moved.error {
-                    let text = e.to_string();
-                    model.as_mut().notice(QString::from(text.as_str()));
-                }
-                let changed = count(moved.threads.len());
-                if changed > 0 || moved.error.is_none() {
-                    let name = QString::from(name.as_str());
-                    let same = (&model.view.mailbox, model.view.scope) == (&place.0, place.1);
-                    let first = moved.threads.first().filter(|_| same);
-                    let first = first.map_or(-1.0, |t| t.0 as f64);
-                    model
-                        .as_mut()
-                        .threads_moved(changed, asked, name, undo, first);
-                }
-                model.reload();
-            });
+        let work = |s: &'static Service| commands::move_threads(&s.engine, moves);
+        self.act(left, work, move |model, done| {
+            if done.changed > 0 || !done.refused {
+                let name = QString::from(name.as_str());
+                let Done {
+                    changed,
+                    undo,
+                    first,
+                    refused,
+                } = done;
+                model.threads_moved(changed, asked, name, undo, first, refused);
+            }
         });
     }
 
@@ -1564,60 +1627,88 @@ impl qobject::ThreadListModel {
         }
     }
 
-    /// Takes the Thread out of the list while an action runs: every reload keeps it out.
-    fn take_out(mut self: Pin<&mut Self>, id: ThreadId) {
-        self.as_mut().rust_mut().hidden.insert(id, Hidden::Pending);
-        if let Some(i) = self.rows.iter().position(|r| r.thread.id == id) {
-            let root = QModelIndex::default();
-            self.as_mut().begin_remove_rows(&root, count(i), count(i));
-            let row = self.as_mut().rust_mut().rows.remove(i);
+    /// Takes the Threads out of the list while an action runs: every reload keeps them out. The
+    /// rows leave together, and older ones take their place.
+    fn take_out(mut self: Pin<&mut Self>, ids: &[ThreadId]) {
+        let gone: HashSet<ThreadId> = ids.iter().copied().collect();
+        let pending = ids.iter().map(|id| (*id, Hidden::Pending));
+        self.as_mut().rust_mut().hidden.extend(pending);
+        let clamp = |n: i32| u32::try_from(n).unwrap_or(0);
+        let mut total = Count {
+            threads: clamp(self.thread_count),
+            unread: clamp(self.unread_count),
+        };
+        let root = QModelIndex::default();
+        let before = self.rows.len();
+        let mut end = before;
+        // Bottom up, a run of neighbors at once.
+        while let Some(last) = (self.rows[..end].iter()).rposition(|r| gone.contains(&r.thread.id))
+        {
+            let stays = (self.rows[..last].iter()).rposition(|r| !gone.contains(&r.thread.id));
+            let first = stays.map_or(0, |i| i + 1);
+            self.as_mut()
+                .begin_remove_rows(&root, count(first), count(last));
+            let left: Vec<Row> = (self.as_mut().rust_mut().rows)
+                .drain(first..=last)
+                .collect();
             self.as_mut().end_remove_rows();
             let mut rust = self.as_mut().rust_mut();
-            if !rust.kept.remove(&id) && !rust.sending_extra.remove(&id) {
-                rust.matches = rust.matches.saturating_sub(1);
+            for row in left {
+                let id = row.thread.id;
+                if !rust.kept.remove(&id) && !rust.sending_extra.remove(&id) {
+                    rust.matches = rust.matches.saturating_sub(1);
+                }
+                total.threads = total.threads.saturating_sub(1);
+                total.unread = total.unread.saturating_sub(u32::from(row.thread.unread));
             }
-            let clamp = |n: i32| u32::try_from(n).unwrap_or(0);
-            let total = Count {
-                threads: clamp(self.thread_count).saturating_sub(1),
-                unread: clamp(self.unread_count).saturating_sub(u32::from(row.thread.unread)),
-            };
-            self.as_mut().set_counts(total);
-            self.prune_checked();
+            end = first;
+        }
+        if self.rows.len() == before {
+            return;
+        }
+        self.as_mut().set_counts(total);
+        self.as_mut().prune_checked();
+        if self.page_rows() < (PAGE as usize).min(self.matches) {
+            self.reload();
         }
     }
 
-    /// Takes the Thread out of the list at once, then runs `action` on the engine (local-first,
-    /// docs/adr/0008). Reloads that started before the action ended keep it out. When the
-    /// action fails, the list shows the store again and `notice` says why.
-    fn act<F, Fut>(mut self: Pin<&mut Self>, thread: f64, action: F)
-    where
-        F: FnOnce(&'static Service, ThreadId) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = hyperbox_core::contract::Result<()>> + Send + 'static,
+    /// Takes the Threads `left` out of the list at once, then runs `action` on the engine
+    /// (local-first, docs/adr/0008) and gives `then` what it did. Reloads that started before the
+    /// action ended keep them out. The next one shows a Thread that did not leave, and `notice`
+    /// says why.
+    fn act<Fut>(
+        mut self: Pin<&mut Self>,
+        left: Vec<ThreadId>,
+        action: impl FnOnce(&'static Service) -> Fut + Send + 'static,
+        then: impl FnOnce(Pin<&mut Self>, Done) + Send + 'static,
+    ) where
+        Fut: Future<Output = MovedThreads> + Send + 'static,
     {
-        if thread < 0.0 {
-            return;
-        }
-        let id = ThreadId(thread as i64);
-        self.as_mut().take_out(id);
+        self.as_mut().take_out(&left);
+        let place = (self.view.mailbox.clone(), self.view.scope);
         let qt = self.qt_thread();
         let s = service();
         s.spawn_change(async move {
-            let error = action(s, id).await.err().map(|e| e.to_string());
+            let done = action(s).await;
+            let undo = s.undo_log.keep(done.undo);
             let _ = qt.queue(move |mut model| {
-                match error {
-                    None => {
-                        let next = model.started + 1;
-                        model
-                            .as_mut()
-                            .rust_mut()
-                            .hidden
-                            .insert(id, Hidden::Until(next));
-                    }
-                    Some(text) => {
-                        model.as_mut().rust_mut().hidden.remove(&id);
-                        model.as_mut().notice(QString::from(text.as_str()));
-                    }
+                let next = model.started + 1;
+                let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
+                model.as_mut().rust_mut().hidden.extend(settled);
+                if let Some(e) = &done.error {
+                    let text = e.to_string();
+                    model.as_mut().notice(QString::from(text.as_str()));
                 }
+                let same = (&model.view.mailbox, model.view.scope) == (&place.0, place.1);
+                let first = done.threads.first().filter(|_| same);
+                let told = Done {
+                    changed: count(done.threads.len()),
+                    undo,
+                    first: first.map_or(-1.0, |t| t.0 as f64),
+                    refused: done.error.is_some(),
+                };
+                then(model.as_mut(), told);
                 model.reload();
             });
         });

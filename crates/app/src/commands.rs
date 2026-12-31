@@ -5,15 +5,18 @@
 use std::collections::{HashMap, HashSet};
 
 use hyperbox_core::contract::model::{
-    FlagChanges, FolderId, FolderRole, MessageId, MessageMeta, ThreadId, ThreadRow,
+    FlagChanges, FolderId, MessageId, MessageMeta, ThreadId, ThreadRow,
 };
 use hyperbox_core::contract::{Error, Result};
-use hyperbox_sync::{Engine, Mark, Moved};
+use hyperbox_sync::{Change, Engine, Mark, Moved};
 use serde::{Deserialize, Serialize};
 
 /// A Message with its read mark and its star before an action. `None`: the action did not change
 /// it. An older version saved both.
 type FlagsBefore = (i64, Option<bool>, Option<bool>);
+
+/// A Message with the Folders that it left and got.
+type MovedMessage = (i64, Vec<i64>, Vec<i64>);
 
 /// One step that undoes an action. A list of them runs newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,8 +29,13 @@ pub enum Undo {
     Archive {
         thread: i64,
     },
+    /// From an older version, which saved no Messages with an archive.
     Unarchive {
         thread: i64,
+    },
+    /// Out of the archive: each Message that the action took out of the Inbox.
+    Archived {
+        messages: Vec<MovedMessage>,
     },
     /// The Folders that the Thread's Messages got or lost.
     Folders {
@@ -38,7 +46,7 @@ pub enum Undo {
     /// Out of the Folder `to`: each Message that moved, with the Folders it left and got.
     Moved {
         to: i64,
-        messages: Vec<(i64, Vec<i64>, Vec<i64>)>,
+        messages: Vec<MovedMessage>,
     },
     /// Out of the trash: each Message with the Folders it was in.
     Restore {
@@ -212,40 +220,8 @@ async fn undo_marks(engine: &Engine, messages: Vec<FlagsBefore>) -> Result<()> {
     engine.mark(marks).await?.error.map_or(Ok(()), Err)
 }
 
-pub async fn archive(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
-    engine.archive(thread).await?;
-    Ok(vec![Undo::Unarchive { thread: thread.0 }])
-}
-
-pub async fn unarchive(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
-    engine.unarchive(thread).await?;
-    Ok(vec![Undo::Archive { thread: thread.0 }])
-}
-
-/// Moves the Thread to the Folder `to`, out of `from`. Without `from` the engine finds what each
-/// Message leaves. No step when nothing changed.
-pub async fn move_thread(
-    engine: &Engine,
-    thread: ThreadId,
-    to: FolderId,
-    from: Option<FolderId>,
-) -> Result<Vec<Undo>> {
-    let ids = |folders: Vec<FolderId>| folders.into_iter().map(|f| f.0).collect();
-    let messages: Vec<_> = engine
-        .move_thread(thread, to, from)
-        .await?
-        .into_iter()
-        .map(|m| (m.message.0, ids(m.left), ids(m.got)))
-        .collect();
-    Ok(if messages.is_empty() {
-        Vec::new()
-    } else {
-        vec![Undo::Moved { to: to.0, messages }]
-    })
-}
-
-/// What [`move_threads`] did: the Threads that changed, in the order of the moves, the steps that
-/// undo them all, and the first error.
+/// What an action on many Threads did: the Threads that changed, in order, the steps that undo
+/// them all, and the first reason why another one did not change.
 #[derive(Debug, Default)]
 pub struct MovedThreads {
     pub threads: Vec<ThreadId>,
@@ -253,23 +229,109 @@ pub struct MovedThreads {
     pub error: Option<Error>,
 }
 
-/// [`move_thread`] for each: one that cannot move does not stop the next ones.
-pub async fn move_threads(
-    engine: &Engine,
-    moves: Vec<(ThreadId, FolderId, Option<FolderId>)>,
-) -> MovedThreads {
+/// Changes the Threads together. One that cannot change does not stop the others.
+async fn change_threads(engine: &Engine, changes: Vec<(ThreadId, Change)>) -> MovedThreads {
     let mut done = MovedThreads::default();
-    for (thread, to, from) in moves {
-        match move_thread(engine, thread, to, from).await {
-            Ok(undo) if undo.is_empty() => {}
-            Ok(undo) => {
+    let undos: Vec<_> = changes.iter().map(|(t, c)| (*t, undo_of(c))).collect();
+    let changes = changes.into_iter().map(|(_, change)| change).collect();
+    let results = match engine.change(changes).await {
+        Ok(results) => results,
+        Err(e) => {
+            done.error = Some(e);
+            return done;
+        }
+    };
+    for ((thread, undo), result) in undos.into_iter().zip(results) {
+        match result {
+            Ok(messages) if messages.is_empty() => {}
+            Ok(messages) => {
                 done.threads.push(thread);
-                done.undo.extend(undo);
+                done.undo.push(undo(messages));
             }
             Err(e) => done.error = done.error.or(Some(e)),
         }
     }
     done
+}
+
+/// How the step that undoes `change` comes from what it did.
+fn undo_of(change: &Change) -> Box<dyn Fn(Vec<Moved>) -> Undo + Send> {
+    let ids = |folders: Vec<FolderId>| folders.into_iter().map(|f| f.0).collect::<Vec<_>>();
+    let moved = move |messages: Vec<Moved>| -> Vec<MovedMessage> {
+        let message = |m: Moved| (m.message.0, ids(m.left), ids(m.got));
+        messages.into_iter().map(message).collect()
+    };
+    match change {
+        Change::Trash(_) => Box::new(move |messages| {
+            let message = |m: Moved| (m.message.0, ids(m.left));
+            Undo::Restore {
+                messages: messages.into_iter().map(message).collect(),
+            }
+        }),
+        Change::Move { to, .. } => {
+            let to = to.0;
+            Box::new(move |messages| Undo::Moved {
+                to,
+                messages: moved(messages),
+            })
+        }
+        _ => Box::new(move |messages| Undo::Archived {
+            messages: moved(messages),
+        }),
+    }
+}
+
+/// Takes the Threads out of the Inbox.
+pub async fn archive_threads(engine: &Engine, threads: Vec<ThreadId>) -> MovedThreads {
+    let changes = threads.into_iter().map(|t| (t, Change::Archive(t)));
+    change_threads(engine, changes.collect()).await
+}
+
+/// To the trash; the undo puts each Message back in the Folders it was in. A Message that was in
+/// the trash before stays there.
+pub async fn trash_threads(engine: &Engine, threads: Vec<ThreadId>) -> MovedThreads {
+    let changes = threads.into_iter().map(|t| (t, Change::Trash(t)));
+    change_threads(engine, changes.collect()).await
+}
+
+/// Moves each Thread to its Folder, out of the one after it. Without that one the engine finds
+/// what each Message leaves.
+pub async fn move_threads(
+    engine: &Engine,
+    moves: Vec<(ThreadId, FolderId, Option<FolderId>)>,
+) -> MovedThreads {
+    let change = |(thread, to, from)| (thread, Change::Move { thread, to, from });
+    change_threads(engine, moves.into_iter().map(change).collect()).await
+}
+
+/// The undo steps of an action on one Thread; none when nothing changed.
+fn alone(done: MovedThreads) -> Result<Vec<Undo>> {
+    done.error.map_or(Ok(done.undo), Err)
+}
+
+/// [`archive_threads`] for one Thread.
+pub async fn archive(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
+    alone(archive_threads(engine, vec![thread]).await)
+}
+
+pub async fn unarchive(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
+    engine.unarchive(thread).await?;
+    Ok(vec![Undo::Archive { thread: thread.0 }])
+}
+
+/// [`move_threads`] for one Thread.
+pub async fn move_thread(
+    engine: &Engine,
+    thread: ThreadId,
+    to: FolderId,
+    from: Option<FolderId>,
+) -> Result<Vec<Undo>> {
+    alone(move_threads(engine, vec![(thread, to, from)]).await)
+}
+
+/// [`trash_threads`] for one Thread.
+pub async fn trash(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
+    alone(trash_threads(engine, vec![thread]).await)
 }
 
 /// Adds the Folders `add` to the Thread's Messages and takes `remove` away. The undo gives each
@@ -299,88 +361,68 @@ pub async fn move_to(
     }])
 }
 
-/// To the trash; the undo puts each Message back in the Folders it was in. A Message that was in
-/// the trash before stays there.
-pub async fn trash(engine: &Engine, thread: ThreadId) -> Result<Vec<Undo>> {
-    let messages = engine
-        .read(move |store| {
-            let messages = store.thread(thread)?;
-            let Some((first, _)) = messages.first() else {
-                return Err(Error::NotFound("This thread is gone.".into()));
-            };
-            let trash = store
-                .folders(first.account)?
-                .into_iter()
-                .find(|f| f.role == Some(FolderRole::Trash))
-                .map(|f| f.id);
-            Ok(messages
-                .into_iter()
-                .filter(|(m, _)| trash.is_none_or(|t| !m.folders.contains(&t)))
-                .map(|(m, _)| (m.id.0, m.folders.iter().map(|f| f.0).collect()))
-                .collect::<Vec<_>>())
-        })
-        .await?;
-    engine.trash(thread).await?;
-    Ok(if messages.is_empty() {
-        Vec::new()
-    } else {
-        vec![Undo::Restore { messages }]
+/// The change of the engine that `step` stands for; the marks go another way.
+fn change_back(step: Undo) -> std::result::Result<Change, Vec<FlagsBefore>> {
+    let ids = |folders: Vec<i64>| folders.into_iter().map(FolderId).collect::<Vec<_>>();
+    let moved = |messages: Vec<MovedMessage>| {
+        let message = |(id, left, got)| Moved {
+            message: MessageId(id),
+            left: ids(left),
+            got: ids(got),
+        };
+        messages.into_iter().map(message).collect()
+    };
+    Ok(match step {
+        Undo::Flags { messages } => return Err(messages),
+        Undo::Archive { thread } => Change::Archive(ThreadId(thread)),
+        Undo::Unarchive { thread } => Change::Unarchive(ThreadId(thread)),
+        Undo::Archived { messages } => Change::Back {
+            to: None,
+            messages: moved(messages),
+        },
+        Undo::Folders {
+            thread,
+            add,
+            remove,
+        } => Change::Folders {
+            thread: ThreadId(thread),
+            add: ids(add),
+            remove: ids(remove),
+        },
+        Undo::Moved { to, messages } => Change::Back {
+            to: Some(FolderId(to)),
+            messages: moved(messages),
+        },
+        Undo::Restore { messages } => {
+            let message = |(id, folders)| (MessageId(id), ids(folders));
+            Change::Restore {
+                messages: messages.into_iter().map(message).collect(),
+            }
+        }
     })
 }
 
 /// Runs undo steps, newest first; stops at the first error.
 pub async fn undo(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
     for step in steps.into_iter().rev() {
-        match step {
-            Undo::Flags { messages } => undo_marks(engine, messages).await?,
-            Undo::Archive { thread } => engine.archive(ThreadId(thread)).await?,
-            Undo::Unarchive { thread } => engine.unarchive(ThreadId(thread)).await?,
-            Undo::Folders {
-                thread,
-                add,
-                remove,
-            } => {
-                engine
-                    .move_to(
-                        ThreadId(thread),
-                        add.into_iter().map(FolderId).collect(),
-                        remove.into_iter().map(FolderId).collect(),
-                    )
-                    .await?
-            }
-            Undo::Moved { to, messages } => {
-                let ids = |folders: Vec<i64>| folders.into_iter().map(FolderId).collect();
-                let messages = messages
-                    .into_iter()
-                    .map(|(id, left, got)| Moved {
-                        message: MessageId(id),
-                        left: ids(left),
-                        got: ids(got),
-                    })
-                    .collect();
-                engine.move_back(FolderId(to), messages).await?;
-            }
-            Undo::Restore { messages } => {
-                let messages = messages
-                    .into_iter()
-                    .map(|(id, folders)| {
-                        let folders = folders.into_iter().map(FolderId).collect();
-                        (MessageId(id), folders)
-                    })
-                    .collect();
-                engine.restore(messages).await?;
-            }
-        }
+        undo_each(engine, vec![step]).await?;
     }
     Ok(())
 }
 
-/// [`undo`] for the steps of one action on many Threads: a step that fails does not stop the
-/// others. The first error comes back at the end.
+/// [`undo`] for the steps of one action on many Threads, together: a step that fails does not stop
+/// the others. The first error comes back at the end.
 pub async fn undo_each(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
     let mut result = Ok(());
-    for step in steps.into_iter().rev() {
-        result = result.and(undo(engine, vec![step]).await);
+    let mut changes = Vec::new();
+    for step in steps {
+        match change_back(step) {
+            Ok(change) => changes.push(change),
+            Err(messages) => result = result.and(undo_marks(engine, messages).await),
+        }
+    }
+    for done in engine.change(changes).await? {
+        result = result.and(done.map(drop));
     }
     result
 }
@@ -469,6 +511,18 @@ mod tests {
         assert_eq!(moved.undo.len(), 1);
         let error = moved.error;
         assert!(matches!(error, Some(Error::NotFound(_))), "{error:?}");
+    }
+
+    /// An archive of an older version saved the Thread alone.
+    #[tokio::test(start_paused = true)]
+    async fn an_archive_that_an_older_version_saved_comes_back() {
+        let (t, thread) = thread(imap_account(), &[&["Archive"]]).await;
+        let step = format!(r#"[{{"op":"unarchive","thread":{}}}]"#, thread.0);
+        undo(&t.engine, serde_json::from_str(&step).unwrap())
+            .await
+            .unwrap();
+        let inbox = t.folder_id("INBOX").await;
+        assert_eq!(sorted_folders(&t.engine, thread).await, [[inbox]]);
     }
 
     /// A move of an older version saved the Folders of the whole Thread.

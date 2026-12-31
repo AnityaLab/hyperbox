@@ -448,13 +448,10 @@ Item {
             shell.removeTogether(ids.map(id => ({ id })), id)
             return
         }
-        for (const thread of ids) {
-            if (id === "archive") shell.threads.archive(thread)
-            else if (id === "delete") shell.threads.trash(thread)
-        }
-        if (id === "archive") shell.offerUnarchive(ids)
-        else if (id === "delete") shell.offerUndoTrash(ids)
-        if (["archive", "delete"].includes(id)) moved(ids)
+        if (id === "archive") shell.threads.archiveThreads(JSON.stringify(ids))
+        else if (id === "delete") shell.threads.trashThreads(JSON.stringify(ids))
+        else return
+        moved(ids)
     }
     // "Delete forever" (artboards DeleteForever, DeleteForeverMany). The question holds the messages
     // that go: one that comes to a thread later stays.

@@ -420,10 +420,12 @@ AppFrame {
     // drafts how many checked ones stay (`kept`).
     property var removal: null
     function removeTogether(rows, kind, detail = {}) {
-        // A second action while rows still leave: the first ends at once, so neither is lost.
+        // A second action while rows still leave: the first ends at once, so neither is lost, and
+        // the rows that it took away are gone for the second.
         if (removal) {
+            const left = new Set(list.leavingRows)
             endRemoval()
-            rows = rows.filter(r => checks.rowOf(r.id) >= 0)
+            rows = rows.filter(r => !left.has(r.id))
             if (rows.length === 0) return
         }
         const ids = rows.filter(r => kind !== "move" || r.leaves).map(r => r.id)
@@ -432,14 +434,26 @@ AppFrame {
             inbox.clearChecked()
             return
         }
-        const at = ids.map(id => checks.rowOf(id)).filter(i => i >= 0)
+        // Thousands of rows can leave: one look at each row of the list, never one search for each.
+        const leaving = new Set(ids), count = list.listView.count
         const idAt = i => kind === "drafts" ? draftRows.get(i).entryKey : inbox.threadId(i)
-        let next = kind !== "drafts" && !paged && paneOpen && inbox.rowOf(heldThread) >= 0 && !ids.includes(heldThread) ? heldThread : null
-        for (let i = Math.max(...at) + 1; i < list.listView.count && next === null; i++)
-            if (!ids.includes(idAt(i))) next = idAt(i)
-        for (let i = Math.min(...at) - 1; i >= 0 && next === null; i--)
-            if (!ids.includes(idAt(i))) next = idAt(i)
+        let next = kind !== "drafts" && !paged && paneOpen && inbox.rowOf(heldThread) >= 0 && !leaving.has(heldThread) ? heldThread : null
+        let first = -1, before = null, after = null
+        for (let i = 0; i < count; i++) {
+            const id = idAt(i)
+            if (leaving.has(id)) {
+                if (first < 0) first = i
+                after = null
+            } else if (first < 0) before = id
+            else if (after === null) after = id
+        }
+        next = next ?? after ?? before
         removal = Object.assign({ rows, kind, next }, detail)
+        // None of them is in the list any more: nothing to show.
+        if (first < 0) {
+            finishRemoval()
+            return
+        }
         list.leavingRows = ids
         fadeRows.restart()
     }
@@ -465,36 +479,25 @@ AppFrame {
         }
         if (r.kind === "move") inbox.moveThreads(JSON.stringify(r.rows), r.name)
         else if (r.kind === "forever") inbox.deleteForever(JSON.stringify(r.rows))
-        for (const row of r.rows) {
-            if (r.kind === "archive") inbox.archive(row.id)
-            else if (r.kind === "delete") inbox.trash(row.id)
-        }
+        else if (r.kind === "archive") inbox.archiveThreads(JSON.stringify(r.rows.map(row => row.id)))
+        else inbox.trashThreads(JSON.stringify(r.rows.map(row => row.id)))
         list.leavingRows = []
         inbox.clearChecked()
         if (r.next !== null) list.currentIndex = inbox.rowOf(r.next)
-        if (r.kind === "archive" || r.kind === "delete") {
-            const ids = r.rows.map(row => row.id)
-            if (r.kind === "archive") offerUnarchive(ids)
-            else offerUndoTrash(ids)
-        } else if (r.kind === "forever") showDeletedForever(r.rows.map(row => row.id))
+        if (r.kind === "forever") showDeletedForever(r.rows.map(row => row.id))
     }
     function threadCount(n) { return n === 1 ? qsTr("1 thread") : qsTr("%1 threads").arg(n.toLocaleString(Format.locale, "f", 0)) }
-    // After an archive (E, the row's button, a row swipe, a selection): the toast offers Undo (Z).
-    // The engine unarchives, as for Undo of Send and archive, and the first thread opens again in
-    // the Inbox.
-    function offerUnarchive(ids) {
-        compose.showToast({ message: qsTr("Archived %1").arg(threadCount(ids.length)), icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
-            for (const id of ids) MailService.unarchiveThread(id)
-            if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
-        })
-    }
-    // The same after a move, one Undo for all its threads (`undo`, the action's number). `thread`,
-    // the first of them, opens again where it left the list, in every folder.
-    function offerUndoMove(message, undo, thread) {
+    // After an archive (E, the row's button, a row swipe, a selection), a delete or a move, from
+    // every path: one toast, and one Undo (Z) for all its threads (`undo`, the action's number).
+    // `thread`, the first of them, opens again: after a move where it left the list, in every
+    // folder, and else in the Inbox. `refused`: an error says why others did not change, and the
+    // toast waits for it.
+    function offerUndo(message, icon, undo, thread, refused, moved) {
         const from = place
-        compose.showToast({ message, icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
+        const opens = () => moved ? root.place === from && inbox.rowOf(thread) < 0 : root.mailbox === "inbox" && root.folder === ""
+        compose.showToast({ message, icon, action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true, replaces: !refused }, () => {
             MailService.undoAction(undo)
-            if (root.place === from && !inbox.searching && inbox.rowOf(thread) < 0) root.unarchived = thread
+            if (thread >= 0 && !inbox.searching && opens()) root.unarchived = thread
         })
     }
     // The same after a mark on more than one thread: they stay in the list, or come back with it.
@@ -504,16 +507,9 @@ AppFrame {
             : mark === "star" ? qsTr("Starred %1").arg(n) : qsTr("Unstarred %1").arg(n)
         compose.showToast({ message, icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => MailService.undoAction(undo))
     }
-    // The same after a delete, from every path: Undo puts each message back in its own folders.
-    function offerUndoTrash(ids) {
-        compose.showToast({ message: qsTr("Moved %1 to Trash").arg(threadCount(ids.length)), icon: "trash", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true }, () => {
-            for (const id of ids) MailService.undoTrash(id)
-            if (root.mailbox === "inbox" && root.folder === "" && !inbox.searching) root.unarchived = ids[0]
-        })
-    }
     // Nothing brings these back, so the toast has no Undo, and it takes the place of an older one.
     function showDeletedForever(ids) {
-        compose.showToast({ message: qsTr("Deleted %1 forever").arg(threadCount(ids.length)), icon: "trash" })
+        compose.showToast({ message: qsTr("Deleted %1 forever").arg(threadCount(ids.length)), icon: "trash", replaces: true })
     }
     function searchSender(address) {
         if (!address) return
@@ -598,11 +594,12 @@ AppFrame {
     KeyAction { action: "view.zoomIn"; enabled: root.listKeys && root.thread !== null; onActivated: pane.zoomTo(messageStack.stepZoom(1)) }
     KeyAction { action: "view.zoomOut"; enabled: root.listKeys && root.thread !== null; onActivated: pane.zoomTo(messageStack.stepZoom(-1)) }
     KeyAction { action: "view.zoomReset"; enabled: root.listKeys && root.thread !== null; onActivated: pane.zoomTo(1) }
-    KeyAction { action: "mail.archive"; enabled: root.listKeys && root.currentThread >= 0; onActivated: root.archive() }
-    KeyAction { action: "mail.delete"; enabled: root.listKeys && (root.currentThread >= 0 || root.draftRowAimed || (root.draftsView && root.selecting)); onActivated: root.trash() }
-    KeyAction { action: "mail.star"; enabled: root.listKeys && root.currentThread >= 0; onActivated: root.toggleStar() }
-    KeyAction { action: "mail.toggleRead"; enabled: root.listKeys && root.currentThread >= 0; onActivated: root.markUnread() }
-    KeyAction { action: "mail.move"; enabled: root.listKeys && root.currentThread >= 0; onActivated: actions.runCurrent("move") }
+    // With checked threads these act on the selection, also while no thread is open.
+    KeyAction { action: "mail.archive"; enabled: root.listKeys && actions.target >= 0; onActivated: root.archive() }
+    KeyAction { action: "mail.delete"; enabled: root.listKeys && (actions.target >= 0 || root.draftRowAimed || (root.draftsView && root.selecting)); onActivated: root.trash() }
+    KeyAction { action: "mail.star"; enabled: root.listKeys && actions.target >= 0; onActivated: root.toggleStar() }
+    KeyAction { action: "mail.toggleRead"; enabled: root.listKeys && actions.target >= 0; onActivated: root.markUnread() }
+    KeyAction { action: "mail.move"; enabled: root.listKeys && actions.target >= 0; onActivated: actions.runCurrent("move") }
     KeyAction { action: "mail.select"; enabled: root.listKeys && root.canSelect && list.currentIndex >= 0; onActivated: root.checks.toggleChecked(list.currentIndex) }
     KeyAction { action: "mail.selectDown"; enabled: root.listKeys && root.canSelect && list.currentIndex >= 0; onActivated: root.extendSelection(1) }
     KeyAction { action: "mail.selectUp"; enabled: root.listKeys && root.canSelect && list.currentIndex >= 0; onActivated: root.extendSelection(-1) }
@@ -658,13 +655,18 @@ AppFrame {
     Connections {
         target: inbox
         function onNotice(text) { compose.notify(text) }
-        function onThreadsMoved(changed, asked, name, undo, thread) {
+        function onThreadsLeft(action, changed, undo, thread, refused) {
+            const n = root.threadCount(changed)
+            root.offerUndo(action === "archive" ? qsTr("Archived %1").arg(n) : qsTr("Moved %1 to Trash").arg(n),
+                           action === "archive" ? "check" : "trash", undo, thread, refused, false)
+        }
+        function onThreadsMoved(changed, asked, name, undo, thread, refused) {
             if (changed === 0) {
                 compose.showToast({ message: qsTr("Already in %1").arg(name), icon: "check" })
                 return
             }
-            root.offerUndoMove(asked === 1 ? qsTr("Moved to %1").arg(name)
-                                           : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name), undo, thread)
+            root.offerUndo(asked === 1 ? qsTr("Moved to %1").arg(name) : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name),
+                           "check", undo, thread, refused, true)
         }
     }
     // Over the reader, 24 px above its bottom (.hb-toast; artboards Offline and ImapFirstSync).
@@ -787,7 +789,7 @@ AppFrame {
     // What the list shows. A thread that comes back after the person left this place does not open.
     readonly property string place: [scope, mailbox, folderId, inbox.searching].join()
     onPlaceChanged: unarchived = -1
-    // The thread that Undo of Send and archive, a delete or a move brings back: its row opens when it is in the list
+    // The thread that Undo of an archive, a delete or a move brings back: its row opens when it is in the list
     // again (not pendingThread: the row's insert moves the cursor, which clears that).
     property real unarchived: -1
     Connections {
@@ -2273,7 +2275,8 @@ AppFrame {
         grouped: !root.draftsView && !root.outboxView && listOptions.group !== "none"
         groups: JSON.parse(inbox.groupsJson || "[]")
         // A filter that matches nothing shows only its end line, never the mailbox's empty state.
-        emptyState: root.outboxView || (listOptions.filtering && !root.draftsView) ? null : inbox.searching ? (inbox.queryError || inbox.folderLoading || root.searchState.busy
+        // While the rows on screen leave and older ones take their place, the mailbox is not empty.
+        emptyState: root.outboxView || (!root.draftsView && (listOptions.filtering || inbox.threadCount > 0)) ? null : inbox.searching ? (inbox.queryError || inbox.folderLoading || root.searchState.busy
             || (root.searchState.eligible && !root.searchState.started && !root.searchState.settled) ? null : noMatches) : root.problem !== null || inbox.folderError ? noMailYet
             : mailboxEmpty
         loading: root.firstLoad

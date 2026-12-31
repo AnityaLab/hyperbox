@@ -1038,6 +1038,9 @@ impl Engine {
     pub async fn change(&self, changes: Vec<Change>) -> Result<Vec<Result<Vec<Moved>>>> {
         /// A read of a Thread loads its text too, and the engine does nothing else during it.
         const SLICE: usize = 200;
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
         let ends = |c: &Change| match c {
             Change::Archive(thread) | Change::Trash(thread) => Some(*thread),
             _ => None,

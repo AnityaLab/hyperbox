@@ -137,7 +137,7 @@ pub enum Change {
         from: Option<FolderId>,
     },
     /// Undoes an archive or a move: each Message leaves what it got and gets back what it left.
-    /// `to` is the Folder that the change put them in, if any.
+    /// `to` is the Folder that the person moved them to.
     Back {
         to: Option<FolderId>,
         messages: Vec<Moved>,
@@ -428,8 +428,8 @@ fn move_thread(t: &ThreadFacts, to: FolderId, from: Option<FolderId>) -> Result<
     Ok(t.plan(steps))
 }
 
-/// [`Change::Back`]. A Message that left `to` since, or was deleted, stays where it is, and one
-/// that is gone is left out; when all are gone it is `NotFound`.
+/// [`Change::Back`]. A Message that left `to` since, or what it got, or was deleted, stays where it
+/// is, and one that is gone is left out; when all are gone it is `NotFound`.
 fn move_back(
     store: &dyn Store,
     mailboxes: &mut Mailboxes,
@@ -442,14 +442,15 @@ fn move_back(
     };
     let mailbox = mailboxes.get(store, first.account)?;
     let all = &mailbox.folders;
-    let stayed = |m: &MessageMeta| {
+    let stayed = |m: &MessageMeta, got: &[FolderId]| {
         let mut others = all
             .iter()
             .filter(|f| Some(f.id) != to && m.folders.contains(&f.id));
-        to.is_none_or(|to| m.folders.contains(&to)) && !others.any(holds_deleted)
+        let mut there = to.iter().chain(got);
+        there.all(|f| m.folders.contains(f)) && !others.any(holds_deleted)
     };
     let mut steps = Vec::new();
-    for (meta, moved) in found.iter().filter(|(m, _)| stayed(m)) {
+    for (meta, moved) in found.iter().filter(|(m, back)| stayed(m, &back.got)) {
         let pick = |ids: &[FolderId], inside: bool| {
             let mine = all.iter().filter(|f| ids.contains(&f.id));
             mine.filter(|f| meta.folders.contains(&f.id) == inside)
@@ -563,11 +564,7 @@ fn restore(
             add: add.iter().map(|f| f.remote_id.clone()).collect(),
             remove: trash.iter().map(|f| f.remote_id.clone()).collect(),
         };
-        steps.push(Step::new(
-            meta,
-            back.iter().map(|f| f.id).collect(),
-            action,
-        ));
+        steps.push(Step::new(meta, back.iter().map(|f| f.id).collect(), action));
     }
     Ok(Plan {
         account: first.account,
@@ -751,10 +748,7 @@ impl ThreadFacts {
     }
 
     fn role(&self, role: FolderRole) -> Option<&Folder> {
-        self.mailbox
-            .folders
-            .iter()
-            .find(|f| f.role == Some(role))
+        self.mailbox.folders.iter().find(|f| f.role == Some(role))
     }
 
     fn folder(&self, id: FolderId) -> Result<&Folder> {

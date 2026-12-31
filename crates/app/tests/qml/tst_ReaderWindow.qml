@@ -183,7 +183,7 @@ Item {
                   check(shell.toast.message === "Moved 1 thread to Trash" && shell.toast.action === "Undo", "the main window offers Undo of the delete")
                   shell.toast.actionClicked()
               } },
-            { what: "Undo brings the deleted thread back", until: () => shell.threads.rowOf(test.open) >= 0, then: () => shell.threads.trash(test.open) },
+            { what: "Undo brings the deleted thread back", until: () => shell.threads.rowOf(test.open) >= 0, then: () => shell.threads.trashThreads(JSON.stringify([test.open])) },
             { what: "the thread is in the Trash", until: () => shell.threads.rowOf(test.open) < 0, then: () => shell.go(-1, "trash", "") },
             { what: "the Trash lists it", until: () => shell.mailbox === "trash" && shell.threads.rowOf(test.open) >= 0, then: () => shell.openThreadWindow(test.open) },
             { what: "a thread of the Trash in a window", until: () => ready(test.windows[0]) && button(test.windows[0].pane, "Delete forever"),

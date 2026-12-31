@@ -91,6 +91,23 @@ pub fn google_imap_account() -> Account {
     }
 }
 
+/// An Outlook Account: each Message is in one Folder.
+pub fn outlook_account() -> Account {
+    let mut account = imap_account();
+    account.mail.backend = MailBackend::Graph;
+    account
+}
+
+/// A Fastmail Account: a Message can be in many Folders.
+pub fn fastmail_account() -> Account {
+    let mut account = imap_account();
+    account.mail.backend = MailBackend::Jmap {
+        session: "https://jmap.example.com/session".into(),
+    };
+    account.semantics.many_folders = true;
+    account
+}
+
 /// The Session of a fake that reads and sends, with `calendar`.
 pub fn with_calendar(fake: Arc<Fake>, calendar: Option<Arc<dyn CalendarSource>>) -> Session {
     Session {
