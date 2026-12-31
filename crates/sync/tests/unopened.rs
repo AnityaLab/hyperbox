@@ -1,7 +1,6 @@
 //! A folder that the server lists and that does not open (contract v21): the other folders sync,
 //! and the mail stored for the closed folder stays until the server can be read there again.
 
-use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyperbox_conformance::engine::*;
@@ -9,8 +8,8 @@ use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{
-    Account, AccountId, CredentialRef, FlagChanges, Flags, FolderId, FolderRole, GrantId,
-    MailBackend, ProfileId, ServiceConfig, SubmitBackend, Timestamp,
+    Account, CredentialRef, FlagChanges, Flags, FolderRole, GrantId, MailBackend, ProfileId,
+    ServiceConfig, SubmitBackend, Timestamp,
 };
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::{Change, Changes, RemoteFolder, RemoteMessage, SyncCursor};
@@ -77,29 +76,6 @@ async fn synced(account: Account, folders: Vec<RemoteFolder>, mail: Vec<Change>)
 async fn sync_now(t: &Setup) {
     t.engine.wake(t.account);
     run_for(1).await;
-}
-
-/// Every stored Message with its folders.
-async fn stored(engine: &Engine, account: AccountId) -> Vec<String> {
-    engine
-        .read(move |s| {
-            let names: HashMap<FolderId, String> = s
-                .folders(account)?
-                .into_iter()
-                .map(|f| (f.id, f.remote_id))
-                .collect();
-            let mut rows = Vec::new();
-            for id in s.remote_ids(account)? {
-                let (_, folders) = s.message_state(account, &id)?.unwrap();
-                let mut on: Vec<&str> = folders.iter().map(|f| names[f].as_str()).collect();
-                on.sort();
-                rows.push(format!("{id}: {}", on.join(", ")));
-            }
-            rows.sort();
-            Ok(rows)
-        })
-        .await
-        .unwrap()
 }
 
 #[tokio::test(start_paused = true)]

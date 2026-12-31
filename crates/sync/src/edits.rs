@@ -2,18 +2,14 @@
 //! first, then commit its remote job only after the projection is durable. On rejection,
 //! reconstruct that projection from the last known server values and the surviving jobs.
 
-use std::collections::HashMap;
-
-use hyperbox_core::contract::model::{
-    AccountId, Flags, FolderId, FolderRole, MailBackend, MessageMeta,
-};
+use hyperbox_core::contract::model::{AccountId, Flags, FolderId, MailBackend, MessageMeta};
 use hyperbox_core::contract::source::Action;
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::delta;
+use crate::delta::{self, Places};
 use crate::jobs::{self, Job, Queued, Target};
 use crate::queue::{Db, Queue, json, parse};
 
@@ -52,6 +48,8 @@ pub enum AfterMove {
         header: Option<String>,
         folder: Option<String>,
     },
+    /// The server has no such Message any more (a permanent delete).
+    Gone,
 }
 
 pub enum Resolution {
@@ -75,7 +73,7 @@ impl Projection {
                 }
                 Ok(())
             }
-            Self::Moved(AfterMove::Hold { .. }) => Ok(()),
+            Self::Moved(AfterMove::Hold { .. } | AfterMove::Gone) => Ok(()),
         }
     }
 }
@@ -326,6 +324,10 @@ impl Queue {
             Action::SetFlags { remote_id, .. }
             | Action::Move { remote_id, .. }
             | Action::Trash { remote_id } => remote_id,
+            Action::Delete { remote_id } => {
+                let (ask, _) = self.settle_delete(store, account, job, remote_id, resolution)?;
+                return Ok(ask);
+            }
         };
         let tx = self.conn.transaction().db()?;
         tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
@@ -352,17 +354,10 @@ impl Queue {
             _ => match &folders {
                 None => None,
                 Some(v) => {
-                    let list = store.folders(account)?;
-                    let trash = list
-                        .iter()
-                        .find(|f| f.role == Some(FolderRole::Trash))
-                        .map(|f| f.id);
-                    let ids: HashMap<_, _> =
-                        list.into_iter().map(|f| (f.remote_id, f.id)).collect();
-                    let mut base: Vec<FolderId> = parse(v)?;
-                    base.retain(|id| ids.values().any(|known| known == id));
+                    let places = Places::new(&store.folders(account)?);
+                    let base = places.known(parse(v)?);
                     Some(Projection::Folders(delta::folders_after(
-                        base, &others, &ids, trash,
+                        base, &others, &places,
                     )))
                 }
             },
@@ -455,15 +450,10 @@ impl Queue {
                         .map(parse)
                         .transpose()?
                         .unwrap_or(folders);
-                    let list = store.folders(account)?;
-                    let trash = list
-                        .iter()
-                        .find(|f| f.role == Some(FolderRole::Trash))
-                        .map(|f| f.id);
-                    let ids = list.into_iter().map(|f| (f.remote_id, f.id)).collect();
+                    let places = Places::new(&store.folders(account)?);
                     *target = Some((
                         delta::flags_after(base_flags, &pending),
-                        delta::folders_after(base_folders, &pending, &ids, trash),
+                        delta::folders_after(base_folders, &pending, &places),
                     ));
                 }
             }
@@ -486,7 +476,7 @@ impl Queue {
 
 /// Whether a delete can leave copies of a Message in other Folders. Over IMAP without labels each
 /// Folder has its own copy, and the ones that are not the person's own stay.
-fn keeps_copies(store: &dyn Store, account: AccountId) -> Result<bool> {
+pub(crate) fn keeps_copies(store: &dyn Store, account: AccountId) -> Result<bool> {
     let record = crate::local::account(store, account)?;
     Ok(!record.semantics.no_folder && matches!(record.mail.backend, MailBackend::Imap(_)))
 }

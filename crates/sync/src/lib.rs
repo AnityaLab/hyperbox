@@ -34,6 +34,7 @@ pub mod calendar;
 mod clock;
 mod codes;
 mod db;
+mod deletes;
 mod delta;
 mod draft_mirror;
 mod drafts;
@@ -319,6 +320,12 @@ pub enum Event {
     /// on the same Message retries it). Every drop and failure sends this event; none is only
     /// logged.
     ActionFailed {
+        account: AccountId,
+        error: Error,
+    },
+    /// The server did not delete Messages for good ([`Engine::delete_forever`]): they are back.
+    /// One event for all the ones that were sent together, with the first error.
+    DeleteRefused {
         account: AccountId,
         error: Error,
     },
@@ -628,6 +635,7 @@ impl Engine {
             sync_works: std::sync::atomic::AtomicBool::new(true),
             jobs_wait_for_sync: Default::default(),
             jobs_wait_for_keyring: Default::default(),
+            refused: Default::default(),
             unopened: Default::default(),
         });
         let running = Arc::clone(&worker);
@@ -1050,6 +1058,26 @@ impl Engine {
     pub async fn trash(&self, thread: ThreadId) -> Result<()> {
         self.dismiss_reminder(thread).await?;
         self.local(move |s| local::trash(s, thread)).await
+    }
+
+    /// Deletes these Messages for good, with no Undo: the ones that are in the trash or Spam now.
+    /// Returns how many. When it stops part-way with an error, the Messages before are deleted.
+    ///
+    /// Each one leaves the server only while it is still in the trash or Spam there. The ones
+    /// that the server does not delete come back, with one [`Event::DeleteRefused`] for all.
+    pub async fn delete_forever(&self, messages: Vec<MessageId>) -> Result<usize> {
+        let deleted = self
+            .inner
+            .db
+            .call(move |s| {
+                let db::State { store, queue } = s;
+                queue.delete_forever(store.as_mut(), &messages)
+            })
+            .await?;
+        for account in deleted.accounts {
+            self.changed(account);
+        }
+        deleted.error.map_or(Ok(deleted.count), Err)
     }
 
     /// Moves one server draft to the trash, and not the Thread it answers. Gives the Folders it

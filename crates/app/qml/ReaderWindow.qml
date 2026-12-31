@@ -265,6 +265,7 @@ Window {
                     readonly property bool searching: win.searching
                     function archive(id) { win.shell.threads.archive(id) }
                     function trash(id) { win.shell.threads.trash(id) }
+                    function deleteForever(threads) { win.shell.threads.deleteForever(threads) }
                     function moveThreads(moves, name) { win.shell.threads.moveThreads(moves, name) }
                 }
                 readonly property QtObject compose: QtObject {
@@ -281,6 +282,7 @@ Window {
                 function searchSender(address) { win.shell.senderSearchRequested(address) }
                 function offerUnarchive(ids) { win.shell.offerUnarchive(ids) }
                 function offerUndoTrash(ids) { win.shell.offerUndoTrash(ids) }
+                function showDeletedForever(ids) { win.shell.showDeletedForever(ids) }
                 function refuse(entry) { root.notify(entry.reason) }
                 function openShortcutSheet(via) {
                     win.shell.windowRequested()

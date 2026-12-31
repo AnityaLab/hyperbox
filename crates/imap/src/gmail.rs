@@ -2,10 +2,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 use hyperbox_core::contract::model::FolderRole;
-use hyperbox_core::contract::source::{Change, RemoteFolder};
+use hyperbox_core::contract::source::{Applied, Change, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 
 use crate::cursor::State;
+use crate::delete;
 use crate::session::{Budget, Command, Fetched, Session};
 use crate::uidset::UidSet;
 
@@ -188,6 +189,49 @@ async fn find(
     }
 }
 
+/// Whether every message of the account is in one of the mailboxes that opened.
+fn shows_all_mail(folders: &[RemoteFolder], unopened: &[String]) -> bool {
+    [FolderRole::All, FolderRole::Spam, FolderRole::Trash]
+        .iter()
+        .all(|role| {
+            folders
+                .iter()
+                .any(|f| f.role == Some(*role) && !unopened.contains(&f.remote_id))
+        })
+}
+
+/// Removes the message from `bins`, the Trash and Spam of the account.
+pub(crate) async fn delete_forever(
+    session: &mut Session,
+    id: u64,
+    bins: &[&str],
+) -> Result<Applied> {
+    let mut deleted = false;
+    for bin in bins {
+        if session.try_select(bin).await?.is_none() {
+            // `locate` says below whether the message can be in this one.
+            continue;
+        }
+        let uids = session
+            .uid_search(Command::search().raw(format!("X-GM-MSGID {id}")))
+            .await?;
+        if !uids.is_empty() {
+            delete::remove(session, &uids.into_iter().collect()).await?;
+            deleted = true;
+        }
+    }
+    if deleted {
+        return Ok(Applied::Gone);
+    }
+    match locate(session, id, false).await? {
+        Some((path, _)) if bins.contains(&path.as_str()) => {
+            Err(delete::retry("Gmail did not open Trash or Spam"))
+        }
+        None if shows_all_mail(session.gmail_folders().await?, &[]) => Ok(Applied::Gone),
+        _ => Ok(Applied::Unchanged),
+    }
+}
+
 /// Reconcile a vanished mailbox UID or a rejected action against the current server labels.
 /// `state` is the one of the sync, and it learns where the message is now. A rejected action has
 /// none: a message that can be in a mailbox that did not open gives no change then, and the next
@@ -202,15 +246,7 @@ pub(crate) async fn recheck(
     let Some((path, uidvalidity, uid)) = found else {
         // A Gmail user can hide All Mail, Spam or Trash from IMAP, and one of them can
         // refuse to open. A message leaving the last visible folder can still exist there.
-        let folders = session.gmail_folders().await?;
-        let complete = [FolderRole::All, FolderRole::Spam, FolderRole::Trash]
-            .iter()
-            .all(|role| {
-                folders
-                    .iter()
-                    .any(|f| f.role == Some(*role) && !unopened.contains(&f.remote_id))
-            });
-        if complete {
+        if shows_all_mail(session.gmail_folders().await?, &unopened) {
             return Ok(vec![Change::Deleted { remote_id: remote }]);
         }
         let folders = match state {

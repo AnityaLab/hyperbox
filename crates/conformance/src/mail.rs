@@ -54,6 +54,9 @@ pub struct Script {
     /// changes it.
     pub server: BTreeMap<String, Remote>,
     pub ids: Ids,
+    /// The server has labels (Gmail): a delete takes the whole Message, with its other labels.
+    /// Else (IMAP, JMAP) a copy in another Folder stays.
+    pub labels: bool,
     /// `connect` says the server can only diff (`DeltaKind::FullDiff`); else it has a history.
     pub full_diff: bool,
     /// Moves that gave a Message a new id: (old, new).
@@ -251,6 +254,17 @@ impl Fake {
         self.script().server.get(remote_id).cloned()
     }
 
+    /// Every Message on the server with its Folders: `"m1: INBOX, Travel"`.
+    pub fn listing(&self) -> Vec<String> {
+        let server = &self.script().server;
+        let mut rows: Vec<String> = server
+            .iter()
+            .map(|(id, m)| row(id, m.folders.iter().map(String::as_str)))
+            .collect();
+        rows.sort();
+        rows
+    }
+
     /// A sync answer that reports the renames so far: the old id deleted, the new one new.
     pub fn rename_page(&self, cursor: &str) {
         let changes = self.script().rename_changes();
@@ -312,9 +326,7 @@ impl Script {
         std::mem::take(&mut self.renames)
             .into_iter()
             .flat_map(|(old, new)| {
-                let m = self.server[&new].clone();
-                [
-                    Change::Deleted { remote_id: old },
+                let moved = self.server.get(&new).cloned().map(|m| {
                     Change::New(RemoteMessage {
                         remote_id: new,
                         provider_thread: m.thread,
@@ -322,9 +334,11 @@ impl Script {
                         flags: m.flags,
                         received: None,
                         raw: m.raw,
-                    }),
-                ]
+                    })
+                });
+                [Some(Change::Deleted { remote_id: old }), moved]
             })
+            .flatten()
             .collect()
     }
 
@@ -334,6 +348,7 @@ impl Script {
             Action::SetFlags { remote_id, .. }
             | Action::Move { remote_id, .. }
             | Action::Trash { remote_id } => remote_id.clone(),
+            Action::Delete { remote_id } => return Ok(self.delete(remote_id)),
         };
         let mailbox_uids = matches!(self.ids, Ids::Copyuid | Ids::Unknown);
         let mut m = match self.server.remove(&id) {
@@ -370,6 +385,7 @@ impl Script {
                     .find(|f| f.role == Some(FolderRole::Trash));
                 m.folders = trash.map(|f| f.remote_id.clone()).into_iter().collect();
             }
+            Action::Delete { .. } => unreachable!("answered above"),
         }
         let renamed = !matches!(action, Action::SetFlags { .. })
             && matches!(self.ids, Ids::Copyuid | Ids::Unknown);
@@ -389,6 +405,32 @@ impl Script {
             Ids::Copyuid => Applied::Renamed(new_id),
             Ids::Silent | Ids::Unknown => Applied::Unknown,
         })
+    }
+
+    /// `Action::Delete`: only what is in the trash or in Spam now.
+    fn delete(&mut self, id: &str) -> Applied {
+        let bin = |f: &String| {
+            self.folders.iter().any(|known| {
+                known.remote_id == *f
+                    && matches!(known.role, Some(FolderRole::Trash | FolderRole::Spam))
+            })
+        };
+        let Some(mut m) = self.server.get(id).cloned() else {
+            return match self.ids {
+                Ids::Copyuid | Ids::Unknown => Applied::Unknown,
+                Ids::Stable | Ids::Silent => Applied::Gone,
+            };
+        };
+        if !m.folders.iter().any(bin) {
+            return Applied::Unchanged;
+        }
+        m.folders.retain(|f| !bin(f));
+        if self.labels || m.folders.is_empty() {
+            self.server.remove(id);
+            return Applied::Gone;
+        }
+        self.server.insert(id.to_string(), m);
+        Applied::Unchanged
     }
 }
 
@@ -700,7 +742,8 @@ impl MailSource for Fake {
             let remote_id = match action {
                 Action::SetFlags { remote_id, .. }
                 | Action::Move { remote_id, .. }
-                | Action::Trash { remote_id } => remote_id,
+                | Action::Trash { remote_id }
+                | Action::Delete { remote_id } => remote_id,
             };
             if let Some(error) = s.apply_errors.get(remote_id) {
                 return Err(error.clone());
@@ -785,6 +828,13 @@ impl MailSubmission for Fake {
             answer
         })
     }
+}
+
+/// One line of a listing: the Message and its Folders in order.
+pub(crate) fn row<'a>(remote_id: &str, folders: impl Iterator<Item = &'a str>) -> String {
+    let mut on: Vec<&str> = folders.collect();
+    on.sort();
+    format!("{remote_id}: {}", on.join(", "))
 }
 
 pub fn folder(remote_id: &str, name: &str, role: Option<FolderRole>) -> RemoteFolder {

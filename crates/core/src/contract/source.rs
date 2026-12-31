@@ -220,10 +220,13 @@ pub enum Action {
     },
     /// To the trash; the server decides when it is gone.
     Trash { remote_id: String },
+    /// Gone for good, with no Undo (contract v23). Only while the Message is in the trash or in
+    /// Spam on the server: the source looks just before it deletes.
+    Delete { remote_id: String },
 }
 
-/// The Message's id after an [`Action`] (contract v13, docs/adr/0016 D3). It replaces the
-/// `Option<String>` of [`MailSource::apply`], where `None` meant two things.
+/// The Message's id after an [`Action`] (contract v13, docs/adr/0016 D3; `Gone`: contract v23).
+/// It replaces the `Option<String>` of [`MailSource::apply`], where `None` meant two things.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Applied {
     /// The id did not change.
@@ -233,6 +236,9 @@ pub enum Applied {
     /// The backend cannot name the new id, or the server had already moved the Message; the
     /// engine holds the header until the next sync matches it again by Message-ID.
     Unknown,
+    /// The server has no Message with this id any more: an [`Action::Delete`] deleted it, or it
+    /// was gone before. A copy in another mailbox has an id of its own, and a sync brings it.
+    Gone,
 }
 
 /// Logical Gmail Archive. The API has no label for mail outside the five standard mailboxes.
@@ -515,6 +521,12 @@ pub trait MailSource: Send + Sync {
     /// without COPYUID) or the server had already moved the Message (a move or trash of a
     /// mailbox UID that is gone): the engine holds the Message's later actions, with its
     /// Message-ID header, until a sync finds it again.
+    ///
+    /// An [`Action::Delete`] never deletes a Message that left the trash and Spam. A copy in
+    /// another folder stays; only where folders are labels (Gmail) the whole Message goes. Its
+    /// answer is [`Applied::Gone`], or [`Applied::Unchanged`] when the Message goes on with this
+    /// id outside the trash and Spam, or [`Applied::Unknown`] when a mailbox UID does not name a
+    /// Message in the trash or in Spam any more; never `Renamed`.
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>>;
 
     /// Stores `raw` in the Folder `folder` (a `RemoteFolder::remote_id`) with `flags`: the Sent

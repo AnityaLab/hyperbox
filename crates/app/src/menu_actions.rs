@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use hyperbox_core::archive;
 use hyperbox_core::contract::model::{
     Account, ArchiveMode, Folder, FolderId, FolderRole, MailBackend, MessageBody, MessageId,
-    MessageMeta, ThreadId,
+    MessageMeta, ProfileId, ThreadId,
 };
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
@@ -42,6 +42,54 @@ fn destination(folder: &Folder, account: &Account) -> Option<(usize, &'static st
         }
         None => Some((DESTINATIONS.len(), "")),
     }
+}
+
+/// What "Delete forever" can take: each Folder with the role Trash or Spam that holds Messages of
+/// the thread, with these Messages, and `others` when mail of the thread stays. Then whether no
+/// Message is in any other Folder. With `labels` a Message is one thing with many labels, and it
+/// goes whole; else its copy in another Folder stays.
+fn bins(
+    messages: &[(MessageMeta, MessageBody)],
+    folders: &[Folder],
+    labels: bool,
+) -> (Vec<Value>, bool) {
+    let bins: Vec<_> = folders
+        .iter()
+        .filter_map(|f| match f.role {
+            Some(FolderRole::Trash) => Some((f.id, "trash")),
+            Some(FolderRole::Spam) => Some((f.id, "spam")),
+            _ => None,
+        })
+        .collect();
+    let held = bins
+        .iter()
+        .filter_map(|&(id, role)| {
+            let inside = messages.iter().filter(|(m, _)| m.folders.contains(&id));
+            let inside: Vec<_> = inside.map(|(m, _)| m.id).collect();
+            let stays = |m: &MessageMeta| match labels {
+                true => !m.folders.contains(&id),
+                false => m.folders != [id],
+            };
+            let others = messages.iter().any(|(m, _)| stays(m));
+            (!inside.is_empty())
+                .then(|| json!({ "id": id, "role": role, "messages": inside, "others": others }))
+        })
+        .collect();
+    let only = messages.iter().all(|(m, _)| {
+        let mut own = m.folders.iter();
+        !m.folders.is_empty() && own.all(|f| bins.iter().any(|(id, _)| id == f))
+    });
+    (held, only)
+}
+
+/// Who holds the Account's mail, for people: the provider, or the Account's name when Hyperbox
+/// does not know the server.
+fn provider(account: &Account) -> &str {
+    let name = match account.profile {
+        ProfileId::Microsoft => hyperbox_backends::microsoft_profile(&account.address).name,
+        _ => hyperbox_providers::of_account(account).name,
+    };
+    if name.is_empty() { &account.name } else { name }
 }
 
 pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<Value> {
@@ -87,6 +135,7 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
             })
         })
         .collect();
+    let (bins, only_in_bins) = bins(&messages, &folders, account.semantics.no_folder);
     let own = compose::sender::own_addresses(accounts);
     let own: Vec<_> = own.iter().map(String::as_str).collect();
     let sender = messages
@@ -104,6 +153,7 @@ pub fn context(store: &dyn Store, id: ThreadId, accounts: &[Account]) -> Result<
     let archive_id = mailbox::archive_folder(account, &folders).map_or(-1, |f| f.id.0);
     Ok(json!({
         "accountId": account.id, "accountName": account.name, "accountTone": account.tone,
+        "accountAddress": account.address, "provider": provider(account), "bins": bins, "onlyInBins": only_in_bins,
         "newest": latest.id, "subject": latest.subject,
         "fromName": sender.map(view::display_name).unwrap_or_default(),
         "fromAddress": sender.map_or("", |a| a.email.as_str()), "canReplyAll": compose::can_reply_all(latest, &own),
@@ -134,7 +184,7 @@ pub fn unread_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperbox_core::contract::model::AccountId;
+    use hyperbox_core::contract::model::{AccountId, MailBackend, MailSemantics};
     use hyperbox_core::contract::source::{FolderRights, RemoteFolder};
     use hyperbox_store::SqliteStore;
 
@@ -217,6 +267,121 @@ mod tests {
             let menu = context(&store, thread, std::slice::from_ref(&account)).unwrap();
             assert_eq!(menu["canDelete"], expected, "{folders:?}");
         }
+    }
+
+    #[test]
+    fn a_thread_names_its_messages_in_trash_and_in_spam_for_the_permanent_delete() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        account.id = store.add_account(&account).unwrap();
+        let remote = |id: &str, role| RemoteFolder::new(id, id, role);
+        let folders = [
+            remote("INBOX", Some(FolderRole::Inbox)),
+            remote("Trash", Some(FolderRole::Trash)),
+            remote("Spam", Some(FolderRole::Spam)),
+            remote("Shared", None),
+        ];
+        let folders = store.set_folders(account.id, &folders).unwrap();
+        let id = |name: &str| folders.iter().find(|f| f.name == name).unwrap().id;
+        let (inbox, trash, spam, shared) = (id("INBOX"), id("Trash"), id("Spam"), id("Shared"));
+        let (mut meta, body) = hyperbox_mime::parse(
+            b"From: a@example.com\r\nTo: me@example.com\r\nSubject: Plans\r\n\r\nMail",
+            account.id,
+            "a",
+            Some(1),
+        )
+        .unwrap();
+        // The Folders of each message; for each bin the messages (by place) and `others`; and
+        // whether the thread has no other mail.
+        type Bins = Vec<(FolderId, Vec<usize>, bool)>;
+        let cases: Vec<(Vec<Vec<FolderId>>, Bins, bool)> = vec![
+            (vec![vec![inbox]], vec![], false),
+            (vec![vec![trash]], vec![(trash, vec![0], false)], true),
+            (
+                vec![vec![trash], vec![inbox], vec![trash]],
+                vec![(trash, vec![0, 2], true)],
+                false,
+            ),
+            (
+                vec![vec![trash], vec![spam]],
+                vec![(trash, vec![0], true), (spam, vec![1], true)],
+                true,
+            ),
+            (
+                vec![vec![trash, shared]],
+                vec![(trash, vec![0], true)],
+                false,
+            ),
+            // Archived in Gmail: in no Folder, and still there.
+            (vec![vec![spam], vec![]], vec![(spam, vec![0], true)], false),
+        ];
+        let with_folders = Account {
+            // As on Fastmail: a Message in several folders, which stays in the others.
+            semantics: MailSemantics {
+                many_folders: true,
+                ..MailSemantics::folders()
+            },
+            ..account.clone()
+        };
+        account.semantics = MailSemantics::gmail();
+        // Its other labels go with the Message.
+        let labelled = (
+            vec![vec![trash, shared]],
+            vec![(trash, vec![0], false)],
+            false,
+        );
+        let one_stays = (
+            vec![vec![trash, shared], vec![shared]],
+            vec![(trash, vec![0], true)],
+            false,
+        );
+        let cases = cases.into_iter().map(|case| (&with_folders, case));
+        let cases = cases.chain([(&account, labelled), (&account, one_stays)]);
+        for (n, (account, (places, expected, only))) in cases.enumerate() {
+            meta.provider_thread = Some(format!("thread{n}"));
+            let mut ids = Vec::new();
+            for (i, folders) in places.iter().enumerate() {
+                meta.remote_id = format!("{n}-{i}");
+                meta.message_id = Some(format!("{n}-{i}@example.com"));
+                meta.folders = folders.clone();
+                ids.push(store.upsert_message(&meta, &body).unwrap());
+            }
+            let (thread, _, _) = store.message(ids[0]).unwrap();
+            assert_eq!(store.thread(thread).unwrap().len(), places.len());
+            let menu = context(&store, thread, std::slice::from_ref(account)).unwrap();
+            let bins: Bins = menu["bins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|bin| {
+                    let messages = bin["messages"].as_array().unwrap().iter();
+                    let place = |m: &Value| ids.iter().position(|id| Some(id.0) == m.as_i64());
+                    let mut places: Vec<_> = messages.map(|m| place(m).unwrap()).collect();
+                    places.sort();
+                    let id = FolderId(bin["id"].as_i64().unwrap());
+                    let role = if id == trash { "trash" } else { "spam" };
+                    assert_eq!(bin["role"], role);
+                    (id, places, bin["others"].as_bool().unwrap())
+                })
+                .collect();
+            assert_eq!(bins, expected, "{places:?}");
+            assert_eq!(menu["onlyInBins"], only, "{places:?}");
+            assert_eq!(menu["provider"], "Gmail");
+        }
+    }
+
+    #[test]
+    fn mail_on_a_server_that_hyperbox_does_not_know_is_with_the_account() {
+        let mut account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        account.profile = ProfileId::Generic;
+        let MailBackend::Imap(server) = &mut account.mail.backend else {
+            panic!("a new Gmail account uses IMAP");
+        };
+        server.host = "mail.example.com".into();
+        assert_eq!(provider(&account), "Work");
+        account.profile = ProfileId::Microsoft;
+        account.address = "me@outlook.com".into();
+        assert_eq!(provider(&account), "Outlook");
     }
 
     #[test]

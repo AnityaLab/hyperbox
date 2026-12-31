@@ -118,6 +118,16 @@ pub fn folders(label_ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Only such a Message may be deleted for good.
+pub fn in_trash_or_spam(label_ids: &[String]) -> bool {
+    label_ids.iter().any(|id| {
+        matches!(
+            system_folder(id),
+            Some((FolderRole::Trash | FolderRole::Spam, _))
+        )
+    })
+}
+
 pub fn flags(label_ids: &[String]) -> Flags {
     let has = |label: &str| label_ids.iter().any(|id| id == label);
     Flags {

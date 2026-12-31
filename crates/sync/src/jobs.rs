@@ -5,7 +5,9 @@
 //! - flags + flags: one flag change (the later one wins per flag);
 //! - move + move: the net move (nothing, when it cancels out);
 //! - move + trash: only the trash (flag jobs stay in front);
-//! - flags after a move or trash: done before them, while the old `remote_id` is still good.
+//! - flags after a move or trash: done before them, while the old `remote_id` is still good;
+//! - a permanent delete merges with nothing: it waits for the jobs in front of it, and no later
+//!   job goes ahead of it.
 //!
 //! An IMAP move can give the Message a new `remote_id`. When the source says which, the later
 //! jobs take it ([`Queue::rename`]). When it cannot (no COPYUID), they are held
@@ -144,25 +146,28 @@ impl Queue {
     /// The Account's jobs that are `sending` while its loop sends none, and that no server is known
     /// to have taken: what became of the last try could not be saved. Such a try counts as a server
     /// error, so the job waits, and it is `failed` in the end. Returns the jobs that are `failed`
-    /// now.
+    /// now, without the permanent deletes ([`Self::stuck_deletes`]).
     pub(crate) fn count_cut_jobs(
         &mut self,
         account: AccountId,
         now_ms: i64,
         error: &Error,
     ) -> Result<usize> {
-        let mut cut: Vec<i64> = self
+        let mut cut: Vec<(i64, bool)> = self
             .conn
-            .prepare_cached("SELECT id FROM actions WHERE account = ? AND state = 'sending'")
+            .prepare_cached(&format!(
+                "SELECT id, {} FROM actions WHERE account = ? AND state = 'sending'",
+                crate::deletes::JOBS
+            ))
             .db()?
-            .query_map([account.0], |r| r.get(0))
+            .query_map([account.0], |r| Ok((r.get(0)?, r.get(1)?)))
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()?;
-        cut.retain(|id| !self.taken.contains_key(id));
+        cut.retain(|(id, _)| !self.taken.contains_key(id));
         let mut failed = 0;
-        for id in cut {
-            failed += usize::from(self.count_failure(id, now_ms, error)?);
+        for (id, delete) in cut {
+            failed += usize::from(self.count_failure(id, now_ms, error)? && !delete);
         }
         Ok(failed)
     }
@@ -302,6 +307,39 @@ impl Queue {
             .collect()
     }
 
+    /// The Account's permanent deletes that are `failed`, or that wait behind a `failed` job of
+    /// their Message, with the error of that job: none of them goes out on its own any more.
+    pub(crate) fn stuck_deletes(&self, account: AccountId) -> Result<Vec<(Queued, Error)>> {
+        type Row = (i64, String, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Row> = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT d.id, d.job, d.header, f.error_kind, f.error FROM actions f
+                 JOIN actions d ON d.account = f.account AND d.remote_id = f.remote_id
+                     AND d.id >= f.id AND d.{}
+                 WHERE f.account = ? AND f.state = 'failed' GROUP BY d.id ORDER BY d.id",
+                crate::deletes::JOBS
+            ))
+            .db()?
+            .query_map([account.0], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()?;
+        rows.into_iter()
+            .map(|(id, job, header, kind, text)| {
+                let job = Queued {
+                    id,
+                    job: parse(&job)?,
+                    raw: Vec::new(),
+                    header,
+                };
+                Ok((job, restored(kind.as_deref(), text.unwrap_or_default())))
+            })
+            .collect()
+    }
+
     /// The person retries a `failed` job: it goes once more at once, and a server error makes
     /// it `failed` again. Returns its Account; `NotFound` when it is not `failed`.
     pub fn retry_failed(&self, id: i64) -> Result<AccountId> {
@@ -371,11 +409,14 @@ impl Queue {
             .db()?;
         }
         crate::edits::rename_base(&tx, account, old, new)?;
+        let deletes = crate::deletes::rename(&tx, account, old, new)?;
         crate::edits::prune(&tx, account, new)?;
         keep_in_full_sync(&tx, account, new)?;
         tx.execute("DELETE FROM action_edits WHERE id = 1", [])
             .db()?;
-        tx.commit().db()
+        tx.commit().db()?;
+        self.deletes_pending |= deletes;
+        Ok(())
     }
 
     /// A move or trash kept the Message's `remote_id` (`Applied::Unchanged`). A full sync in
@@ -397,27 +438,12 @@ impl Queue {
         folder: Option<String>,
     ) -> Result<()> {
         let tx = self.conn.transaction().db()?;
-        tx.execute(
-            "UPDATE actions SET state = 'held', header = coalesce(?, header)
-             WHERE account = ? AND remote_id = ? AND state = 'queued'",
-            params![header, account.0, remote_id],
-        )
-        .db()?;
-        let marker = Target {
-            remote_id: remote_id.into(),
-            header: header.map(str::to_string),
-        };
-        insert(
-            &tx,
-            account,
-            Some(&marker),
-            &Job::Moved { folder },
-            &[],
-            "held",
-        )?;
+        hold_jobs(&tx, account, remote_id, header, folder)?;
         tx.execute("DELETE FROM action_edits WHERE id = 1", [])
             .db()?;
-        tx.commit().db()
+        tx.commit().db()?;
+        self.deletes_pending = true;
+        Ok(())
     }
 
     /// The Account's holds. A sync run reads them when it starts and decides only these: a
@@ -473,8 +499,10 @@ impl Queue {
             }
         }
         crate::edits::rename_base(&tx, account, &marker.remote_id, new)?;
+        let deletes = crate::deletes::rename(&tx, account, &marker.remote_id, new)?;
         crate::edits::prune(&tx, account, new)?;
         tx.commit().db()?;
+        self.deletes_pending |= deletes;
         Ok(moved)
     }
 
@@ -490,8 +518,10 @@ impl Queue {
                 dropped.push(action);
             }
         }
+        let ended = crate::deletes::forget(&tx, account, &marker.remote_id)?;
         crate::edits::prune(&tx, account, &marker.remote_id)?;
         tx.commit().db()?;
+        self.deletes_pending |= ended;
         Ok(dropped)
     }
 
@@ -583,13 +613,17 @@ pub fn add_action(
         params![state, account.0, target.remote_id],
     )
     .db()?;
-    let unsent: Vec<(i64, Action)> = all
+    let mut unsent: Vec<(i64, Action)> = all
         .into_iter()
         .filter_map(|(id, job)| match job {
             Job::Apply(action) => Some((id, action)),
             _ => None,
         })
         .collect();
+    let is_delete = |(_, action): &(i64, Action)| matches!(action, Action::Delete { .. });
+    if let Some(last) = unsent.iter().rposition(is_delete) {
+        unsent.drain(..=last);
+    }
     let add = |action: Action| {
         insert(conn, account, Some(target), &Job::Apply(action), &[], state).map(drop)
     };
@@ -671,7 +705,41 @@ pub fn add_action(
                 remove: from,
             }),
         },
+        Action::Delete { .. } => add(action),
     }
+}
+
+/// Holds the jobs of a Message whose `remote_id` is no longer known, behind a `Moved` marker
+/// with the Folder to look in.
+pub(crate) fn hold_jobs(
+    conn: &Connection,
+    account: AccountId,
+    remote_id: &str,
+    header: Option<&str>,
+    folder: Option<String>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE actions SET state = 'held', header = coalesce(?, header)
+         WHERE account = ? AND remote_id = ? AND state IN ('queued', 'sending')",
+        params![header, account.0, remote_id],
+    )
+    .db()?;
+    if let Some(folder) = &folder {
+        crate::deletes::look_in(conn, account, remote_id, folder)?;
+    }
+    let marker = Target {
+        remote_id: remote_id.into(),
+        header: header.map(str::to_string),
+    };
+    insert(
+        conn,
+        account,
+        Some(&marker),
+        &Job::Moved { folder },
+        &[],
+        "held",
+    )
+    .map(drop)
 }
 
 pub fn insert(
@@ -702,7 +770,11 @@ pub fn insert(
 }
 
 /// A full sync in progress counts the Message as seen, so its sweep keeps it.
-fn keep_in_full_sync(conn: &Connection, account: AccountId, remote_id: &str) -> Result<()> {
+pub(crate) fn keep_in_full_sync(
+    conn: &Connection,
+    account: AccountId,
+    remote_id: &str,
+) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO seen (account, remote_id)
          SELECT account, ? FROM full_sync WHERE account = ?",
@@ -774,6 +846,7 @@ fn with_remote_id(action: Action, new: &str) -> Action {
             remove,
         },
         Action::Trash { .. } => Action::Trash { remote_id },
+        Action::Delete { .. } => Action::Delete { remote_id },
     }
 }
 
@@ -890,7 +963,7 @@ mod tests {
                 Action::SetFlags { remote_id, .. } | Action::Move { remote_id, .. } => {
                     remote_id == "m1"
                 }
-                Action::Trash { .. } => false,
+                Action::Trash { .. } | Action::Delete { .. } => false,
             })
             .collect();
         assert_eq!(

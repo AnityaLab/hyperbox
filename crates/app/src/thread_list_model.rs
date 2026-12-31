@@ -249,6 +249,11 @@ pub mod qobject {
         /// Moves the Thread to the trash: its row goes at once, the engine follows.
         #[qinvokable]
         fn trash(self: Pin<&mut ThreadListModel>, thread: f64);
+        /// Deletes Messages for good, JSON `[{ id, messages }]` by Thread: only the ones that are
+        /// still in the trash or Spam, with no Undo. The rows go at once, the engine follows.
+        #[qinvokable]
+        #[cxx_name = "deleteForever"]
+        fn delete_forever(self: Pin<&mut ThreadListModel>, threads: &QString);
         /// Moves Threads, JSON `[{ id, to, from, leaves }]`: to the Folder `to`, out of `from`, the
         /// one on screen (-1: none, the engine finds what each Message leaves). The rows with
         /// `leaves` go at once, the engine follows, then `threadsMoved` says how it went. `name`
@@ -340,7 +345,7 @@ use cxx_qt_lib::{
     QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant,
 };
 use hyperbox_core::contract::Error;
-use hyperbox_core::contract::model::{AccountId, FolderId, ThreadId, ThreadRow};
+use hyperbox_core::contract::model::{AccountId, FolderId, MessageId, ThreadId, ThreadRow};
 use hyperbox_core::contract::query::{Query, Term};
 use hyperbox_core::contract::store::{Count, Page, Store};
 use hyperbox_sync::{AccountState, Event};
@@ -369,6 +374,13 @@ enum Hidden {
     Pending,
     /// The action ended before reload `n` started: older reloads may still have it.
     Until(u64),
+}
+
+/// One Thread of `deleteForever`.
+#[derive(serde::Deserialize)]
+struct Doomed {
+    id: i64,
+    messages: Vec<i64>,
 }
 
 /// One Thread of `moveThreads`.
@@ -1375,6 +1387,35 @@ impl qobject::ThreadListModel {
         self.act(thread, |s, id| async move {
             let _ = done.send(crate::commands::trash(&s.engine, id).await?);
             Ok(())
+        });
+    }
+
+    fn delete_forever(mut self: Pin<&mut Self>, threads: &QString) {
+        let threads: Vec<Doomed> = match serde_json::from_str(&threads.to_string()) {
+            Ok(threads) => threads,
+            Err(e) => return log::warn!("delete forever: {e}"),
+        };
+        let left: Vec<ThreadId> = threads.iter().map(|t| ThreadId(t.id)).collect();
+        for &id in &left {
+            self.as_mut().take_out(id);
+        }
+        let messages = threads.into_iter().flat_map(|t| t.messages);
+        let messages = messages.map(MessageId).collect();
+        let qt = self.qt_thread();
+        let s = service();
+        s.spawn_change(async move {
+            let result = s.engine.delete_forever(messages).await;
+            let _ = qt.queue(move |mut model| {
+                // The reload shows a Thread that has other mail in this list.
+                let next = model.started + 1;
+                let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
+                model.as_mut().rust_mut().hidden.extend(settled);
+                if let Err(e) = result {
+                    let text = e.to_string();
+                    model.as_mut().notice(QString::from(text.as_str()));
+                }
+                model.reload();
+            });
         });
     }
 

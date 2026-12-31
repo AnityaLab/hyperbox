@@ -19,7 +19,8 @@ Item {
     readonly property alias menu: menu
     readonly property alias picker: picker
     readonly property alias pdfDialog: pdfDialog
-    readonly property bool menusOpen: menu.visible || picker.visible
+    readonly property alias foreverDialog: foreverDialog
+    readonly property bool menusOpen: menu.visible || picker.visible || foreverDialog.visible
     readonly property real outlinedThread: menu.visible && !messageTarget && !fromBar && menuDraft === "" ? menuThread : -1
     // The checked threads, in check order (ThreadListModel selection).
     readonly property var selected: shell.selection.ids ?? []
@@ -46,7 +47,7 @@ Item {
     property real menuThread: -1
 
     // A command that runs whichever of its two actions the threads offer (the keys and the swipes).
-    readonly property var eitherOf: ({ archiveKey: ["archive", "inbox"], starKey: ["star", "unstar"], readKey: ["read", "unread"] })
+    readonly property var eitherOf: ({ archiveKey: ["archive", "inbox"], delete: ["delete", "deleteForever"], starKey: ["star", "unstar"], readKey: ["read", "unread"] })
     function action(id, label, icon, kbd = "", reason = "", danger = false) {
         return {id, label, icon, kbd, reason, danger}
     }
@@ -74,13 +75,53 @@ Item {
         if (rows.some(c => !c.canArchive)) return qsTr("This account has no Archive folder. Choose one in Settings › Accounts.")
         return ""
     }
+    // The Trash and Spam folders of a thread that "Delete forever" empties of its messages: those of
+    // the open mailbox. A search finds the thread, not a folder, so there each message has to be in
+    // one of them and nowhere else.
+    function binsOf(c) {
+        const bins = c.bins ?? []
+        if (shell.folderId >= 0) return bins.filter(b => b.id === shell.folderId)
+        if (shell.threads.searching) return c.onlyInBins ? bins : []
+        return bins.filter(b => b.role === shell.mailbox)
+    }
+    // Why "Delete forever" is off: the copy at the provider goes with it, and nothing can come back.
+    function offlineReason(addresses) {
+        const offline = JSON.parse(MailService.offlineJson || "[]")
+        return addresses.some(a => offline.includes(a)) ? qsTr("Connect to the internet to delete forever.") : ""
+    }
+    // Delete, or "Delete forever" where each of the threads has mail that it can take.
+    function deletion(rows) {
+        if (rows.every(c => binsOf(c).length > 0))
+            return action("deleteForever", qsTr("Delete forever"), "trash", Keymap.hint("mail.delete"), offlineReason(rows.map(c => c.accountAddress)), true)
+        return rows.every(c => c.canDelete) ? action("delete", qsTr("Delete"), "trash", Keymap.hint("mail.delete"), "", true) : null
+    }
+    // What the bar's Delete does with the checked threads. A search has to ask about each of them.
+    readonly property bool checkedForever: shell.threads.searching && shell.folderId < 0
+        ? selected.length > 0 && selected.every(id => searchBins[id] === true)
+        : shell.folderId < 0 && ["trash", "spam"].includes(shell.mailbox)
+    property var searchBins: ({})
+    readonly property var askedBins: shell.threads.searching && shell.folderId < 0 && !windowed ? selected : []
+    onAskedBinsChanged: {
+        const known = {}
+        for (const id of askedBins) {
+            known[id] = searchBins[id] ?? null
+            if (known[id] === null) MailService.requestThreadMenu(id)
+        }
+        searchBins = known
+    }
+    function answerBins(id, row) {
+        if (searchBins[id] === undefined) return
+        searchBins[id] = row !== null && binsOf(row).length > 0
+        Qt.callLater(showBins)
+    }
+    function showBins() { searchBins = Object.assign({}, searchBins) }
     // The verification code the thread's row shows, or "".
     function codeOf(c) { return windowed || inDrafts ? "" : shell.threads.codeOf(c.id) }
     function threadItems(rows, alone = false) {
         const first = rows[0], bulk = !alone && (rows.length > 1 || selected.includes(first.id))
         const entries = bulk ? [{title: qsTr("%n selected", "", rows.length)}] : replies(first.canReplyAll, "", first.canReplyList).concat([{separator:true}])
         if (!bulk && codeOf(first) !== "") entries.unshift(action("copyCode", qsTr("Copy code"), "copy"), {separator:true})
-        const archive = rows.every(c => c.inInbox)
+        const archive = rows.every(c => c.inInbox), gone = deletion(rows)
         const moveReason = rows.some(c => c.accountId !== first.accountId) ? qsTr("Pick threads from one account to move them.") : ""
         entries.push(archive
             ? action("archive", qsTr("Archive"), "archive", Keymap.hint("mail.archive"), archiveReason(rows))
@@ -94,8 +135,7 @@ Item {
             // unread replaces the selection.
             if (shell.canSelectUnread) entries.push(action("selectUnread", qsTr("Select unread"), "check-square"))
             entries.push(action("clear", qsTr("Clear selection"), "x", "Esc"))
-            if (rows.every(c => c.canDelete))
-                entries.push({separator:true}, action("delete", qsTr("Delete"), "trash", Keymap.hint("mail.delete"), "", true))
+            if (gone) entries.push({separator:true}, gone)
             return entries
         } else {
             entries.push({separator:true})
@@ -115,8 +155,7 @@ Item {
             if (shell.threadHasDraft) entries.push(action("discardDraft", qsTr("Discard draft"), "trash", Keymap.hint("mail.delete"), "", true))
             return entries
         }
-        // Permanent deletion needs the provider operation and a confirmation first.
-        if (rows.every(c => c.canDelete)) entries.push(action("delete", qsTr("Delete"), "trash", Keymap.hint("mail.delete"), "", true))
+        if (gone) entries.push(gone)
         return entries
     }
     // The menu of the checked drafts, and of one draft's row.
@@ -244,6 +283,7 @@ Item {
             const value = JSON.parse(json)
             const row = value ? Object.assign({}, value, {id}) : null
             if (id === actions.shell.currentThread) actions.current = row
+            actions.answerBins(id, row)
             const req = actions.pending
             if (!req || !req.ids.includes(id)) return
             if (!row) { actions.pending = null; return }
@@ -352,6 +392,7 @@ Item {
         case "spam": runMoves(rows.map(row => move(row, row.spamId)), qsTr("Spam"), onChecked(rows)); return
         case "notSpam": runMoves(rows.map(row => move(row, row.inboxId, row.spamId)), qsTr("Inbox"), onChecked(rows)); return
         case "openWindow": shell.openThreadWindow(c.id); return
+        case "deleteForever": foreverDialog.ask(rows, onChecked(rows), via); return
         case "copyCode": {
             // The code can expire while the menu is open.
             const code = codeOf(c)
@@ -386,6 +427,50 @@ Item {
         if (id === "archive") shell.offerUnarchive(ids)
         else if (id === "delete") shell.offerUndoTrash(ids)
         if (["archive", "delete"].includes(id)) moved(ids)
+    }
+    // "Delete forever" (artboards DeleteForever, DeleteForeverMany). The question holds the messages
+    // that go: one that comes to a thread later stays.
+    Dialog {
+        id: foreverDialog
+        objectName: "deleteForeverDialog"
+        property var rows: []
+        property bool bulk: false
+        property string via
+        confirmText: qsTr("Delete forever")
+        danger: true
+        function ask(threads, checked, path) {
+            const bins = threads.map(c => actions.binsOf(c))
+            rows = threads.map((c, i) => ({ id: c.id, messages: [...new Set([].concat(...bins[i].map(b => b.messages)))] }))
+            bulk = checked
+            via = path
+            const one = threads.length === 1
+            title = one ? qsTr("Delete this thread forever?")
+                : qsTr("Delete %1 threads forever?").arg(threads.length.toLocaleString(Format.locale, "f", 0))
+            const from = named([...new Set(threads.map(c => c.provider))])
+            // Messages of these threads in other folders stay.
+            const parted = !actions.shell.threads.searching && bins.some(list => list.some(b => b.others))
+            const place = bins[0][0].role === "spam" ? qsTr("Spam") : qsTr("Trash")
+            body = !parted ? (one ? qsTr("It will be removed from %1 and cannot be restored.") : qsTr("They will be removed from %1 and cannot be restored.")).arg(from)
+                : (one ? qsTr("This thread also has messages in other folders. Only its messages in %1 will be removed from %2, and they cannot be restored.")
+                       : qsTr("Some of these threads also have messages in other folders. Only the messages in %1 will be removed from %2, and they cannot be restored.")).arg(place).arg(from)
+            open()
+        }
+        // "Gmail", "Gmail and Fastmail", "Gmail, Outlook and Fastmail".
+        function named(names) {
+            return names.length < 2 ? names.join("") : qsTr("%1 and %2").arg(names.slice(0, -1).join(", ")).arg(names[names.length - 1])
+        }
+        onAccepted: {
+            Analytics.count("delete", via)
+            const ids = rows.map(row => row.id)
+            // The list can have changed under the question; the rows still in it leave together.
+            if (bulk && ids.some(id => actions.shell.checks.rowOf(id) >= 0)) {
+                actions.shell.removeTogether(rows, "forever")
+                return
+            }
+            actions.shell.threads.deleteForever(JSON.stringify(rows))
+            actions.shell.showDeletedForever(ids)
+            actions.moved(ids)
+        }
     }
     Menu {
         id: menu
