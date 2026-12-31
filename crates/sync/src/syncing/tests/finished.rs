@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use hyperbox_conformance::engine::{gmail_account, outlook_account};
+use hyperbox_conformance::engine::{fastmail_account, gmail_account, outlook_account};
 use hyperbox_conformance::mail::{Ids, Script, gmail_folders, target};
 use hyperbox_core::contract::model::Account;
 use hyperbox_core::contract::source::{Applied, RemoteFolder};
@@ -176,7 +176,7 @@ impl World {
     }
 }
 
-/// The three forms in which an answer gives the state of a Message.
+/// The two forms in which an answer gives the state of a Message.
 fn forms(id: &str, n: u32, folders: &[&str], flags: Flags) -> [Vec<Change>; 2] {
     let remote_id = || id.to_owned();
     [
@@ -207,8 +207,15 @@ fn an_answer_from_before_the_change_does_not_undo_it() {
         ),
     ];
     for (change, after) in cases {
-        for (form, restart) in [(0, false), (1, false), (0, true), (1, true)] {
-            let mut w = outlook();
+        for (form, restart, account) in [
+            (0, false, outlook_account()),
+            (1, false, outlook_account()),
+            (0, true, outlook_account()),
+            (1, true, outlook_account()),
+            (0, true, fastmail_account()),
+            (1, false, fastmail_account()),
+        ] {
+            let mut w = on(&account, &imap_folders());
             w.save(vec![inbox(1)]);
             let asked = w.asked();
             w.change(change.clone());
@@ -231,6 +238,44 @@ fn an_answer_from_before_the_change_does_not_undo_it() {
     w.save_asked(vec![inbox(1)], asked);
     let state = w.s.store.message_state(w.account, "m1").unwrap().unwrap();
     assert!(state.0.seen);
+}
+
+/// The app stops after the server did the change and before the queue noted it: the job runs again.
+#[test]
+fn a_stop_between_the_server_and_the_queue_shows_no_old_state() {
+    let mut w = outlook();
+    w.save(vec![inbox(1)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    let asked = w.asked();
+    assert!(w.claim().is_some());
+    w.restart();
+    w.save_asked(vec![inbox(1)], asked);
+    assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
+    w.done();
+    w.save_asked(vec![inbox(1)], asked);
+    assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
+}
+
+/// The server did the move, another device moved the email back, and the queue does not know the
+/// end of the move yet: only the server can tell what is right.
+#[test]
+fn an_answer_that_a_change_on_its_way_covers_is_asked_for_again() {
+    for changes in forms("m1", 1, &["INBOX"], Flags::default()) {
+        for change in [mv("m1", &["Archive"], &["INBOX"]), star("m1", true)] {
+            let mut w = outlook();
+            w.save(vec![inbox(1)]);
+            w.change(change);
+            w.save_now(changes.clone());
+            assert!(w.asks().is_empty(), "the change still waits");
+            let job = w.claim().unwrap();
+            w.save_now(changes.clone());
+            w.settle(&job, Resolution::Accepted(None));
+            assert_eq!(w.asks(), ["m1"]);
+            w.save_now(changes.clone());
+            assert_eq!(w.shown("m1"), Some((false, vec!["INBOX"])));
+            assert!(w.asks().is_empty());
+        }
+    }
 }
 
 #[test]
@@ -370,12 +415,7 @@ fn a_held_move_stays_with_and_without_its_new_id() {
     w.save(vec![inbox(1)]);
     let asked = w.asked();
     w.change(mv("m1", &["Archive"], &["INBOX"]));
-    let job = w.claim().unwrap();
-    let hold = AfterMove::Hold {
-        header: job.header.clone(),
-        folder: Some("Archive".into()),
-    };
-    w.settle(&job, Resolution::Accepted(Some(hold)));
+    hold(&mut w, "Archive");
     w.change(star("m1", true));
     w.save_asked(vec![inbox(1)], asked);
     assert_eq!(w.shown("m1"), Some((true, vec!["Archive"])));
@@ -393,18 +433,58 @@ fn a_held_move_stays_with_and_without_its_new_id() {
     assert_eq!(job.job, Job::Apply(star("u1", true)));
 }
 
+/// The server gives no new id for the next move of the email.
+fn hold(w: &mut World, folder: &str) {
+    let job = w.claim().unwrap();
+    let hold = AfterMove::Hold {
+        header: job.header.clone(),
+        folder: Some(folder.into()),
+    };
+    w.settle(&job, Resolution::Accepted(Some(hold)));
+}
+
+#[test]
+fn a_page_that_names_a_moved_email_twice_gives_its_new_id() {
+    let mut w = world();
+    w.save(vec![inbox(1)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    hold(&mut w, "Archive");
+    w.change(star("m1", true));
+    let there = || copy("u1", 1, &["Archive"], Flags::default());
+    w.save_now(vec![there(), there()]);
+    assert_eq!(w.shown("m1"), None);
+    assert_eq!(w.shown("u1"), Some((true, vec!["Archive"])));
+}
+
+/// Another device moved the email away while its first move was held, and the person moved it
+/// again. The changes that wait for the first id are not for the new one.
+#[test]
+fn only_the_email_in_the_list_takes_the_new_id() {
+    let mut w = world();
+    w.save(vec![inbox(1)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    hold(&mut w, "Archive");
+    w.change(mv("m1", &["INBOX"], &["Archive"]));
+    w.save_now(vec![
+        Change::Deleted {
+            remote_id: "m1".into(),
+        },
+        copy("u1", 1, &["Travel"], Flags::default()),
+    ]);
+    w.change(mv("u1", &["Archive"], &["Travel"]));
+    hold(&mut w, "Archive");
+    w.save_now(vec![copy("u2", 1, &["Archive"], Flags::default())]);
+    assert_eq!(w.shown("u1"), None);
+    assert_eq!(w.shown("u2"), Some((false, vec!["Archive"])));
+}
+
 /// With a second new copy nobody knows which one moved: the star goes, also in the list.
 #[test]
 fn a_second_copy_drops_the_held_star_of_the_first() {
     let mut w = world();
     w.save(vec![inbox(1)]);
     w.change(mv("m1", &["Archive"], &["INBOX"]));
-    let job = w.claim().unwrap();
-    let hold = AfterMove::Hold {
-        header: job.header.clone(),
-        folder: Some("Archive".into()),
-    };
-    w.settle(&job, Resolution::Accepted(Some(hold)));
+    hold(&mut w, "Archive");
     w.change(star("m1", true));
     let markers = w.s.queue.markers(w.account).unwrap();
     let asked = w.asked();
@@ -474,6 +554,32 @@ fn the_oldest_finished_changes_go_at_the_limit() {
     w.change(star("m1", false));
     w.done();
     assert_eq!(w.kept(), 1);
+}
+
+/// A queue file from before the finished changes, with a held email and a waiting change.
+#[test]
+fn an_older_queue_file_keeps_its_changes_and_notes_the_next_ones() {
+    let mut w = world();
+    w.save(vec![inbox(1), inbox(2)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    hold(&mut w, "Archive");
+    w.change(star("m2", true));
+    let conn = &w.s.queue.conn;
+    conn.execute_batch("DROP TABLE finished; PRAGMA user_version = 19;")
+        .unwrap();
+    let old = "UPDATE actions SET job = replace(job, ',\"found\":false', '')";
+    conn.execute(old, []).unwrap();
+    let jobs = "SELECT count(*) FROM actions WHERE job LIKE '%found%'";
+    let named: i64 = conn.query_row(jobs, [], |r| r.get(0)).unwrap();
+    assert_eq!(named, 0);
+    w.restart();
+    assert_eq!(w.s.queue.markers(w.account).unwrap().len(), 1);
+    assert_eq!((w.start(), w.kept()), (0, 0));
+    let asked = w.asked();
+    w.done();
+    w.save_asked(vec![inbox(2)], asked);
+    assert_eq!(w.shown("m2"), Some((true, vec!["INBOX"])));
+    assert_eq!((w.start(), w.kept()), (1, 1));
 }
 
 /// How the fake server of the random run answers.
