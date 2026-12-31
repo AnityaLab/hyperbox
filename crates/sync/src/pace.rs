@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
-/// The first group. Five changes of 100 ms fill half a second, so it does not grow then.
-const FIRST: usize = 5;
+/// The most in the second group. The first one is a single change: an IMAP move can need a second.
+const SECOND: usize = 5;
 pub(crate) const LARGEST: usize = 1000;
 /// A full group in less than this time makes the next one larger ([`GROWTH`]).
 const FAST: Duration = Duration::from_millis(500);
@@ -17,6 +17,8 @@ const GROWTH: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pace {
     size: usize,
+    /// No group told anything yet.
+    new: bool,
     /// The time that one change of the last full group needed, with its place in the queue file.
     each: Duration,
 }
@@ -24,7 +26,8 @@ pub(crate) struct Pace {
 impl Default for Pace {
     fn default() -> Self {
         Self {
-            size: FIRST,
+            size: 1,
+            new: true,
             each: Duration::ZERO,
         }
     }
@@ -56,7 +59,10 @@ impl Pace {
             return;
         }
         self.each = whole / u32::try_from(sent).unwrap_or(1).max(1);
-        if slow {
+        if std::mem::take(&mut self.new) {
+            let fit = FAST.as_nanos() / server.as_nanos().max(1);
+            self.size = usize::try_from(fit).unwrap_or(SECOND).clamp(1, SECOND);
+        } else if slow {
             self.size = (self.size / 2).max(1);
         } else if server < FAST && sent >= self.size {
             self.size = (self.size * GROWTH).min(LARGEST);
@@ -97,19 +103,18 @@ mod tests {
     #[test]
     fn a_source_with_group_requests_gets_large_groups() {
         let sizes = groups(Duration::from_millis(200), Duration::ZERO, 2).concat();
-        assert_eq!(sizes[..5], [5, 20, 80, 320, 1000]);
-        assert!(sizes[5..].iter().all(|size| *size >= 500), "{sizes:?}");
+        assert_eq!(sizes[..6], [1, 2, 8, 32, 128, 512]);
+        assert!(sizes[6..].iter().all(|size| *size >= 500), "{sizes:?}");
     }
 
     #[test]
     fn single_requests_never_fill_more_than_a_slice() {
         for ms in [1, 3, 10, 50, 100, 200, 400, 900, 3000] {
             let change = Duration::from_millis(ms);
-            for (at, sizes) in groups(Duration::ZERO, change, 20).iter().enumerate() {
+            for sizes in groups(Duration::ZERO, change, 20) {
                 let took = change * sizes.iter().sum::<usize>() as u32;
-                // The first groups learn, and a change that started ends.
-                let most = if at < 2 { change * 5 } else { change };
-                assert!(took < SLICE + most, "{ms} ms, slice {at}: {sizes:?}");
+                // A change that started ends.
+                assert!(took < SLICE + change, "{ms} ms: {sizes:?}");
             }
         }
     }
@@ -118,9 +123,14 @@ mod tests {
     fn a_small_group_teaches_nothing_and_a_failed_one_halves() {
         let mut pace = Pace::default();
         let ms = Duration::from_millis;
+        pace.learn(1, 1, true, ms(1), ms(1));
+        assert_eq!(pace, Pace::default());
+        pace.learn(1, 1, false, ms(10), ms(10));
+        assert_eq!(pace.limit(SLICE), 5);
+        let before = pace;
         pace.learn(5, 1, false, ms(300), ms(300));
         pace.learn(5, 5, true, ms(1), ms(1));
-        assert_eq!(pace, Pace::default());
+        assert_eq!(pace, before);
         pace.halve(5);
         assert_eq!(pace.limit(SLICE), 2);
         pace.halve(1);

@@ -188,7 +188,7 @@ async fn five_thousand_equal_changes_are_a_few_calls() {
     t.engine.wake(t.account);
     run_for(10).await;
 
-    let expected = [5, 20, 80, 320, 1000, 1000, 1000, 1000, 575];
+    let expected = [1, 5, 20, 80, 320, 1000, 1000, 1000, 1000, 574];
     assert_eq!(sizes(&t.fake), expected);
     assert_eq!(t.fake.calls("apply_all").len(), expected.len());
     let script = t.fake.script();
@@ -273,9 +273,9 @@ async fn one_refused_message_goes_back_alone() {
     let events = t.events();
     assert_eq!(failures(&events), 1);
     let calls = t.fake.calls("apply_all").len();
-    assert_eq!(sizes(&t.fake), [5, 20, 80, 320, 575]);
-    assert!((6..=5 + 20).contains(&calls), "{calls} requests");
-    assert!(changed(&events) <= 5, "{} events", changed(&events));
+    assert_eq!(sizes(&t.fake), [1, 5, 20, 80, 320, 574]);
+    assert!((7..=6 + 20).contains(&calls), "{calls} requests");
+    assert!(changed(&events) <= 6, "{} events", changed(&events));
     let stored = stored(&t.engine, t.account).await;
     assert_eq!(stored, t.fake.listing());
     let back: Vec<&String> = stored.iter().filter(|m| m.contains("INBOX")).collect();
@@ -327,9 +327,9 @@ async fn a_stop_before_the_answer_loses_no_message_and_doubles_none() {
         change_all(&t, N, change).await;
         t.engine.wake(t.account);
         // The first groups end, then the answer to a large one stays out.
-        while sizes(&fake).len() < 4 {
+        while sizes(&fake).len() < 5 {
             sleep(Duration::from_millis(1)).await;
-            if sizes(&fake).len() == 3 {
+            if sizes(&fake).len() == 4 {
                 fake.script().answer_delay = Some(Duration::from_secs(60));
             }
         }
@@ -395,7 +395,7 @@ async fn a_sync_finds_a_thousand_moved_messages() {
     let syncs = t.fake.calls("sync").len();
     t.engine.wake(t.account);
     // While the large group is on its way, the person stars one of it.
-    while sizes(&t.fake).len() < 5 {
+    while sizes(&t.fake).len() < 6 {
         sleep(Duration::from_millis(1)).await;
     }
     let (_, message) = mail(&t.engine).await[&id(900)];
@@ -453,18 +453,18 @@ async fn server_errors_of_whole_groups_count_for_no_change() {
     change_all(&t, 200, Change::Archive).await;
     t.fake.script().apply_delay = Some(Duration::from_millis(10));
     t.engine.wake(t.account);
-    while sizes(&t.fake).len() < 2 {
+    while sizes(&t.fake).len() < 3 {
         sleep(Duration::from_millis(1)).await;
     }
     t.fake.script().apply_answers = std::iter::repeat_n(Err(bug()), 10).collect();
     // Until a change is alone, no change counts an error.
     let counted = queue(&t);
-    while !sizes(&t.fake).contains(&1) {
+    while !sizes(&t.fake)[3..].contains(&1) {
         sleep(Duration::from_millis(5)).await;
         let most: Option<i64> = counted
             .query_row("SELECT max(attempts) FROM actions", [], |r| r.get(0))
             .unwrap();
-        assert!(sizes(&t.fake).contains(&1) || most == Some(0));
+        assert!(sizes(&t.fake)[3..].contains(&1) || most == Some(0));
     }
     let events = listen(&mut t, 60 * 60).await;
 
