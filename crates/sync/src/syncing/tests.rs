@@ -101,7 +101,7 @@ impl World {
 
     fn save(&mut self, changes: Vec<Change>) -> Saved {
         let page = parse_page(self.account, changes, &self.folders, Read::Changes, 0);
-        let asked = self.s.queue.asked(self.account).unwrap();
+        let asked = self.s.queue.asked().unwrap();
         save(&mut self.s, self.account, page, asked, None, false, true).unwrap()
     }
 }

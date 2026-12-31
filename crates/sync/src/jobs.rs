@@ -647,6 +647,21 @@ impl Queue {
         Ok(pending)
     }
 
+    /// Those of these Messages with a change on its way: the server perhaps has it already.
+    pub fn sending(&self, account: AccountId, remotes: &[&str]) -> Result<HashSet<String>> {
+        self.conn
+            .prepare_cached(
+                "SELECT DISTINCT remote_id FROM actions
+                 WHERE account = ? AND state = 'sending'
+                 AND remote_id IN (SELECT value FROM json_each(?))",
+            )
+            .db()?
+            .query_map(params![account.0, json(&remotes)?], |r| r.get(0))
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()
+    }
+
     /// Those of these Messages with any job not yet done (held ones too).
     pub fn pending(&self, account: AccountId, remotes: &[String]) -> Result<HashSet<String>> {
         self.conn

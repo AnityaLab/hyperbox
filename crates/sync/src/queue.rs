@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Weak;
 
 use hyperbox_core::contract::model::{AccountId, Draft, DraftAttachment, MessageId};
 use hyperbox_core::contract::{Error, Result};
@@ -227,8 +226,6 @@ pub struct Queue {
     /// The changes that a server took and whose end this file could not save (a full disk), by
     /// job. In memory: in this run they never go out again.
     pub(crate) taken: HashMap<i64, Taken>,
-    /// The reads whose answers are not saved yet ([`Queue::asked`]).
-    pub(crate) reads: Vec<(AccountId, Weak<i64>)>,
 }
 
 impl Queue {
@@ -354,7 +351,6 @@ impl Queue {
             deletes_pending: true,
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
-            reads: Vec::new(),
         })
     }
 

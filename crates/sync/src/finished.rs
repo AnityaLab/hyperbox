@@ -13,9 +13,11 @@
 //!
 //! What a finished change covers can also be a newer change of another device. So the Message is
 //! asked for at the end of the next sync ([`Queue::rechecks`]).
+//!
+//! The reads of one Account run one after another (`Signals::page_gate`), so no answer from before
+//! a change is still on its way when a sync that began after the change ends.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use hyperbox_core::contract::Result;
 use hyperbox_core::contract::model::{AccountId, Flags, FolderId};
@@ -46,12 +48,11 @@ const MOST: i64 = 100_000;
 /// Rows that one step of [`Queue::forget_finished`] looks at: every Account waits for it.
 const FORGET_TOGETHER: usize = 1000;
 
-/// When an answer was asked for ([`Queue::asked`]). While it lives, the changes that ended after it
-/// stay: a slow answer can come after a whole sync.
-#[derive(Clone)]
+/// When an answer was asked for ([`Queue::asked`]).
+#[derive(Clone, Copy)]
 pub(crate) struct Asked {
     /// The last finished change before the request.
-    pub after: Arc<i64>,
+    pub after: i64,
     /// More pages of the same sync follow.
     pub more: bool,
 }
@@ -171,10 +172,8 @@ pub(crate) fn ask(
 
 impl Queue {
     /// The start of a read: call it before the request goes out.
-    pub(crate) fn asked(&mut self, account: AccountId) -> Result<Asked> {
-        let after = Arc::new(self.last_finished()?);
-        self.reads.retain(|(_, read)| read.strong_count() > 0);
-        self.reads.push((account, Arc::downgrade(&after)));
+    pub(crate) fn asked(&self) -> Result<Asked> {
+        let after = self.last_finished()?;
         Ok(Asked { after, more: false })
     }
 
@@ -194,10 +193,10 @@ impl Queue {
         &self,
         account: AccountId,
         remotes: &[&str],
-        asked: &Asked,
+        asked: Asked,
         one_folder: bool,
     ) -> Result<Finished> {
-        let from = if asked.more { 0 } else { *asked.after };
+        let from = if asked.more { 0 } else { asked.after };
         let rows: Vec<(i64, String, String, bool)> = self
             .conn
             .prepare_cached(
@@ -213,7 +212,7 @@ impl Queue {
             .collect::<rusqlite::Result<_>>()
             .db()?;
         let mut finished = Finished {
-            after: *asked.after,
+            after: asked.after,
             one_folder,
             ..Finished::default()
         };
@@ -246,8 +245,7 @@ impl Queue {
 
     /// One step of the end of a good sync that began after the change `until`: removes finished
     /// changes from the one after `from`. The ones of a Folder that did not open stay, and so do
-    /// the ones of a Message that the server still has to be asked for, and the ones that ended
-    /// after a read whose answer is not here yet. Returns where the next
+    /// the ones of a Message that the server still has to be asked for. Returns where the next
     /// step begins, `None` at the end.
     pub(crate) fn forget_finished(
         &self,
@@ -256,9 +254,6 @@ impl Queue {
         until: i64,
         unopened: &[FolderId],
     ) -> Result<Option<i64>> {
-        let reads = self.reads.iter().filter(|(of, _)| *of == account);
-        let oldest = reads.filter_map(|(_, read)| read.upgrade()).min();
-        let until = oldest.map_or(until, |read| until.min(*read));
         let last: Option<i64> = self
             .conn
             .prepare_cached(

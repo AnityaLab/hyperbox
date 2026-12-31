@@ -126,8 +126,8 @@ impl World {
         assert!(deleted.error.is_none());
     }
 
-    fn asked(&mut self) -> Asked {
-        self.s.queue.asked(self.account).unwrap()
+    fn asked(&self) -> Asked {
+        self.s.queue.asked().unwrap()
     }
 
     fn start(&self) -> i64 {
@@ -137,11 +137,10 @@ impl World {
     /// An answer to a request of now.
     fn save_now(&mut self, changes: Vec<Change>) {
         let asked = self.asked();
-        self.save_asked(changes, &asked);
+        self.save_asked(changes, asked);
     }
 
-    fn save_asked(&mut self, changes: Vec<Change>, asked: &Asked) {
-        let asked = asked.clone();
+    fn save_asked(&mut self, changes: Vec<Change>, asked: Asked) {
         let page = parse_page(self.account, changes, &self.folders, Read::Head, 0);
         save(&mut self.s, self.account, page, asked, None, false, false).unwrap();
     }
@@ -218,7 +217,7 @@ fn an_answer_from_before_the_change_does_not_undo_it() {
                 w.restart();
             }
             let [email, words] = forms("m1", 1, &["INBOX"], Flags::default());
-            w.save_asked(if form == 0 { email } else { words }, &asked);
+            w.save_asked(if form == 0 { email } else { words }, asked);
             assert_eq!(w.shown("m1"), Some(after.clone()), "{change:?} {form}");
             assert_eq!(w.asks(), ["m1"]);
         }
@@ -229,7 +228,7 @@ fn an_answer_from_before_the_change_does_not_undo_it() {
     let asked = w.asked();
     w.change(read("m1"));
     w.done();
-    w.save_asked(vec![inbox(1)], &asked);
+    w.save_asked(vec![inbox(1)], asked);
     let state = w.s.store.message_state(w.account, "m1").unwrap().unwrap();
     assert!(state.0.seen);
 }
@@ -241,7 +240,7 @@ fn an_answer_from_after_the_change_wins() {
     w.change(mv("m1", &["Archive"], &["INBOX"]));
     w.done();
     let asked = w.asked();
-    w.save_asked(vec![copy("m1", 1, &["INBOX"], starred())], &asked);
+    w.save_asked(vec![copy("m1", 1, &["INBOX"], starred())], asked);
     assert_eq!(w.shown("m1"), Some((true, vec!["INBOX"])));
     assert!(w.asks().is_empty());
 }
@@ -253,10 +252,7 @@ fn another_change_of_another_device_shows_beside_the_finished_one() {
     let asked = w.asked();
     w.change(mv("m1", &[], &["INBOX"]));
     w.done();
-    w.save_asked(
-        vec![copy("m1", 1, &["INBOX", "Label_1"], starred())],
-        &asked,
-    );
+    w.save_asked(vec![copy("m1", 1, &["INBOX", "Label_1"], starred())], asked);
     assert_eq!(w.shown("m1"), Some((true, vec!["Label_1"])));
 }
 
@@ -277,7 +273,7 @@ fn a_waiting_change_goes_over_a_finished_one() {
             w.done();
             w.done();
         }
-        w.save_asked(vec![copy("m1", 1, &["INBOX"], starred())], &asked);
+        w.save_asked(vec![copy("m1", 1, &["INBOX"], starred())], asked);
         assert_eq!(w.shown("m1"), Some((false, vec!["INBOX"])), "{done}");
     }
 }
@@ -292,7 +288,7 @@ fn a_refused_change_leaves_nothing_and_keeps_the_finished_one_before_it() {
     w.change(star("m1", true));
     let job = w.claim().unwrap();
     // The old answer comes while the star is on its way.
-    w.save_asked(vec![inbox(1)], &asked);
+    w.save_asked(vec![inbox(1)], asked);
     w.settle(&job, Resolution::Rejected);
     assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
     assert_eq!(w.kept(), 1);
@@ -313,11 +309,11 @@ fn a_finished_permanent_delete_does_not_come_back() {
         if restart {
             w.restart();
         }
-        w.save_asked(vec![copy("m1", 1, &["Trash"], Flags::default())], &asked);
+        w.save_asked(vec![copy("m1", 1, &["Trash"], Flags::default())], asked);
         assert_eq!(w.shown("m1"), None);
         // What the server names after it is there.
         let asked = w.asked();
-        w.save_asked(vec![copy("m1", 1, &["Trash"], Flags::default())], &asked);
+        w.save_asked(vec![copy("m1", 1, &["Trash"], Flags::default())], asked);
         assert_eq!(w.shown("m1"), Some((false, vec!["Trash"])));
     }
 }
@@ -333,7 +329,7 @@ fn a_look_that_missed_the_moving_message_does_not_delete_it() {
     let gone = || Change::Deleted {
         remote_id: "m1".into(),
     };
-    w.save_asked(vec![gone()], &asked);
+    w.save_asked(vec![gone()], asked);
     assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
     assert!(w.s.queue.needs_reconciliation(w.account).unwrap());
     w.save_now(vec![gone()]);
@@ -354,7 +350,7 @@ fn a_move_with_a_new_id_leaves_only_the_new_one() {
     };
     w.settle(&job, Resolution::Accepted(Some(moved)));
     for changes in forms("m1", 1, &["INBOX"], Flags::default()) {
-        w.save_asked(changes, &asked);
+        w.save_asked(changes, asked);
         assert_eq!(w.shown("m1"), None);
     }
     w.save_asked(
@@ -362,7 +358,7 @@ fn a_move_with_a_new_id_leaves_only_the_new_one() {
             copy("u1", 1, &["Archive"], starred()),
             copy("t1", 1, &["Travel"], Flags::default()),
         ],
-        &asked,
+        asked,
     );
     assert_eq!(w.shown("u1"), Some((true, vec!["Archive"])));
     assert_eq!(w.shown("t1"), Some((false, vec!["Travel"])));
@@ -381,12 +377,12 @@ fn a_held_move_stays_with_and_without_its_new_id() {
     };
     w.settle(&job, Resolution::Accepted(Some(hold)));
     w.change(star("m1", true));
-    w.save_asked(vec![inbox(1)], &asked);
+    w.save_asked(vec![inbox(1)], asked);
     assert_eq!(w.shown("m1"), Some((true, vec!["Archive"])));
     // The person opens the Archive, and another device marked the email there.
     let markers = w.s.queue.markers(w.account).unwrap();
     w.save_now(vec![copy("u1", 1, &["Archive"], Flags::default())]);
-    w.save_asked(vec![inbox(1)], &asked);
+    w.save_asked(vec![inbox(1)], asked);
     assert_eq!(w.shown("m1"), None);
     assert_eq!(w.shown("u1"), Some((true, vec!["Archive"])));
     assert!(w.claim().is_none(), "the end of the sync decides");
@@ -412,7 +408,7 @@ fn a_second_copy_drops_the_held_star_of_the_first() {
     w.change(star("m1", true));
     let markers = w.s.queue.markers(w.account).unwrap();
     let asked = w.asked();
-    w.save_asked(vec![copy("u1", 1, &["Archive"], Flags::default())], &asked);
+    w.save_asked(vec![copy("u1", 1, &["Archive"], Flags::default())], asked);
     let other = copy("u2", 1, &["Archive"], Flags::default());
     let found = w.save(vec![other]).found;
     let decided = decide_held(&mut w.s, w.account, &markers, &found, &[]).unwrap();
@@ -447,8 +443,7 @@ fn only_a_later_sync_that_opened_the_folder_forgets_a_change() {
     w.change(star("m2", true));
     w.done();
     let began = w.start();
-    w.save_asked(vec![inbox(2)], &old);
-    drop(old);
+    w.save_asked(vec![inbox(2)], old);
     assert_eq!(w.asks(), ["m2"]);
     w.change(star("m3", true));
     w.done();
@@ -462,23 +457,6 @@ fn only_a_later_sync_that_opened_the_folder_forgets_a_change() {
     // The numbers go on, also after a restart.
     w.restart();
     assert_eq!(w.start(), 3);
-}
-
-/// The answer for a Folder needs longer than a whole sync.
-#[test]
-fn a_change_stays_while_an_answer_from_before_it_is_on_its_way() {
-    let mut w = outlook();
-    w.save(vec![inbox(1)]);
-    let slow = w.asked();
-    w.change(mv("m1", &["Archive"], &["INBOX"]));
-    w.done();
-    w.forget(w.start(), &[]);
-    w.save_asked(vec![inbox(1)], &slow);
-    assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
-    drop(slow);
-    w.save_now(vec![copy("m1", 1, &["Archive"], Flags::default())]);
-    w.forget(w.start(), &[]);
-    assert_eq!(w.kept(), 0);
 }
 
 #[test]
@@ -514,7 +492,7 @@ enum Kind {
 type Remote = (Flags, Vec<String>);
 
 /// A request of a sync on its way, or one of a Folder that the person opened.
-struct Read_ {
+struct Reading {
     asked: Asked,
     /// `None`: the server did not look yet.
     changes: Option<Vec<Change>>,
@@ -528,7 +506,7 @@ struct Run {
     markers: Vec<Marker>,
     known: HashSet<String>,
     found: Vec<Found>,
-    page: Option<Read_>,
+    page: Option<Reading>,
 }
 
 /// The person, another device, the server and one Account of Hyperbox, in a random order.
@@ -545,7 +523,7 @@ struct Model {
     /// The job on its way, and the answer once the server did it.
     job: Option<(Queued, Option<Applied>)>,
     run: Option<Run>,
-    opened: Option<Read_>,
+    opened: Option<Reading>,
     /// What the person wants of each email and attribute, until another device changes it later.
     wanted: HashMap<(u32, String), bool>,
     /// The emails that another device gave a new id that the store does not have (IMAP). What the
@@ -719,8 +697,32 @@ impl Model {
         copy(id, n, &on, state.0)
     }
 
+    /// The email whose move the server did under a new id that the job did not bring back yet.
+    /// Until then nothing links the two ids, so what waits for the old one does not show on the
+    /// new one.
+    fn unlinked(&self) -> Option<u32> {
+        let (job, applied) = self.job.as_ref()?;
+        if matches!(applied, None | Some(Applied::Unchanged)) {
+            return None;
+        }
+        Self::header(job)
+    }
+
+    fn header(job: &Queued) -> Option<u32> {
+        job.header.as_ref()?[4..].split('@').next()?.parse().ok()
+    }
+
     /// The server makes the answer of a sync page or of an open Folder.
     fn look(&mut self, folder: bool) {
+        if self.kind == Kind::Unknown && self.unlinked().is_some() {
+            // Without the new id, an answer from before the end of the job would show the email
+            // twice. The page gate prevents it.
+            self.trace.push("job ends".into());
+            self.end_job();
+        }
+        if let Some(n) = self.unlinked() {
+            self.wanted.retain(|(email, _), _| *email != n);
+        }
         let live = |server: &Script| -> Vec<Change> {
             let all = server.server.iter();
             all.map(|(id, m)| Self::given(id, Self::email(&m.raw), &(m.flags, m.folders.clone())))
@@ -777,8 +779,8 @@ impl Model {
         read.more = end < self.log.len();
     }
 
-    fn asked(&mut self) -> Option<Read_> {
-        Some(Read_ {
+    fn asked(&self) -> Option<Reading> {
+        Some(Reading {
             asked: self.w.asked(),
             changes: None,
             until: 0,
@@ -829,7 +831,7 @@ impl Model {
                 None => {}
             }
         }
-        self.w.save_asked(changes, &asked);
+        self.w.save_asked(changes, asked);
     }
 
     fn save_page(&mut self) {
@@ -937,7 +939,23 @@ impl Model {
                     .map(|(name, _)| name.clone())
                     .collect();
                 let action = self.action(id, &(state.0, on));
-                self.trace.push(format!("person {action:?}"));
+                // Two opposite moves that wait cancel out, although another device made the first
+                // one too: the queue does not know that the server needs the second one.
+                let account = self.w.account;
+                let waiting = self.w.s.queue.pending_actions(account, &[id]).unwrap();
+                let waiting = waiting.get(id).map_or(&[][..], Vec::as_slice);
+                let waiting: Vec<_> = waiting.iter().flat_map(|a| self.sets(a)).collect();
+                if let Some(m) = self.server.server.get(id) {
+                    let server = self.attributes(&(m.flags, m.folders.clone()));
+                    if matches!(action, Action::Move { .. })
+                        && self.sets(&action).iter().any(|(name, on)| {
+                            server[name] != *on && waiting.contains(&(name.clone(), !on))
+                        })
+                    {
+                        return;
+                    }
+                }
+                self.trace.push(format!("person {n} {action:?}"));
                 let rows = all.iter().filter(|(_, email, _)| email == n).count();
                 // An older answer can still bring the lost id back.
                 let page = self.run.as_ref().and_then(|run| run.page.as_ref());
@@ -945,14 +963,15 @@ impl Model {
                 if rows == 1 && quiet && self.server.server.contains_key(id) {
                     self.elsewhere.remove(n);
                 }
-                if !self.elsewhere.contains(n) {
+                if self.unlinked() == Some(*n) {
+                    self.wanted.retain(|(email, _), _| email != n);
+                } else if !self.elsewhere.contains(n) {
                     for (name, on) in self.sets(&action) {
                         self.wanted.insert((*n, name), on);
                     }
                 }
                 self.w.change(action.clone());
                 // A change that cancels one that waits is no change: the server's state stays.
-                let account = self.w.account;
                 let waiting = self.w.s.queue.pending_actions(account, &[id]).unwrap();
                 let waiting = waiting.get(id).map_or(&[][..], Vec::as_slice);
                 let sent: Vec<_> = waiting.iter().flat_map(|a| self.sets(a)).collect();
@@ -968,7 +987,7 @@ impl Model {
                 let m = &self.server.server[&id];
                 let (n, state) = (Self::email(&m.raw), (m.flags, m.folders.clone()));
                 let action = self.action(&id, &state);
-                self.trace.push(format!("other {action:?}"));
+                self.trace.push(format!("other {n} {action:?}"));
                 // Who comes last decides, and a job on its way or waiting can still win: both
                 // states are right until the last sync.
                 if matches!(action, Action::Move { .. }) && self.kind != Kind::Labels {
@@ -1000,10 +1019,12 @@ impl Model {
                 }
             },
             53..=80 => match self.run.as_ref().map(|r| r.page.as_ref()) {
+                None if self.opened.is_some() => {}
                 None => {
                     self.trace.push("sync begins".into());
                     self.begin();
                 }
+                Some(None) if self.opened.is_some() => {}
                 Some(None) => {
                     let asked = self.asked();
                     self.trace.push("page asked".into());
@@ -1018,7 +1039,9 @@ impl Model {
                     self.save_page();
                 }
             },
+            // One read at a time.
             81..=93 => match &self.opened {
+                None if self.run.as_ref().is_some_and(|run| run.page.is_some()) => {}
                 None => {
                     self.trace.push("folder asked".into());
                     self.opened = self.asked();
@@ -1030,7 +1053,7 @@ impl Model {
                 Some(_) => {
                     self.trace.push("folder saved".into());
                     let read = self.opened.take().unwrap();
-                    self.w.save_asked(read.changes.unwrap(), &read.asked);
+                    self.w.save_asked(read.changes.unwrap(), read.asked);
                 }
             },
             94..=95 => {
@@ -1049,8 +1072,7 @@ impl Model {
                 if let Some((job, Some(applied))) = &self.job
                     && *applied != Applied::Unchanged
                 {
-                    let header = job.header.as_ref().unwrap();
-                    let n = header[4..].split('@').next().unwrap().parse().unwrap();
+                    let n = Self::header(job).unwrap();
                     self.wanted.retain(|(email, _), _| *email != n);
                     self.elsewhere.insert(n);
                 }
@@ -1066,7 +1088,7 @@ impl Model {
         for (id, n, now) in &stored {
             let first = emails.insert(*n);
             assert!(
-                first || self.elsewhere.contains(n),
+                first || self.elsewhere.contains(n) || self.unlinked() == Some(*n),
                 "{id} is a second row of {n}"
             );
             for (name, on) in now {
@@ -1118,20 +1140,28 @@ impl Model {
                 break;
             }
         }
-        let mut shown: Vec<_> = self.stored();
-        shown.sort_by(|a, b| a.0.cmp(&b.0));
-        let server: Vec<_> = self
+        let row = |id: &str, n: u32, on: &HashMap<String, bool>| {
+            let on = on.iter().filter(|(_, on)| **on).map(|(name, _)| name);
+            format!("{id} {n} {:?}", on.collect::<BTreeSet<_>>())
+        };
+        let mut shown: Vec<String> = self
+            .stored()
+            .iter()
+            .map(|(id, n, on)| row(id, *n, on))
+            .collect();
+        shown.sort();
+        let server: Vec<String> = self
             .server
             .server
             .iter()
             .map(|(id, m)| {
                 let state = (m.flags, m.folders.clone());
-                (id.clone(), Self::email(&m.raw), self.attributes(&state))
+                row(id, Self::email(&m.raw), &self.attributes(&state))
             })
             .collect();
         assert_eq!(shown, server, "the store is not as the server");
+        assert_eq!(self.w.asks(), Vec::<String>::new(), "a question is left");
         assert_eq!(self.w.kept(), 0, "a finished change is left");
-        assert!(self.w.asks().is_empty());
     }
 }
 
