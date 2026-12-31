@@ -147,8 +147,7 @@ impl CopyMarks {
         let origins = self.recent.origins();
         let name = |id: &str| {
             let known = known?;
-            let name = known.name(known.place(id)?, &messages)?;
-            Some(self.recent.name_now(name))
+            known.name(known.place(id)?, &messages)
         };
         let mut listed = HashSet::new();
         uids.map(|uid| {

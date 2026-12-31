@@ -14,7 +14,7 @@ use hyperbox_core::contract::Error;
 use hyperbox_core::contract::source::{Action, Applied, MailSource};
 use hyperbox_imap::ImapSource;
 
-use crate::imap::{PLAIN, World, sync_all};
+use crate::imap::{PLAIN, World, new_messages, sync_all};
 
 /// `Projects/Ärger & Reise`, as IMAP writes it.
 const NAMED: &str = "Projects/&AMQ-rger &- Reise";
@@ -157,10 +157,10 @@ impl ListFixture for Fixture {
         }
     }
 
-    fn change_after(&self, _: usize, leaves: &str, comes: usize) {
-        let (gmail, leaves) = (self.gmail, leaves.to_owned());
+    fn change_after(&self, _: usize, leave: &[String], comes: usize) {
+        let (gmail, leave) = (self.gmail, leave.to_owned());
         let change = move |s: &mut Server| {
-            take_away(s, &leaves);
+            leave.iter().for_each(|id| take_away(s, id));
             put(s, gmail, "INBOX", comes, true);
         };
         self.imap.lock().before = Some(("UID SEARCH".into(), Box::new(change)));
@@ -189,10 +189,22 @@ async fn a_copy_has_the_id_of_its_message() {
         assert_eq!(one, "INBOX/101:1");
         s.copy("INBOX", 1, "Archive");
         put(&mut s, false, "Archive", 2, true);
+        s.copy("Archive", 2, "Archive");
     }
     let source = world.source();
-    let (_, cursor) = sync_all(&source, None, 10).await;
-    let both = named(["INBOX/101:1", "Archive/102:2"]);
+    let (calls, cursor) = sync_all(&source, None, 10).await;
+    let both: BTreeSet<String> = (calls.iter())
+        .flat_map(|changes| new_messages(changes))
+        .map(|message| message.remote_id.clone())
+        .collect();
+    let twin = both.iter().find(|id| id.starts_with("Archive/")).unwrap();
+    assert_eq!(both, named(["INBOX/101:1", twin]));
+    let list = source.folder_ids("Archive", false).await.unwrap();
+    assert_eq!(
+        list.len(),
+        2,
+        "an email with two copies is there once: {list:?}"
+    );
     assert_eq!(ids(&source, "Archive").await, both);
 
     // The store has the id of before the move until the next sync.
@@ -220,7 +232,7 @@ async fn a_copy_has_the_id_of_its_message() {
         panic!("the message has no new id");
     };
     assert_eq!(ids(&source, "Trash").await, named([&*new]));
-    assert_eq!(ids(&source, "Archive").await, named(["Archive/102:2"]));
+    assert_eq!(ids(&source, "Archive").await, named([twin]));
 }
 
 #[tokio::test]
@@ -249,4 +261,24 @@ async fn a_server_that_refuses_its_own_esearch_gets_a_plain_search() {
         .fail_next("UID SEARCH RETURN", "BAD unknown search key");
     assert_eq!(ids(&source, "INBOX").await, named(["INBOX/101:1"]));
     assert_eq!(world.imap.lock().logged("UID SEARCH").len(), 2);
+}
+
+#[tokio::test]
+async fn an_esearch_that_does_not_name_all_gets_a_plain_search() {
+    let world = World::new(&["ESEARCH"]).await;
+    let source = world.source();
+    for n in 1..=3 {
+        put(&mut world.imap.lock(), false, "INBOX", n, true);
+    }
+    let all = named(["INBOX/101:1", "INBOX/101:2", "INBOX/101:3"]);
+    for answer in [
+        "COUNT 3 ALL 1:2",
+        "COUNT 3",
+        "ALL 1:2",
+        "COUNT 4000000000 ALL 1:4000000000",
+    ] {
+        world.imap.lock().extended_answer = Some(answer.into());
+        let unread = source.folder_ids("INBOX", true).await.unwrap();
+        assert_eq!(unread.into_iter().collect::<BTreeSet<_>>(), all, "{answer}");
+    }
 }

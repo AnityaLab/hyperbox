@@ -66,12 +66,12 @@ impl ListFixture for Fixture {
         }
     }
 
-    fn change_after(&self, page: usize, leaves: &str, comes: usize) {
+    fn change_after(&self, page: usize, leave: &[String], comes: usize) {
         // The email that comes was somewhere else until now.
         let comes = self.add(Place::Named, comes..comes + 1, true).remove(0);
-        let leaves = leaves.to_owned();
+        let leave = leave.to_owned();
         self.0.state().lists.change_after(page, move |state| {
-            state.delete(&leaves);
+            leave.iter().for_each(|id| state.delete(id));
             state.move_to(&comes, INBOX);
         });
     }

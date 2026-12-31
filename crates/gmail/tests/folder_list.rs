@@ -67,10 +67,10 @@ impl ListFixture for Fixture {
         }
     }
 
-    fn change_after(&self, page: usize, leaves: &str, comes: usize) {
-        let leaves = leaves.to_owned();
+    fn change_after(&self, page: usize, leave: &[String], comes: usize) {
+        let leave = leave.to_owned();
         self.0.mailbox().lists.change_after(page, move |mailbox| {
-            mailbox.delete(&leaves);
+            leave.iter().for_each(|id| mailbox.delete(id));
             put(mailbox, "INBOX", comes, true);
         });
     }

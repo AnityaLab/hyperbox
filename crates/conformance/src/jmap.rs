@@ -118,6 +118,8 @@ pub struct JmapState {
     sets: usize,
     /// The requests with an `Email/query`.
     pub lists: ListPages<JmapState>,
+    /// An `Email/query` in a mailbox that is not there finds nothing. `false`: it is an error.
+    pub gone_is_empty: bool,
     /// The highest `limit` of an `Email/query`.
     pub max_query: Option<usize>,
     /// Raw messages by blob id.
@@ -281,6 +283,7 @@ impl FakeJmap {
             delay: Duration::ZERO,
             sets: 0,
             lists: ListPages::default(),
+            gone_is_empty: false,
             max_query: None,
             blobs: HashMap::new(),
             download_redirect: None,
@@ -715,7 +718,8 @@ fn method(
             );
             let mailbox = args["filter"]["inMailbox"].as_str();
             let without = args["filter"]["notKeyword"].as_str();
-            if mailbox.is_some_and(|id| !state.mailboxes.iter().any(|m| m["id"] == id)) {
+            let known = |id: &str| state.mailboxes.iter().any(|m| m["id"] == id);
+            if !state.gone_is_empty && mailbox.is_some_and(|id| !known(id)) {
                 return Err("invalidArguments".into());
             }
             let mut found: Vec<&Value> = state

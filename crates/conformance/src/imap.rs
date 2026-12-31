@@ -89,6 +89,8 @@ pub struct Server {
     /// A SEARCH that finds nothing answers only its tagged OK, with no `* SEARCH` line
     /// (iCloud).
     pub search_omits_empty: bool,
+    /// The answer to a search with `RETURN`, after its tag and `UID`, in the place of the right one.
+    pub extended_answer: Option<String>,
     /// Uppercase search keys (e.g. `"OR"`, `"HEADER"`, `"UID"`, `"SINCE"`) that `UID SEARCH`
     /// refuses with `search_refusal`.
     pub reject_search_keys: Vec<String>,
@@ -325,6 +327,7 @@ impl FakeImap {
             before: None,
             offer_starttls: true,
             search_omits_empty: false,
+            extended_answer: None,
             reject_search_keys: Vec::new(),
             search_refusal: "BAD invalid command or parameters".into(),
             inject_after_starttls: None,
@@ -889,11 +892,12 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                     .map(|m| m.uid.to_string())
                     .collect();
                 if extended {
-                    out += &format!("* ESEARCH (TAG \"{tag}\") UID COUNT {}", uids.len());
+                    let mut found = format!("COUNT {}", uids.len());
                     if !uids.is_empty() {
-                        out += &format!(" ALL {}", uids.join(","));
+                        found += &format!(" ALL {}", uids.join(","));
                     }
-                    out += "\r\n";
+                    let found = server.extended_answer.as_ref().unwrap_or(&found);
+                    out += &format!("* ESEARCH (TAG \"{tag}\") UID {found}\r\n");
                 } else if !(uids.is_empty() && server.search_omits_empty) {
                     out += &format!("* SEARCH {}\r\n", uids.join(" "))
                         .replace("SEARCH \r\n", "SEARCH\r\n");

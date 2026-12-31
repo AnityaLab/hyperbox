@@ -71,10 +71,10 @@ impl ListFixture for Fixture {
         }
     }
 
-    fn change_after(&self, page: usize, leaves: &str, comes: usize) {
-        let leaves = leaves.to_owned();
+    fn change_after(&self, page: usize, leave: &[String], comes: usize) {
+        let leave = leave.to_owned();
         self.0.state().lists.change_after(page, move |state| {
-            state.emails.retain(|e| e["id"] != *leaves);
+            (state.emails).retain(|e| !leave.iter().any(|id| e["id"] == **id));
             put(state, "mb-inbox", comes, true);
         });
     }
@@ -108,4 +108,13 @@ async fn an_empty_page_before_the_total_is_no_end() {
     fixture.0.state().max_query = Some(0);
     let list = fixture.source().folder_ids("mb-inbox", false).await;
     assert!(matches!(list, Err(Error::Server { .. })), "{list:?}");
+}
+
+/// RFC 8621 does not say what a query in a mailbox that is gone gives.
+#[tokio::test]
+async fn a_folder_that_is_gone_is_not_an_empty_one() {
+    let fixture = build().await;
+    fixture.0.state().gone_is_empty = true;
+    let list = fixture.source().folder_ids("mb-gone", false).await;
+    assert!(matches!(list, Err(Error::NotFound(_))), "{list:?}");
 }

@@ -147,9 +147,9 @@ pub trait ListFixture {
     fn small_pages(&self);
     /// Every request from the page `page` on is refused. `None`: the server works again.
     fn refuse(&self, refusal: Option<(usize, Refusal)>);
-    /// After `page`, the email `leaves` goes away, and the emails with these numbers come into the
-    /// Inbox.
-    fn change_after(&self, page: usize, leaves: &str, comes: usize);
+    /// After `page`, the emails `leave` go away, and the email with the number `comes` comes into
+    /// the Inbox.
+    fn change_after(&self, page: usize, leave: &[String], comes: usize);
     /// The requests since the last call.
     fn requests(&self) -> usize;
 }
@@ -264,14 +264,16 @@ pub async fn mail_comes_and_goes<F: ListFixture>(f: &F) {
     f.small_pages();
     let mut next = MANY;
     // The ends of the list and of its pages.
-    for leaves in [0, 499, 500, MANY - 501, MANY - 500, MANY - 6] {
+    for leaves in [0, 497, 499, MANY - 502, MANY - 500, MANY - 3] {
         for unread_only in [false, true] {
             for page in 1..F::PAGES.max(2) {
-                let gone = there.remove(leaves - leaves.min(1));
+                // More than one: the email that comes can hide that one went.
+                let at = leaves.min(there.len() - 3);
+                let gone: Vec<String> = there.drain(at..at + 3).collect();
                 f.change_after(page, &gone, next);
                 next += 1;
                 let mut ids = list(f, Place::Inbox, unread_only).await;
-                ids.remove(&gone);
+                ids.retain(|id| !gone.contains(id));
                 let missed: Vec<_> = there.iter().filter(|id| !ids.contains(*id)).collect();
                 assert!(missed.is_empty(), "{leaves}, page {page}: {missed:?}");
                 assert!(ids.len() <= there.len() + 1);
