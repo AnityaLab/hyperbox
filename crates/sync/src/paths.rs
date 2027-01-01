@@ -1,13 +1,14 @@
-//! The new ids after the rename of a Folder whose id is its path (IMAP): the Folder, the Folders
-//! inside it and all their mail. Nothing downloads again.
+//! The new ids after the rename or the move of a Folder whose id is its path (IMAP): the Folder,
+//! the Folders inside it and all their mail. Nothing downloads again.
 //!
-//! The store and the queue are two files, so the change has two steps, and the row of the rename
-//! (`renames.rs`) says how far it is:
+//! The store and the queue are two files, so the change has two steps, and a row says how far it
+//! is: the one of the rename (`renames.rs`), or the sent one of the move (`folder_moves.rs`).
 //!
 //! 1. The row stands from before the request. After a stop the server can have the new paths, so
 //!    nothing of this Account goes to the server before [`FolderPaths::moved`] said it.
-//! 2. [`plan`] gives this file its new ids and saves the new ids of the store beside the row, in
-//!    one transaction.
+//! 2. [`plan`] gives this file its new ids and saves the new ids of the store in the row of the
+//!    rename, in one transaction. A move has no such row, so its plan makes one. The two never
+//!    wait at the same time.
 //! 3. [`Queue::recover_renames`] does the plan in the store, before any other use of it.
 //!
 //! When the store has a new id already (a list or a page of the new path came first, or the path
@@ -22,6 +23,7 @@ use hyperbox_core::contract::source::{Action, SyncCursor};
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_core::folder_path::Paths;
+use hyperbox_core::new_folder::Change;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -38,13 +40,14 @@ pub type Pair = (String, String);
 
 /// The side of the source: only it reads its cursor and the ids of its mail.
 pub trait FolderPaths: Send + Sync {
-    /// Asks the server which of the `stored` Folders it has on their new path. `folder` and `name`
-    /// are the ones of [`rename_folder`](hyperbox_core::contract::source::MailSource::rename_folder).
+    /// Asks the server which of the `stored` Folders it has on their new path. `folder` and
+    /// `change` are the ones of the request
+    /// ([`MailSource`](hyperbox_core::contract::source::MailSource)).
     fn moved<'a>(
         &'a self,
         stored: &'a [String],
         folder: &'a str,
-        name: &'a str,
+        change: Change<'a>,
     ) -> BoxFuture<'a, Result<Vec<Pair>>>;
     /// The `messages` that get a new id. All `folders` change at once.
     fn messages(&self, messages: &[String], folders: &[Pair]) -> Vec<Pair>;
@@ -70,7 +73,8 @@ pub(crate) struct Plan {
     pub ends: bool,
 }
 
-/// How far the rename is, for [`plan`].
+/// How far the rename or the move is, for [`plan`].
+#[derive(Default)]
 pub(crate) struct Progress {
     pub moved: Vec<Pair>,
     pub named: Option<(FolderId, String)>,
@@ -181,11 +185,7 @@ pub(crate) fn plan(
         )
         .db()?;
     }
-    tx.execute(
-        "UPDATE folder_renames SET plan = ? WHERE account = ?",
-        params![json(&plan)?, account.0],
-    )
-    .db()?;
+    save_plan(&tx, account, &plan)?;
     tx.commit().db()?;
     s.queue.renames_pending = true;
     Ok(folders)
@@ -211,13 +211,25 @@ const MESSAGES: [(&str, &str, bool); 14] = [
 ];
 
 /// The columns with the id of a Folder.
-const FOLDERS: [(&str, &str, bool); 5] = [
+const FOLDERS: [(&str, &str, bool); 6] = [
     ("deletes", "place", false),
     ("hidden_changes", "remote_id", false),
     ("folder_moves", "remote_id", true),
     ("folder_moves", "old_parent", false),
     ("folder_moves", "parent", false),
+    ("folder_moves", "back", false),
 ];
+
+/// The plan of a rename goes into its row, and the one of a move makes the row.
+fn save_plan(conn: &Connection, account: AccountId, plan: &Plan) -> Result<()> {
+    conn.execute(
+        "INSERT INTO folder_renames (account, remote_id, name, plan) VALUES (?, '', '', ?)
+         ON CONFLICT (account) DO UPDATE SET plan = excluded.plan",
+        params![account.0, json(plan)?],
+    )
+    .db()
+    .map(drop)
+}
 
 impl Queue {
     /// Each id of a Message that this file names, also of one that the store does not have.
@@ -237,10 +249,7 @@ impl Queue {
 
     /// A plan that changes no id.
     fn save_rename_plan(&mut self, account: AccountId, plan: &Plan) -> Result<()> {
-        let sql = "UPDATE folder_renames SET plan = ? WHERE account = ?";
-        self.conn
-            .execute(sql, params![json(plan)?, account.0])
-            .db()?;
+        save_plan(&self.conn, account, plan)?;
         self.renames_pending = true;
         Ok(())
     }
