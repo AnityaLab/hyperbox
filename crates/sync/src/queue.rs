@@ -231,6 +231,7 @@ pub struct Queue {
     /// The small changes that go before a large one (`Queue::claim_group`), by Account. In
     /// memory: after a restart all changes go in their order.
     pub(crate) small: HashMap<AccountId, Small>,
+    pub(crate) labels: crate::label_deletes::Ended,
 }
 
 impl Queue {
@@ -329,6 +330,10 @@ impl Queue {
             if version < 25 {
                 tx.execute_batch(crate::folder_moves::SCHEMA).db()?;
             }
+            if version < 26 {
+                tx.execute_batch(crate::folder_moves::SCHEMA_26).db()?;
+                tx.execute_batch(crate::label_deletes::SCHEMA).db()?;
+            }
             if version < 27 {
                 tx.execute_batch(crate::paths::SCHEMA).db()?;
             }
@@ -363,6 +368,7 @@ impl Queue {
              UPDATE actions SET state = 'queued' WHERE state = 'sending';",
         )
         .db()?;
+        tx.execute_batch(crate::label_deletes::RELEASE_ALL).db()?;
         crate::progress::recover(&tx)?;
         tx.commit().db()?;
         conn.pragma_update(None, "foreign_keys", true).db()?;
@@ -377,6 +383,7 @@ impl Queue {
             outcomes: Outcomes::new(Clock::new()),
             taken: HashMap::new(),
             small: HashMap::new(),
+            labels: Default::default(),
         })
     }
 
@@ -999,6 +1006,8 @@ impl Queue {
             "hidden_changes",
             "folder_renames",
             "folder_moves",
+            "label_deletes",
+            "label_delete_emails",
             "older",
             "draft_imports",
             "draft_retirements",
@@ -1350,7 +1359,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(&format!(
-            "DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread; DROP TABLE actions;
              {}
              PRAGMA user_version=12;
@@ -1427,7 +1436,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
-            "DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread;
              PRAGMA user_version=11;
              INSERT INTO draft_mirrors(account,key,revision,deleted,pending,first_pending,due,attempted,location_revision,location) VALUES
@@ -1546,7 +1555,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; DROP TABLE imip_sent;
                  PRAGMA user_version=6;",
@@ -1580,7 +1589,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; PRAGMA user_version=7;",
             )

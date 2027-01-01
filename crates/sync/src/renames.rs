@@ -140,6 +140,15 @@ pub(crate) fn unfinished() -> Error {
     }
 }
 
+/// The remote id of the folder around `folder`.
+fn parent_of(s: &mut State, account: AccountId, folder: FolderId) -> Result<Option<String>> {
+    let list = s.store.folders(account)?;
+    let row = list.iter().find(|f| f.id == folder);
+    let parent = row.and_then(|row| row.parent);
+    let parent = list.iter().find(|f| Some(f.id) == parent);
+    Ok(parent.map(|f| f.remote_id.clone()))
+}
+
 impl Queue {
     pub(crate) fn folder_rename(&self, account: AccountId) -> Result<Option<(String, String)>> {
         self.conn
@@ -185,6 +194,8 @@ impl Worker {
         self.finish_rename().await?;
         // The server compares the name with the folders beside it, so it needs the new place.
         self.finish_folder_moves().await?;
+        let parent = self.db.call(move |s| parent_of(s, account, folder));
+        self.free_the_name(parent.await?, &name).await?;
 
         let wanted = name.clone();
         let remote_id = self
