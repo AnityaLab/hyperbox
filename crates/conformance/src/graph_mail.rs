@@ -230,6 +230,11 @@ pub struct MailState {
     pub refused_folder_delta: Option<(u16, &'static str)>,
     /// The folder delta gives a row for a folder with new mail.
     pub counts_in_delta: bool,
+    /// A moved folder gets a new id. Microsoft says that it keeps its id, so only a test of the
+    /// worst case sets this (`write.rs`).
+    pub new_ids_for_moves: bool,
+    /// The status of the next folder moves, which change nothing (`write.rs`).
+    pub move_answers: VecDeque<u16>,
     /// The next this many writes are made, and then answered 504 (`write.rs`).
     pub lost_writes: usize,
     /// The writes answered normally before [`MailState::lost_writes`] starts to cut answers.
@@ -294,6 +299,25 @@ pub struct Upload {
 }
 
 impl MailState {
+    /// The folder `old` has the id `new` from now on, for its messages and its folders too.
+    fn give_id(&mut self, old: &str, new: &str) {
+        for folder in &mut self.folders {
+            if folder.id == old {
+                folder.id = new.into();
+            }
+            if folder.parent.as_deref() == Some(old) {
+                folder.parent = Some(new.into());
+            }
+        }
+        let inside: Vec<String> = (self.messages.iter())
+            .filter(|(_, m)| m.folder == old && !m.deleted)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in inside {
+            self.move_to(&id, new);
+        }
+    }
+
     /// Moves a message to `folder` (another device); its id stays.
     pub fn move_to(&mut self, id: &str, folder: &str) {
         self.version += 1;
