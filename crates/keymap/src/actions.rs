@@ -107,6 +107,7 @@ pub const ACTIONS: &[ActionDef] = &[
     action("folders.create", &[Mail], &["Ctrl+Shift+N"]),
     action("folders.rename", &[Mail], &["F2"]),
     action("folders.hide", &[Mail], &[]),
+    action("folders.empty", &[Mail], &[]),
     action("mail.compose", &[Mail], &["C"]),
     action("mail.reply", &[Mail], &["R"]),
     action("mail.replyAll", &[Mail], &["Shift+R"]),

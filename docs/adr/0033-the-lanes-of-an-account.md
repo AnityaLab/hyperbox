@@ -20,6 +20,7 @@ A person moves 50,000 emails. New mail, a folder that they open and the search m
 
 ### Both locks
 Nothing else of the account runs during these:
+- **The count of the emails that a delete of a whole folder takes.**
 - **A change of a whole folder and its Undo**, from the list until the jobs are in the queue. A job that ends between the list and the plan is in neither of them.
 - **The copy of a draft.** The server gives it a new id, and a page with that id must not come before the id is saved.
 - **The end of the account's tasks**, when the person removes the account.
@@ -41,6 +42,7 @@ A read can begin before a change and end after it. Each place that saves an answ
 | A folder list and a hidden folder | The hides that ended since the request go on top of the list (`DoneHides`), then the ones that wait. |
 | A folder list and a rename of a folder | The folder keeps its id (ADR 0006), so a rename needs no lock. A rename that waits is tried once in each round of the Read lane, before the list, and the store keeps the names until it ends (`renames.rs`). |
 | The list of a whole folder | Both locks. |
+| The progress of a large change | One lane at a time, from the read of the numbers to the last event (`progress.rs`). |
 | A blocked account, or a refused sign-in | Both lanes wait. The jobs stay in the queue. |
 | The account is removed, or the app closes | The requests are dropped and both locks are taken, so no save comes later. |
 | The app stops in the middle of a change | The job is still in the queue and goes again. The change is safe two times. |

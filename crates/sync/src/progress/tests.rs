@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use hyperbox_conformance::engine::outlook_account;
 use hyperbox_conformance::mail::{Fake, imap_folders, inbox};
+use hyperbox_core::contract::Error;
 use hyperbox_core::contract::session::Session;
 use hyperbox_store::SqliteStore;
 
@@ -94,7 +95,8 @@ async fn no_lane_tells_a_change_after_its_end() {
     run("DELETE FROM actions; UPDATE folder_changes SET done = 2")
         .await
         .unwrap();
-    let mut changes_lane = pin!(worker.tell_progress(true));
+    *worker.refused() = Some(Error::Rejected("no permission".into()));
+    let mut changes_lane = pin!(worker.tell_end_of_queue());
     // It waits for the other one: then only the order of the two below is left.
     let alone = tokio::time::timeout(Duration::from_millis(200), changes_lane.as_mut()).await;
     read_lane.await;
@@ -104,11 +106,15 @@ async fn no_lane_tells_a_change_after_its_end() {
 
     let mut told = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let Event::LargeChange(change) = event {
-            assert_eq!(change.id, id);
-            told.push((change.done, change.ended));
+        match event {
+            Event::LargeChange(change) => {
+                assert_eq!(change.id, id);
+                told.push(Some((change.done, change.ended)));
+            }
+            Event::DeleteRefused { .. } => told.push(None),
+            _ => {}
         }
     }
-    assert_eq!(told, [(0, false), (2, true)]);
+    assert_eq!(told, [Some((0, false)), None, Some((2, true))]);
     engine.shutdown().await;
 }

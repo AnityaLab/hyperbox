@@ -795,16 +795,12 @@ impl Worker {
             self.emit(Event::ThreadsChanged { account });
         }
         if !matches!(sent, Ok(true)) {
-            let refused = self.refused().take();
-            if let Some(error) = refused {
-                self.emit(Event::DeleteRefused { account, error });
-            }
-            self.tell_progress(true).await;
+            self.tell_end_of_queue().await;
         }
         sent
     }
 
-    fn refused(&self) -> MutexGuard<'_, Option<Error>> {
+    pub(crate) fn refused(&self) -> MutexGuard<'_, Option<Error>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1176,6 +1172,8 @@ impl Worker {
             }
             Err(e) => log::warn!("account {}: the changes that were cut: {e}", account.0),
         }
+        // Their change can end here, and nobody tells the end before the refusal is noted.
+        let _told = self.told.lock().await;
         match (self.db)
             .call(move |s| refuse_stuck_deletes(s, account))
             .await

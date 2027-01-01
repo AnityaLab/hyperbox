@@ -154,7 +154,7 @@ mod tests {
     }
 
     /// Actions that start without a key: a menu has them, and a person can give them one.
-    const KEYLESS: &[&str] = &["folders.hide"];
+    const KEYLESS: &[&str] = &["folders.hide", "folders.empty"];
 
     #[test]
     fn every_action_has_a_key_in_every_preset() {
