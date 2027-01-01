@@ -13,7 +13,7 @@ use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 
 use crate::db::State;
-use crate::delta;
+use crate::delta::{self, Places};
 use crate::edits::{Intent, Projection};
 
 pub fn set_flags(s: &mut State, id: MessageId, changes: FlagChanges) -> Result<Changed> {
@@ -174,11 +174,7 @@ impl Plan {
     /// Whether each Message that changes is still as it was when the plan was made.
     fn fits(&self, store: &dyn Store) -> Result<bool> {
         for step in &self.steps {
-            let now = store.message_state(self.account, &step.remote_id)?;
-            let same = |(flags, folders): (Flags, Vec<FolderId>)| {
-                flags == step.flags && sorted(&folders) == sorted(&step.before)
-            };
-            if !now.is_some_and(same) {
+            if !step.fits(store, self.account)? {
                 return Ok(false);
             }
         }
@@ -278,17 +274,7 @@ fn archive(t: &ThreadFacts) -> Result<Plan> {
     let Some(inbox) = t.role(FolderRole::Inbox) else {
         return Ok(t.plan(Vec::new()));
     };
-    let archive = match t.account().semantics.archive {
-        ArchiveMode::RemoveInbox => None,
-        ArchiveMode::MoveToArchive => {
-            let target = t.archive_target();
-            Some(
-                target
-                    .folder()
-                    .ok_or_else(|| Error::Rejected(target.problem().unwrap_or_default().into()))?,
-            )
-        }
-    };
+    let archive = t.mailbox.archive()?;
     let add: Vec<&Folder> = archive.into_iter().collect();
     let always = archive.is_some_and(|f| f.role == Some(FolderRole::All));
     let in_inbox = t.messages.iter().filter(|m| m.folders.contains(&inbox.id));
@@ -343,7 +329,7 @@ fn folders(t: &ThreadFacts, add: &[FolderId], remove: &[FolderId]) -> Result<Pla
 /// Where a Message is. Of a Thread that moves out of a search, only the Messages in the first
 /// Place that has one move.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Place {
+pub(crate) enum Place {
     /// The Inbox, Archive or a Folder of the person; on Gmail also All Mail alone.
     Kept,
     /// Trash or Spam, also when it is in another Folder too.
@@ -354,7 +340,7 @@ enum Place {
 
 /// The Folders that the Message leaves only when it moves. All Mail, Starred and Important are
 /// views of the server.
-fn own_folders<'a>(m: &MessageMeta, folders: &'a [Folder]) -> Vec<&'a Folder> {
+pub(crate) fn own_folders<'a>(m: &MessageMeta, folders: &'a [Folder]) -> Vec<&'a Folder> {
     use FolderRole::{All, Important, Starred};
     folders
         .iter()
@@ -365,7 +351,7 @@ fn own_folders<'a>(m: &MessageMeta, folders: &'a [Folder]) -> Vec<&'a Folder> {
 
 /// The Place of a Message in the Folders `own`; none for a draft, which never moves. A discarded
 /// draft counts as deleted, so it comes back from Trash with its Thread.
-fn place(m: &MessageMeta, own: &[&Folder]) -> Option<Place> {
+pub(crate) fn place(m: &MessageMeta, own: &[&Folder]) -> Option<Place> {
     let has = |role| own.iter().any(|f| f.role == Some(role));
     if own.iter().any(|f| holds_deleted(f)) {
         Some(Place::Deleted)
@@ -379,7 +365,7 @@ fn place(m: &MessageMeta, own: &[&Folder]) -> Option<Place> {
 }
 
 /// Mail in Trash or Spam: a server deletes it after some time.
-fn holds_deleted(folder: &Folder) -> bool {
+pub(crate) fn holds_deleted(folder: &Folder) -> bool {
     matches!(folder.role, Some(FolderRole::Trash | FolderRole::Spam))
 }
 
@@ -522,35 +508,9 @@ fn move_back(
         return Err(Error::NotFound("The moved messages are gone.".into()));
     };
     let mailbox = mailboxes.get(store, first.account)?;
-    let all = &mailbox.folders;
-    let stayed = |m: &MessageMeta, got: &[FolderId]| {
-        let mut others = all
-            .iter()
-            .filter(|f| Some(f.id) != to && m.folders.contains(&f.id));
-        let mut there = to.iter().chain(got);
-        there.all(|f| m.folders.contains(f)) && !others.any(holds_deleted)
-    };
     let mut steps = Vec::new();
-    for (meta, moved) in found.iter().filter(|(m, back)| stayed(m, &back.got)) {
-        let pick = |ids: &[FolderId], inside: bool| {
-            let mine = all.iter().filter(|f| ids.contains(&f.id));
-            mine.filter(|f| meta.folders.contains(&f.id) == inside)
-                .collect::<Vec<_>>()
-        };
-        let (back, mut taken) = (pick(&moved.left, false), pick(&moved.got, true));
-        // All Mail holds each Message: no Message leaves it.
-        taken.retain(|f| f.role != Some(FolderRole::All));
-        if back.is_empty() && taken.is_empty() {
-            continue;
-        }
-        let step = step(meta, &back, &taken);
-        if step.after.is_empty() && !mailbox.account.semantics.no_folder {
-            return Err(Error::Rejected(
-                "The folder that the message left is gone. Move the message to another folder."
-                    .into(),
-            ));
-        }
-        steps.push(step);
+    for (meta, moved) in &found {
+        steps.extend(back_step(&mailbox, to, meta, &moved.left, &moved.got)?);
     }
     Ok(Plan {
         account: first.account,
@@ -558,26 +518,59 @@ fn move_back(
     })
 }
 
+/// [`move_back`] of one Message. `None`: it stays where it is.
+pub(crate) fn back_step(
+    mailbox: &Mailbox,
+    to: Option<FolderId>,
+    meta: &MessageMeta,
+    left: &[FolderId],
+    got: &[FolderId],
+) -> Result<Option<Step>> {
+    let all = &mailbox.folders;
+    let mut others = all
+        .iter()
+        .filter(|f| Some(f.id) != to && meta.folders.contains(&f.id));
+    let mut there = to.iter().chain(got);
+    if !there.all(|f| meta.folders.contains(f)) || others.any(holds_deleted) {
+        return Ok(None);
+    }
+    let pick = |ids: &[FolderId], inside: bool| {
+        let mine = all.iter().filter(|f| ids.contains(&f.id));
+        mine.filter(|f| meta.folders.contains(&f.id) == inside)
+            .collect::<Vec<_>>()
+    };
+    let (back, mut taken) = (pick(left, false), pick(got, true));
+    // All Mail holds each Message: no Message leaves it.
+    taken.retain(|f| f.role != Some(FolderRole::All));
+    if back.is_empty() && taken.is_empty() {
+        return Ok(None);
+    }
+    let step = step(meta, &back, &taken);
+    if step.after.is_empty() && !mailbox.account.semantics.no_folder {
+        return Err(Error::Rejected(
+            "The folder that the message left is gone. Move the message to another folder.".into(),
+        ));
+    }
+    Ok(Some(step))
+}
+
 /// [`Change::Trash`]: locally the Message is only in the Trash Folder (in no Folder when the Account
 /// has none); the server decides when it is gone.
 fn trash(t: &ThreadFacts) -> Plan {
     let trash = t.role(FolderRole::Trash).map(|f| f.id);
-    let steps = t
-        .messages
-        .iter()
-        .map(|m| {
-            let action = Action::Trash {
-                remote_id: m.remote_id.clone(),
-            };
-            let mut step = Step::new(m, trash.into_iter().collect(), action);
-            if trash.is_some_and(|id| m.folders.contains(&id)) {
-                // An undo leaves it in the trash.
-                step.moved = None;
-            }
-            step
-        })
-        .collect();
-    t.plan(steps)
+    t.plan(t.messages.iter().map(|m| trash_step(m, trash)).collect())
+}
+
+pub(crate) fn trash_step(m: &MessageMeta, trash: Option<FolderId>) -> Step {
+    let action = Action::Trash {
+        remote_id: m.remote_id.clone(),
+    };
+    let mut step = Step::new(m, trash.into_iter().collect(), action);
+    if trash.is_some_and(|id| m.folders.contains(&id)) {
+        // An undo leaves it in the trash.
+        step.moved = None;
+    }
+    step
 }
 
 /// One server draft to the trash, and the Folders it was in, for [`restore`]. The other Messages
@@ -616,36 +609,9 @@ fn restore(
         return Err(Error::NotFound("The deleted messages are gone.".into()));
     };
     let mailbox = mailboxes.get(store, first.account)?;
-    let all = &mailbox.folders;
-    let trash = all.iter().find(|f| f.role == Some(FolderRole::Trash));
-    let in_trash = |m: &MessageMeta| match trash {
-        Some(t) => m.folders.contains(&t.id),
-        None => m.folders.is_empty(),
-    };
     let mut steps = Vec::new();
-    for (meta, (_, folders)) in found.iter().filter(|(m, _)| in_trash(m)) {
-        let back: Vec<&Folder> = all.iter().filter(|f| folders.contains(&f.id)).collect();
-        let no_folder = mailbox.account.semantics.no_folder;
-        let mut add: Vec<&Folder> = back
-            .iter()
-            .copied()
-            .filter(|f| !server_fills(f, no_folder))
-            .collect();
-        if add.is_empty() && !no_folder {
-            // Only in a virtual mailbox: the server still needs a target.
-            add.clone_from(&back);
-        }
-        if add.is_empty() && !no_folder {
-            return Err(Error::Rejected(
-                "The folder of the deleted message is gone. Move the message from Trash.".into(),
-            ));
-        }
-        let action = Action::Move {
-            remote_id: meta.remote_id.clone(),
-            add: add.iter().map(|f| f.remote_id.clone()).collect(),
-            remove: trash.iter().map(|f| f.remote_id.clone()).collect(),
-        };
-        steps.push(Step::new(meta, back.iter().map(|f| f.id).collect(), action));
+    for (meta, (_, folders)) in &found {
+        steps.extend(restore_step(&mailbox, meta, folders)?);
     }
     Ok(Plan {
         account: first.account,
@@ -653,9 +619,54 @@ fn restore(
     })
 }
 
+/// [`restore`] of one Message. `None`: it stays where it is.
+pub(crate) fn restore_step(
+    mailbox: &Mailbox,
+    meta: &MessageMeta,
+    folders: &[FolderId],
+) -> Result<Option<Step>> {
+    let trash = mailbox.role(FolderRole::Trash);
+    let in_trash = match trash {
+        Some(t) => meta.folders.contains(&t.id),
+        None => meta.folders.is_empty(),
+    };
+    if !in_trash {
+        return Ok(None);
+    }
+    let all = mailbox.folders.iter();
+    let back: Vec<&Folder> = all.filter(|f| folders.contains(&f.id)).collect();
+    let no_folder = mailbox.account.semantics.no_folder;
+    let mut add: Vec<&Folder> = back
+        .iter()
+        .copied()
+        .filter(|f| !server_fills(f, no_folder))
+        .collect();
+    if add.is_empty() && !no_folder {
+        // Only in a virtual mailbox: the server still needs a target.
+        add.clone_from(&back);
+    }
+    if add.is_empty() && !no_folder {
+        return Err(Error::Rejected(
+            "The folder of the deleted message is gone. Move the message from Trash.".into(),
+        ));
+    }
+    let action = Action::Move {
+        remote_id: meta.remote_id.clone(),
+        add: add.iter().map(|f| f.remote_id.clone()).collect(),
+        remove: trash.iter().map(|f| f.remote_id.clone()).collect(),
+    };
+    let mut after: Vec<FolderId> = back.iter().map(|f| f.id).collect();
+    if no_folder {
+        // Gmail keeps the labels of a Message in the trash, also those that `folders` lacks.
+        let labels = meta.folders.iter().copied();
+        after.extend(labels.filter(|f| !folders.contains(f) && trash.is_none_or(|t| t.id != *f)));
+    }
+    Ok(Some(Step::new(meta, after, action)))
+}
+
 /// Folders that the server fills itself, so a move must not name them: Gmail's Sent, Drafts and
 /// All Mail labels (`no_folder`), and the virtual mailboxes of an IMAP server.
-fn server_fills(folder: &Folder, no_folder: bool) -> bool {
+pub(crate) fn server_fills(folder: &Folder, no_folder: bool) -> bool {
     match folder.role {
         Some(FolderRole::All) => true,
         Some(FolderRole::Sent | FolderRole::Drafts) => no_folder,
@@ -699,15 +710,15 @@ fn folder_change<'a>(
 }
 
 /// The change of one Message.
-struct Step {
-    remote_id: String,
+pub(crate) struct Step {
+    pub remote_id: String,
     flags: Flags,
     before: Vec<FolderId>,
     after: Vec<FolderId>,
     /// With the action that puts it there.
-    intent: Intent,
+    pub intent: Intent,
     /// What an undo takes back.
-    moved: Option<Moved>,
+    pub moved: Option<Moved>,
 }
 
 impl Step {
@@ -730,9 +741,37 @@ impl Step {
             moved: (!moved.left.is_empty() || !moved.got.is_empty()).then_some(moved),
         }
     }
+
+    /// A change of its flags. `None`: it has them already.
+    pub fn flags(m: &MessageMeta, changes: FlagChanges) -> Option<Self> {
+        let after = delta::with_changes(m.flags, changes);
+        if after == m.flags {
+            return None;
+        }
+        let action = Action::SetFlags {
+            remote_id: m.remote_id.clone(),
+            changes,
+        };
+        Some(Self {
+            remote_id: m.remote_id.clone(),
+            flags: m.flags,
+            before: m.folders.clone(),
+            intent: Intent::new(m, action, Projection::Flags(after)),
+            after: m.folders.clone(),
+            moved: None,
+        })
+    }
+
+    /// Whether the Message is still as it was when the step was made.
+    pub fn fits(&self, store: &dyn Store, account: AccountId) -> Result<bool> {
+        let now = store.message_state(account, &self.remote_id)?;
+        Ok(now.is_some_and(|(flags, folders)| {
+            flags == self.flags && sorted(&folders) == sorted(&self.before)
+        }))
+    }
 }
 
-fn step(m: &MessageMeta, add: &[&Folder], remove: &[&Folder]) -> Step {
+pub(crate) fn step(m: &MessageMeta, add: &[&Folder], remove: &[&Folder]) -> Step {
     let mut folders = m.folders.clone();
     folders.retain(|id| !remove.iter().any(|f| f.id == *id));
     for f in add {
@@ -787,9 +826,46 @@ fn apply(s: &mut State, plan: Plan) -> Result<Changed> {
 }
 
 /// An Account and its Folders.
-struct Mailbox {
-    account: Account,
-    folders: Vec<Folder>,
+pub(crate) struct Mailbox {
+    pub account: Account,
+    pub folders: Vec<Folder>,
+}
+
+impl Mailbox {
+    pub fn of(store: &dyn Store, id: AccountId) -> Result<Self> {
+        Ok(Self {
+            account: account(store, id)?,
+            folders: store.folders(id)?,
+        })
+    }
+
+    pub fn places(&self) -> Places {
+        Places::new(&self.folders, self.account.semantics.no_folder)
+    }
+
+    pub fn role(&self, role: FolderRole) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.role == Some(role))
+    }
+
+    pub fn folder(&self, id: FolderId) -> Result<&Folder> {
+        self.folders.iter().find(|f| f.id == id).ok_or_else(|| {
+            Error::Invalid("The folder is not in this account. Choose another folder.".into())
+        })
+    }
+
+    /// Where archive moves to: the Folder the person chose, else the Archive role, else a
+    /// Folder named "Archive", else `All` (`hyperbox_core::archive`). `None`: archive only takes
+    /// the Message out of the Inbox.
+    pub fn archive(&self) -> Result<Option<&Folder>> {
+        match self.account.semantics.archive {
+            ArchiveMode::RemoveInbox => Ok(None),
+            ArchiveMode::MoveToArchive => {
+                let target = archive::target(&self.account.settings, &self.folders);
+                let refused = || Error::Rejected(target.problem().unwrap_or_default().into());
+                target.folder().map(Some).ok_or_else(refused)
+            }
+        }
+    }
 }
 
 /// The ones that a change of many Threads needs, each read once.
@@ -801,10 +877,7 @@ impl Mailboxes {
         if let Some(known) = self.0.get(&id) {
             return Ok(Rc::clone(known));
         }
-        let mailbox = Rc::new(Mailbox {
-            account: account(store, id)?,
-            folders: store.folders(id)?,
-        });
+        let mailbox = Rc::new(Mailbox::of(store, id)?);
         self.0.insert(id, Rc::clone(&mailbox));
         Ok(mailbox)
     }
@@ -829,18 +902,13 @@ impl ThreadFacts {
     }
 
     fn role(&self, role: FolderRole) -> Option<&Folder> {
-        self.mailbox.folders.iter().find(|f| f.role == Some(role))
+        self.mailbox.role(role)
     }
 
     fn folder(&self, id: FolderId) -> Result<&Folder> {
-        let mut folders = self.mailbox.folders.iter();
-        folders.find(|f| f.id == id).ok_or_else(|| {
-            Error::Invalid("The folder is not in this account. Choose another folder.".into())
-        })
+        self.mailbox.folder(id)
     }
 
-    /// Where archive moves to: the Folder the person chose, else the Archive role, else a
-    /// Folder named "Archive", else `All` (`hyperbox_core::archive`).
     fn archive_target(&self) -> archive::Target<'_> {
         archive::target(&self.account().settings, &self.mailbox.folders)
     }

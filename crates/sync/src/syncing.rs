@@ -20,6 +20,7 @@ use crate::departed;
 use crate::finished::{self, Asked};
 use crate::jobs::Marker;
 use crate::leftovers;
+use crate::local::Mailbox;
 use crate::outcomes::Landed;
 use crate::queue::Older;
 
@@ -492,18 +493,7 @@ impl Worker {
             }
         };
         let account = self.account;
-        match self.state() {
-            Some(crate::AccountState::Offline(e) | crate::AccountState::Failed(e)) => {
-                return Err(e);
-            }
-            Some(crate::AccountState::SignInNeeded) => {
-                return Err(Error::Auth("Sign in to refresh this folder.".into()));
-            }
-            Some(crate::AccountState::Blocked { reason, help }) => {
-                return Err(Error::Blocked { reason, help });
-            }
-            _ => {}
-        }
+        self.reachable("Sign in to refresh this folder.")?;
         let (current, asked) = self
             .db
             .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked()?)))
@@ -687,17 +677,7 @@ impl Worker {
         limit: usize,
     ) -> Result<(Vec<hyperbox_core::contract::model::ThreadId>, bool)> {
         let account = self.account;
-        // Join the foreground queue before asking a background network read to yield.
-        let acquire = self.signals.page_gate.clone().lock_owned();
-        tokio::pin!(acquire);
-        let guard = tokio::select! {
-            biased;
-            guard = &mut acquire => guard,
-            () = std::future::ready(()) => {
-                self.signals.foreground_waiting.notify_one();
-                acquire.await
-            }
-        };
+        let guard = self.foreground_gate().await;
         // Check after acquiring the gate. Two readers opening the same search share
         // the first successful download, even when both saw a miss before queuing.
         let key = query.clone();
@@ -730,18 +710,7 @@ impl Worker {
                 .await?;
             return Ok((hits, more));
         }
-        match self.state() {
-            Some(crate::AccountState::Offline(e) | crate::AccountState::Failed(e)) => {
-                return Err(e);
-            }
-            Some(crate::AccountState::SignInNeeded) => {
-                return Err(Error::Auth("Sign in to search this account.".into()));
-            }
-            Some(crate::AccountState::Blocked { reason, help }) => {
-                return Err(Error::Blocked { reason, help });
-            }
-            _ => {}
-        }
+        self.reachable("Sign in to search this account.")?;
         let (current, since) = self
             .db
             .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked()?)))
@@ -1118,7 +1087,8 @@ fn save(
     };
     let rechecks = s.queue.rechecks_of(account, &remotes)?;
     let mut observed = Vec::new();
-    let folder_list = s.store.folders(account)?;
+    let mailbox = Mailbox::of(s.store.as_ref(), account)?;
+    let folder_list = &mailbox.folders;
     let inbox = folder_list
         .iter()
         .find(|f| f.role == Some(FolderRole::Inbox))
@@ -1134,7 +1104,7 @@ fn save(
     // Only an Account that sent Messages in the last day looks for their copies.
     let sought = s.queue.outcomes.looks_for(account);
     let mut landed: Vec<MessageId> = Vec::new();
-    let places = delta::Places::new(&folder_list);
+    let places = mailbox.places();
     let on_top =
         |remote_id: &str| -> &[Action] { pending.get(remote_id).map_or(&[], Vec::as_slice) };
     // What a change that the server has, or perhaps has, covers: it can be a newer change of
@@ -1211,13 +1181,17 @@ fn save(
                 let jobs = on_top(&meta.remote_id);
                 if !jobs.is_empty() {
                     s.queue
-                        .observe_flags(account, &meta.remote_id, meta.flags)?;
-                    s.queue
-                        .observe_folders(account, &meta.remote_id, &meta.folders)?;
+                        .observe(account, &meta.remote_id, meta.flags, &meta.folders)?;
+                    if let Some(header) = &meta.message_id {
+                        crate::jobs::name(&s.queue.conn, account, &meta.remote_id, header)?;
+                    }
                 }
-                let deleted = waiting.waits(&meta.remote_id);
+                let mut deleted = waiting.waits(&meta.remote_id);
                 if deleted {
                     waiting.refresh(&s.queue.conn, &meta, &body)?;
+                } else if jobs.iter().any(|j| matches!(j, Action::Delete { .. })) {
+                    waiting.choose(&s.queue.conn, &places, &meta, &body)?;
+                    deleted = true;
                 }
                 let flags = delta::flags_after(meta.flags, jobs);
                 let folders = delta::folders_after(meta.folders.clone(), jobs, &places);
@@ -1468,6 +1442,7 @@ fn rekey_held(
         .filter_map(|m| m.header.clone())
         .collect();
     let folders = s.store.folders(account)?;
+    let mut rekeyed = Vec::new();
     for marker in markers {
         let lost = !held.contains(&marker.remote_id);
         if lost && marker.header.as_ref().is_some_and(|h| shown.contains(h)) {
@@ -1520,8 +1495,9 @@ fn rekey_held(
                 new
             }
         };
-        (s.queue).found_held(s.store.as_mut(), account, &marker, new)?;
+        rekeyed.push((marker, new.to_owned()));
     }
+    (s.queue).found_held(s.store.as_mut(), account, rekeyed)?;
     Ok(on_top)
 }
 
@@ -1556,7 +1532,7 @@ fn decide_held(
     let run: HashSet<i64> = markers.iter().map(|m| m.id).collect();
     let mut markers = s.queue.markers(account)?;
     markers.retain(|m| run.contains(&m.id));
-    let places = delta::Places::new(&s.store.folders(account)?);
+    let places = Mailbox::of(s.store.as_ref(), account)?.places();
     let alike = s.queue.alike(account, &markers)?;
     // The changes of an earlier marker with the same Message-ID are not for these.
     let taken: HashSet<&str> = markers
@@ -1565,7 +1541,13 @@ fn decide_held(
         .map(|m| m.remote_id.as_str())
         .collect();
     let (mut released, mut dropped) = (false, 0);
+    let mut sure_ones = Vec::new();
     for marker in &markers {
+        if !marker.found {
+            released |= !sure_ones.is_empty();
+            s.queue
+                .release_found(account, &std::mem::take(&mut sure_ones))?;
+        }
         let place = s.queue.place_of_delete(account, &marker.remote_id)?;
         let looked_in = place.as_ref().or(marker.folder.as_ref());
         let destination = looked_in.and_then(|f| places.ids.get(f));
@@ -1583,8 +1565,7 @@ fn decide_held(
                     }));
             if sure {
                 // The store shows the changes already.
-                s.queue.release(account, marker, &marker.remote_id)?;
-                released = true;
+                sure_ones.push(marker);
             } else {
                 dropped += drop_found(s, account, marker)?;
             }
@@ -1648,6 +1629,8 @@ fn decide_held(
             }
         }
     }
+    released |= !sure_ones.is_empty();
+    s.queue.release_found(account, &sure_ones)?;
     Ok((released, dropped))
 }
 

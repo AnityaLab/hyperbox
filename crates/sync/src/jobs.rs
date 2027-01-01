@@ -667,26 +667,26 @@ impl Queue {
         new: &str,
     ) -> Result<Vec<Action>> {
         let tx = self.conn.transaction().db()?;
-        tx.execute("DELETE FROM actions WHERE id = ?", [marker.id])
-            .db()?;
-        let mut moved = Vec::new();
-        for (id, job) in rows(&tx, account, &marker.remote_id, &["held"])? {
-            if let Job::Apply(action) = job {
-                let action = with_remote_id(action, new);
-                tx.execute(
-                    "UPDATE actions SET remote_id = ?, job = ?, state = 'queued' WHERE id = ?",
-                    params![new, json(&Job::Apply(action.clone()))?, id],
-                )
-                .db()?;
-                moved.push(action);
-            }
-        }
-        crate::edits::rename_base(&tx, account, &marker.remote_id, new)?;
-        let deletes = crate::deletes::rename(&tx, account, &marker.remote_id, new)?;
-        crate::edits::prune(&tx, account, new)?;
+        let (moved, deletes) = release(&tx, account, marker, new)?;
         tx.commit().db()?;
         self.deletes_pending |= deletes;
         Ok(moved)
+    }
+
+    /// [`Queue::release`] of Messages that pages gave their new id, in one transaction: a change
+    /// of a whole Folder can hold thousands.
+    pub fn release_found(&mut self, account: AccountId, markers: &[&Marker]) -> Result<()> {
+        if markers.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().db()?;
+        let mut deletes = false;
+        for marker in markers {
+            deletes |= release(&tx, account, marker, &marker.remote_id)?.1;
+        }
+        tx.commit().db()?;
+        self.deletes_pending |= deletes;
+        Ok(())
     }
 
     /// The moved Message was not found for sure: its held jobs are dropped and returned.
@@ -765,6 +765,22 @@ impl Queue {
             .collect::<rusqlite::Result<_>>()
             .db()
     }
+}
+
+/// The Message-ID of a Message that the store did not have when its jobs were queued.
+pub(crate) fn name(
+    conn: &Connection,
+    account: AccountId,
+    remote: &str,
+    header: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE actions SET header = ? WHERE account = ? AND remote_id = ? AND header IS NULL",
+    )
+    .db()?
+    .execute(params![header, account.0, remote])
+    .db()
+    .map(drop)
 }
 
 pub fn message_actions(
@@ -975,6 +991,34 @@ pub(crate) fn hold_jobs(
         "held",
     )
     .map(drop)
+}
+
+/// The held jobs of `marker` go on as jobs of `new`. Returns them, and whether a permanent delete
+/// waits for the store.
+fn release(
+    conn: &Connection,
+    account: AccountId,
+    marker: &Marker,
+    new: &str,
+) -> Result<(Vec<Action>, bool)> {
+    conn.execute("DELETE FROM actions WHERE id = ?", [marker.id])
+        .db()?;
+    let mut moved = Vec::new();
+    for (id, job) in rows(conn, account, &marker.remote_id, &["held"])? {
+        if let Job::Apply(action) = job {
+            let action = with_remote_id(action, new);
+            conn.execute(
+                "UPDATE actions SET remote_id = ?, job = ?, state = 'queued' WHERE id = ?",
+                params![new, json(&Job::Apply(action.clone()))?, id],
+            )
+            .db()?;
+            moved.push(action);
+        }
+    }
+    crate::edits::rename_base(conn, account, &marker.remote_id, new)?;
+    let deletes = crate::deletes::rename(conn, account, &marker.remote_id, new)?;
+    crate::edits::prune(conn, account, new)?;
+    Ok((moved, deletes))
 }
 
 /// The `remote_id` of the marker is the new one from now on.

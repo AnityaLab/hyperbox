@@ -65,12 +65,15 @@ pub struct Places {
     /// By remote id.
     pub ids: HashMap<String, FolderId>,
     trash: Option<FolderId>,
+    /// The Folders are labels (Gmail), and the trash takes only these from a Message.
+    labels: Option<Vec<FolderId>>,
     /// The trash, then Spam: a permanent delete works only there.
     bins: Vec<FolderId>,
 }
 
 impl Places {
-    pub fn new(folders: &[Folder]) -> Self {
+    /// `labels`: the Account has labels (`MailSemantics::no_folder`).
+    pub fn new(folders: &[Folder], labels: bool) -> Self {
         let with = |role| {
             let folders = folders.iter().filter(move |f| f.role == Some(role));
             folders.map(|f| f.id)
@@ -81,6 +84,7 @@ impl Places {
                 .map(|f| (f.remote_id.clone(), f.id))
                 .collect(),
             trash: with(FolderRole::Trash).next(),
+            labels: labels.then(|| with(FolderRole::Inbox).collect()),
             bins: with(FolderRole::Trash)
                 .chain(with(FolderRole::Spam))
                 .collect(),
@@ -114,7 +118,8 @@ impl Places {
 }
 
 /// The Folders after the actions, in order. Trash puts the Message in the Trash Folder only (in
-/// none when there is none).
+/// none when there is none). Where Folders are labels, it keeps the others, as the server does: an
+/// Undo of the trash then finds them.
 pub fn folders_after(folders: Vec<FolderId>, actions: &[Action], places: &Places) -> Vec<FolderId> {
     actions
         .iter()
@@ -135,7 +140,14 @@ pub fn folders_after(folders: Vec<FolderId>, actions: &[Action], places: &Places
                 }
                 folders
             }
-            Action::Trash { .. } => places.trash.into_iter().collect(),
+            Action::Trash { .. } => {
+                match &places.labels {
+                    Some(inbox) => folders.retain(|f| !inbox.contains(f)),
+                    None => folders.clear(),
+                }
+                folders.extend(places.trash.filter(|trash| !folders.contains(trash)));
+                folders
+            }
             Action::Delete { .. } => places.outside_bins(folders),
             Action::SetFlags { .. } => folders,
         })
