@@ -779,7 +779,10 @@ mod tests {
         );
         assert_eq!(
             old["menu"],
-            json!([{ "id": "show", "folders": [old["id"]] }])
+            json!([
+                { "id": "rename", "folders": [old["id"]] },
+                { "id": "show", "folders": [old["id"]] }
+            ])
         );
         assert_eq!(
             (&travel["hidden"], &old["hidden"]),
@@ -793,7 +796,7 @@ mod tests {
                     { "id": "create", "folders": [travel["id"]] },
                     { "id": "rename", "folders": [travel["id"]] }
                 ]),
-                &json!([])
+                &json!([{ "id": "rename", "folders": [old["id"]] }])
             )
         );
         let creates = [0, 1].map(|n| &read["accounts"][n]["creates"]);
