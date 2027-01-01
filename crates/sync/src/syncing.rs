@@ -117,6 +117,7 @@ impl Worker {
             }
         };
         self.set_phase(Some(crate::SyncPhase::Folders));
+        self.renames.start_round(tokio::time::Instant::now());
         let mut folders = self.refresh_folders().await?;
         drop(setup);
         self.set_phase(Some(if full {
@@ -786,6 +787,7 @@ impl Worker {
                 new.complete(now, &mut remote);
                 renames.apply(now, &mut remote);
                 let before = s.store.folders(account)?;
+                crate::renames::keep_places(s, account, &before, &mut remote)?;
                 departed::note(s, account, &before, &remote)?;
                 s.queue.keep_hidden_changes(account, &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;

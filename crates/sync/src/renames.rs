@@ -2,11 +2,13 @@
 //!
 //! A rename that began must end, also after a stop: in Gmail each label inside has its own
 //! request. So a row stands here from before the call until the end or an error. Each sync
-//! finishes it before it asks for the folders, so the store never gets half of a rename.
+//! tries to finish it before it asks for the folders. When the server fails, the sync goes on
+//! and the folders of the rename keep their places, so the store never gets half of it.
 //!
 //! A list that the server wrote before the rename can arrive after it. It must not bring the old
 //! name back.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -18,6 +20,7 @@ use tokio::time::Instant;
 
 use crate::Event;
 use crate::account::Worker;
+use crate::db::State;
 use crate::new_folders::{as_remote, clean_name};
 use crate::queue::{Db as _, Queue};
 
@@ -30,6 +33,8 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE folder_renames (
 
 /// A list with the old name after this time is a new rename of another device.
 const SETTLED: Duration = Duration::from_secs(2 * 60);
+/// The longest wait that a server can ask for, in seconds.
+const LONGEST_WAIT: u64 = 24 * 60 * 60;
 
 struct Recent {
     remote_id: String,
@@ -39,13 +44,25 @@ struct Recent {
     at: Instant,
 }
 
-/// The renames that the next lists can contradict.
 #[derive(Default, Clone)]
-pub(crate) struct Renames(Arc<Mutex<Vec<Recent>>>);
+pub(crate) struct Renames {
+    /// The ones that the next lists can contradict.
+    recent: Arc<Mutex<Vec<Recent>>>,
+    /// The server failed: a round that starts at this time or later asks it again.
+    failed: Arc<Mutex<Option<Instant>>>,
+}
 
 impl Renames {
     fn lock(&self) -> MutexGuard<'_, Vec<Recent>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.recent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failed(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn start_round(&self, now: Instant) {
+        self.failed().take_if(|again| *again <= now);
     }
 
     fn add(&self, at: Instant, remote_id: &str, old: String, new: &str) {
@@ -80,6 +97,35 @@ impl Renames {
             late
         });
     }
+}
+
+/// The server can have half of the rename that waits: its folder and the ones inside keep the
+/// names and the places of the store.
+pub(crate) fn keep_places(
+    s: &State,
+    account: AccountId,
+    stored: &[Folder],
+    list: &mut [RemoteFolder],
+) -> Result<()> {
+    let Some((root, _)) = s.queue.folder_rename(account)? else {
+        return Ok(());
+    };
+    let above = |f: &Folder| stored.iter().find(|p| Some(p.id) == f.parent);
+    let is_inside =
+        |f: &&Folder| std::iter::successors(Some(*f), |f| above(f)).any(|f| f.remote_id == root);
+    let listed: HashSet<String> = list.iter().map(|f| f.remote_id.clone()).collect();
+    for folder in stored.iter().filter(is_inside) {
+        let parent = above(folder).map(|p| p.remote_id.clone());
+        // Another device deleted the folder around it: the server says where it is now.
+        if parent.as_ref().is_some_and(|p| !listed.contains(p)) {
+            continue;
+        }
+        if let Some(row) = list.iter_mut().find(|f| f.remote_id == folder.remote_id) {
+            row.name.clone_from(&folder.name);
+            row.parent = parent;
+        }
+    }
+    Ok(())
 }
 
 impl Queue {
@@ -166,12 +212,28 @@ impl Worker {
         Ok(saved)
     }
 
-    /// Before a list of the folders: an error says that the list can have half of a rename.
+    /// Before a list of the folders. A server that fails does not stop the sync: the row stays
+    /// for a later round.
     pub(crate) async fn finish_rename_before_a_list(&self) -> Result<()> {
         // A rename that runs now ends by itself, and the source gives the final names until then.
-        match self.rename_turn.try_lock() {
-            Ok(_turn) => self.finish_rename().await,
-            Err(_) => Ok(()),
+        let Ok(_turn) = self.rename_turn.try_lock() else {
+            return Ok(());
+        };
+        if self.renames.failed().is_some() {
+            return Ok(());
+        }
+        match self.finish_rename().await {
+            Err(Error::Server {
+                message,
+                retry_after,
+            }) => {
+                let account = self.account.0;
+                log::warn!("account {account}: a rename waits for the next sync: {message}");
+                let wait = Duration::from_secs(retry_after.unwrap_or(0).min(LONGEST_WAIT));
+                *self.renames.failed() = Some(Instant::now() + wait);
+                Ok(())
+            }
+            other => other,
         }
     }
 
@@ -190,7 +252,7 @@ impl Worker {
             }
             Ok(_) => {}
             // Another device deleted the folder, or made one with the name.
-            Err(error @ (Error::NotFound(_) | Error::Rejected(_))) => {
+            Err(error @ (Error::NotFound(_) | Error::Rejected(_) | Error::Invalid(_))) => {
                 log::warn!("account {}: a rename stopped: {error}", account.0);
                 let mut recent = self.renames.lock();
                 recent.retain(|r| r.remote_id != remote_id);

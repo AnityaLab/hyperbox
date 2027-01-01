@@ -6,7 +6,7 @@ use std::time::Duration;
 use hyperbox_conformance::engine::*;
 use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
-use hyperbox_core::contract::model::{AccountId, Folder};
+use hyperbox_core::contract::model::{AccountId, Flags, Folder};
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::RemoteFolder;
 use hyperbox_core::contract::{Error, Result};
@@ -169,6 +169,84 @@ async fn a_rename_that_was_cut_off_ends_with_the_next_sync() {
     assert_eq!(on_server(&t.fake), "Projects");
     assert_eq!(asked(&t.fake), ["Projects"; 4]);
     assert_eq!(waiting(&t.dir), 0);
+}
+
+fn broken(retry_after: Option<u64>) -> Result<bool> {
+    Err(Error::Server {
+        message: "broken".into(),
+        retry_after,
+    })
+}
+
+/// A label always fails: the mail comes all the same, and the folders keep their places.
+#[tokio::test(start_paused = true)]
+async fn a_lasting_server_error_does_not_stop_the_sync() {
+    let t = synced().await;
+    let before = work(&t).await;
+    let inside = row(&t.engine, t.account, "2026").await;
+    t.fake.script().rename_answers = [Ok(false), broken(None), broken(Some(600))].into();
+    rename(&t, "Projects").await.unwrap();
+    {
+        // Half of it is done: the label inside has its new path, and nothing has that name yet.
+        let mut script = t.fake.script();
+        let label = script.folders.iter_mut().find(|f| f.remote_id == "2026");
+        let label = label.unwrap();
+        (label.name, label.parent) = ("Projects/2026".into(), None);
+        script.sync_delay = Some(Duration::from_secs(5));
+    }
+    // The page names a folder that came after the list, so this round reads the list again.
+    let later = new(2, &["INBOX", "New"], Flags::default(), None);
+    t.fake.page(vec![later], "c2", false);
+    run_for(2).await;
+    t.fake.script().folders.push(folder("New", "New", None));
+    run_for(5).await;
+    t.fake.script().sync_delay = None;
+    assert_eq!(asked(&t.fake).len(), 2, "once in a round");
+    let new_folder = row(&t.engine, t.account, "New").await;
+    assert!(t.find(2).await.1.folders.contains(&new_folder.id));
+    let places = async || {
+        let root = work(&t).await;
+        assert_eq!((root.id, root.name.as_str()), (before.id, "Projects"));
+        assert_eq!(row(&t.engine, t.account, "2026").await, inside);
+    };
+    places().await;
+
+    // The second error asks to wait for ten minutes. The mail does not wait.
+    sync_now(&t).await;
+    assert_eq!(asked(&t.fake).len(), 3);
+    t.fake.page(vec![inbox(3)], "c3", false);
+    run_for(500).await;
+    t.find(3).await;
+    places().await;
+    assert_eq!((asked(&t.fake).len(), waiting(&t.dir)), (3, 1));
+
+    run_for(200).await;
+    assert_eq!((asked(&t.fake).len(), waiting(&t.dir)), (4, 0));
+    assert_eq!(on_server(&t.fake), "Projects");
+    assert_eq!(work(&t).await.name, "Projects");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_asks_for_an_endless_wait_does_not_stop_the_sync() {
+    let t = synced().await;
+    t.fake.script().rename_answers = [Ok(false), broken(Some(u64::MAX))].into();
+    rename(&t, "Projects").await.unwrap();
+    t.fake.page(vec![inbox(2)], "c2", false);
+    run_for(5).await;
+    t.find(2).await;
+    assert_eq!((asked(&t.fake).len(), waiting(&t.dir)), (2, 1));
+}
+
+/// Nothing changes this answer, so the rename does not wait for a better one.
+#[tokio::test(start_paused = true)]
+async fn an_invalid_rename_ends() {
+    let t = synced().await;
+    let invalid = Err(Error::Invalid("no".into()));
+    t.fake.script().rename_answers = [Ok(false), invalid].into();
+    rename(&t, "Projects").await.unwrap();
+    run_for(5).await;
+    assert_eq!(work(&t).await.name, "Work");
+    assert_eq!((asked(&t.fake).len(), waiting(&t.dir)), (2, 0));
 }
 
 #[tokio::test(start_paused = true)]
