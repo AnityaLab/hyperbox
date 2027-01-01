@@ -507,6 +507,7 @@ impl Worker {
         self.retire_drafts().await?;
         self.send_hidden_changes().await?;
         self.send_folder_moves().await?;
+        self.send_label_deletes().await?;
         let more = self.flush_queue(batch).await?;
         if more && batch.draft_failed {
             return Ok(more);
@@ -583,12 +584,16 @@ impl Worker {
                 let jobs = s.queue.next_job_due(account)?;
                 let folders = s.queue.next_hidden_change_due(account)?;
                 let places = crate::folder_moves::next_due(s, account)?;
+                let labels = crate::label_deletes::next_due(s, account)?;
                 let drafts = if drafts {
                     s.queue.next_draft_due(account)?
                 } else {
                     None
                 };
-                Ok([jobs, folders, places, drafts].into_iter().flatten().min())
+                Ok([jobs, folders, places, labels, drafts]
+                    .into_iter()
+                    .flatten()
+                    .min())
             })
             .await
     }

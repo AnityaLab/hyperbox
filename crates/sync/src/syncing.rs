@@ -782,7 +782,7 @@ impl Worker {
         let (now, new) = (tokio::time::Instant::now(), self.new_folders.clone());
         let renames = self.renames.clone();
         let moves = self.done_moves.clone();
-        let (saved, changed) = self
+        let (saved, changed, deleted) = self
             .db
             .call(move |s| {
                 new.complete(now, &mut remote);
@@ -790,19 +790,21 @@ impl Worker {
                 let before = s.store.folders(account)?;
                 crate::renames::keep_places(s, account, &before, &mut remote)?;
                 crate::folder_moves::keep_places(s, account, &moves, now, &mut remote)?;
+                let deleted = crate::label_deletes::keep_deleted(s, account, &mut remote)?;
                 departed::note(s, account, &before, &remote)?;
                 s.queue.keep_hidden_changes(account, &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;
                 let mut by_id = saved.clone();
                 by_id.sort_by_key(|f| f.id.0);
                 let changed = before != by_id;
-                Ok((saved, changed))
+                Ok((saved, changed, deleted))
             })
             .await?;
         if changed {
             self.emit(Event::ThreadsChanged { account });
         }
-        Ok(saved.into_iter().map(|f| (f.remote_id, f.id)).collect())
+        let saved = saved.into_iter().map(|f| (f.remote_id, f.id));
+        Ok(saved.chain(deleted).collect())
     }
 }
 
@@ -890,6 +892,15 @@ impl Step {
             Self::Skipped(id) | Self::Flags(id, _) | Self::Folders(id, _) | Self::Delete(id, _) => {
                 id
             }
+        }
+    }
+
+    /// The Message and all its Folders, when the step says them.
+    fn folders(&mut self) -> Option<(&str, &mut Vec<FolderId>)> {
+        match self {
+            Self::Save(m) => Some((&m.0.remote_id, &mut m.0.folders)),
+            Self::Folders(id, folders) => Some((id, folders)),
+            Self::Skipped(_) | Self::Flags(..) | Self::Delete(..) => None,
         }
     }
 }
@@ -1087,6 +1098,8 @@ fn save(
         crate::moving::rekey_left(s, account, &messages)?
     };
     keep_unopened(s, account, &mut page)?;
+    let emails = page.steps.iter_mut().filter_map(Step::folders);
+    crate::label_deletes::note(s, account, emails)?;
     // The queue can hold thousands of changes, so the page reads only those of its Messages.
     let (remotes, headers) = named(&page.steps);
     let pending = s.queue.pending_actions(account, &remotes)?;
