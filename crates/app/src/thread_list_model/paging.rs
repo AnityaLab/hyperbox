@@ -544,6 +544,7 @@ impl qobject::ThreadListModel {
             let mut rows = self.rows.clone();
             rows.extend(fresh);
             self.as_mut().replace_rows(rows);
+            self.as_mut().prune_checked();
         }
         self.as_mut().fill();
         self.update_list_end();

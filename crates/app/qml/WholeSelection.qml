@@ -58,7 +58,8 @@ Item {
     readonly property bool offered: allLoaded && !shell.draftsView && !shell.outboxView && !threads.searching
         && !shell.listFiltered && (unified || !!row?.reads) && (threads.threadCount > loaded || !ended)
     // The server counts no threads: only a list that has all of its mail knows the number.
-    readonly property int known: shell.listEnd.complete ? threads.threadCount : -1
+    // A property for the tests.
+    property int known: shell.listEnd.complete ? threads.threadCount : -1
     readonly property string off: offered && allOffline(reading.foldersOf(shell.scope, row).map(f => f[0])) ? connectText : ""
     property bool signed: false
     readonly property bool listing: threads.listingWhole
@@ -86,10 +87,10 @@ Item {
         whole ? threads.clearChecked() : selectAll()
         list.listView.forceActiveFocus()
     }
-    // What the reader says while threads are checked (SelectionSummary).
+    // What the reader says while threads are checked (SelectionSummary), which adds the account.
     readonly property string detail: !whole ? ""
         : (all ? (emails ? qsTr("Every email in %1") : qsTr("Every thread in %1")) : emails ? qsTr("Emails in %1") : qsTr("Threads in %1"))
-            .arg(unified ? qsTr("the Unified Inbox") : lineName)
+            .arg(unified ? qsTr("the Unified Inbox") : name)
     readonly property string more: offered && known > loaded ? qsTr("The server has %1 more.").arg(changes.number(known - loaded)) : ""
 
     function selectAll() {

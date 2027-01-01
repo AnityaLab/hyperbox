@@ -105,7 +105,8 @@ Item {
                 test.since = Date.now() - 300
             } else if (ready() && !test.settled) {
                 test.settled = true
-                test.since = Date.now() - 300
+                // The server answers after one second, and then the quiet sign is gone.
+                test.since = Date.now() - (name === "listing" ? 900 : 300)
             } else if (test.settled) {
                 test.settled = false
                 test.since = Date.now() + 1e6

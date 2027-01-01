@@ -277,8 +277,7 @@ pub(super) fn selection_text(
             // Every loaded row is unchecked, or is new mail.
             ids.extend(rows.first().map(|r| r.thread.id.0));
         }
-        let listed = whole["accounts"].take();
-        accounts = serde_json::from_value(listed).unwrap_or_default();
+        accounts = serde_json::from_value(whole["accounts"].clone()).unwrap_or_default();
     }
     serde_json::json!({
         "ids": ids,

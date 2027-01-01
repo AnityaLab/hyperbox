@@ -130,7 +130,7 @@ Item {
                 check(emails > 9600, "the mail of each account: " + emails)
                 is(line().text, "All " + number(emails) + " emails in Unified Inbox are selected.", "the line")
                 is(link().text, "Clear selection", "the link")
-                check(says(number(emails) + " selected"), "the bar")
+                check(all(shell.actionBar.contentItem, c => c.text === number(emails) + " selected").length > 0, "the bar")
                 check(says(number(emails) + " emails selected"), "the reader")
                 check(shell.selectionDetail(shell.selection).startsWith("Every email in the Unified Inbox, from "), "its words: " + shell.selectionDetail(shell.selection))
                 is(shell.actionBar.moveBlocked, "Pick threads from one account to move them.", "no move")
@@ -138,8 +138,8 @@ Item {
                 rows = list.listView.count
                 threads.loadMore()
             } },
-            { what: "older rows", until: () => list.listView.count > rows, then: () => {
-                check(threads.isChecked(threads.threadId(list.listView.count - 1)), "a row that loads is checked")
+            { what: "the checks of older rows", until: () => list.listView.count > rows
+                && threads.isChecked(threads.threadId(list.listView.count - 1)), then: () => {
                 is(threads.checkedCount, emails, "the number is the same")
                 click(link())
                 is(threads.checkedCount, 0, "Clear selection")
@@ -178,6 +178,7 @@ Item {
                 out = threads.threadId(1)
                 other = threads.threadId(2)
                 is(line().text, "All " + number(emails) + " emails in Inbox · Work are selected.", "the line")
+                is(shell.selectionDetail(shell.selection), "Every email in Inbox, from Work.", "the reader")
                 // One thread stays out, and comes back.
                 threads.toggleChecked(1)
                 check(threads.checkedCount < emails, "fewer emails")
@@ -240,8 +241,8 @@ Item {
                 }
                 whole.change = change
                 shell.toast.dismiss()
-                checkAll()
             } },
+            { what: "the picker is closed", until: () => !actions.picker.visible, then: () => checkAll() },
 
             // From here the demo's server answers. One thread stays out.
             { what: "the offer once more", until: () => link() !== null && threads.checkedCount === list.listView.count, then: () => click(link()) },
@@ -250,7 +251,9 @@ Item {
                 emails = threads.checkedCount
                 changes.showAfter = 0
                 key(Qt.Key_E)
-                check(threads.rowOf(other) < 0, "the rows leave at once")
+            } },
+            { what: "the rows leave before the answer", until: () => threads.rowOf(other) < 0, then: () => {
+                is(whole.starting.length, 1, "the server works")
                 check(threads.rowOf(out) >= 0, "the unchecked thread stays")
             } },
             { what: "archived", until: () => toast("Archived " + number(emails) + " emails"), then: () => {
@@ -270,7 +273,7 @@ Item {
             { what: "all of Trash", until: () => whole.whole !== null, then: () => {
                 emails = threads.checkedCount
                 check(shell.actionBar.forever, "the bar says Delete forever")
-                key(Qt.Key_NumberSign, Qt.ShiftModifier)
+                key(Qt.Key_Delete)
             } },
             { what: "the question", until: () => whole.dialog?.opened ?? false, then: () => {
                 is(whole.dialog.title, "Delete the selected mail forever?", "the title")

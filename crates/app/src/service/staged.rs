@@ -448,6 +448,9 @@ pub struct Staged {
 /// The emails of a folder in the `old-mail` stages that no sync brings, and how their ids start.
 const OLD_MAIL: usize = 4_800;
 const OLD: &str = "demo-old-";
+/// The list asks for this many emails at a time. The engine asks for more when it looks for the
+/// emails of a thread in a whole folder, and that look comes to the end of the folder.
+const LIST_PAGE: usize = 50;
 
 /// What the syncs of a `send-copy` stage brought.
 #[derive(Default)]
@@ -765,7 +768,7 @@ impl MailSource for Staged {
                     tokio::time::sleep(SLOW).await;
                     return Err(end.error());
                 }
-                Stage::OldMail { more: true, .. } if from.is_some() => {
+                Stage::OldMail { more: true, .. } if from.is_some() && limit <= LIST_PAGE => {
                     return Err(Error::Server {
                         message: "demo: no older mail".into(),
                         retry_after: None,
@@ -786,7 +789,8 @@ impl MailSource for Staged {
                 _ => {}
             }
             let mut page = self.demo.folder_page(folder, from, limit).await?;
-            page.more |= matches!(self.stage, Stage::OldMail { more: true, .. });
+            page.more |=
+                matches!(self.stage, Stage::OldMail { more: true, .. }) && limit <= LIST_PAGE;
             if self.stage == Stage::Search {
                 page.changes
                     .retain(|c| !matches!(c, Change::New(m) if m.remote_id.ends_with("-c1")));

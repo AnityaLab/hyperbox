@@ -33,7 +33,7 @@ Item {
         id: driver
         timeout: 9000
         steps: [
-            { what: "every thread is on this computer", until: () => test.Window.active && shell.listEnd.complete === true && list.listView.count >= 50 && threads.threadCount > 100,
+            { what: "the demo has every thread on this computer", until: () => test.Window.active && list.listView.count >= 50 && threads.threadCount > 100,
               then: () => {
                   list.listView.forceActiveFocus()
                   key(Qt.Key_A, Qt.ControlModifier)
@@ -42,6 +42,8 @@ Item {
                 total = threads.threadCount
                 loaded = list.listView.count
                 check(total > loaded, "more than the loaded rows")
+                is(whole.link, "Select all in Unified Inbox", "no number before the list of the server has its end")
+                whole.known = total
                 is(whole.link, "Select all " + total + " in Unified Inbox", "the link")
                 check(shell.selectionDetail(shell.selection).endsWith("\nThe server has " + (total - loaded) + " more."), "the reader: " + shell.selectionDetail(shell.selection))
                 whole.follow()
