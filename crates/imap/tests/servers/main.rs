@@ -6,6 +6,7 @@ mod delete_forever;
 mod hardening;
 mod imap;
 mod kept;
+mod labels;
 mod limits;
 mod listing;
 mod long_sets;
