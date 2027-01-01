@@ -244,8 +244,10 @@ async fn other_changes_keep_the_numbers_right() {
         assert_eq!(numbers(&last), (2500, 2500, 0), "{kind:?}");
         assert_eq!((last.id, last.ended), (moving.id, true), "{kind:?}");
 
+        // So slow that the Undo comes after the first group.
+        world.fake.script().apply_delay = Some(Duration::from_secs(3));
         let changed = world.change(kind.travel(), FolderChange::Read).await;
-        until_read(&world, 100, 2500).await;
+        until_read(&world, 0, 2500).await;
         world.undo(changed).await;
         assert!(world.engine.large_changes().await.unwrap().is_empty());
         world.settle().await;
@@ -302,4 +304,24 @@ async fn a_delete_that_is_not_saved_has_no_record() {
     assert_eq!(world.rows("folder_changes"), 0);
     run_for(60).await;
     assert_eq!(news(&mut events), []);
+}
+
+/// Many groups in a second are not many news.
+#[tokio::test(start_paused = true)]
+async fn the_app_hears_it_a_few_times_in_a_second() {
+    let world = large(Kind::Imap, 5000).await;
+    world.fake.script().apply_delay = Some(Duration::from_millis(20));
+    let mut events = world.engine.events();
+    let began = Instant::now();
+    world.change("INBOX", FolderChange::Read).await;
+    let mut news = Vec::new();
+    while !news.last().is_some_and(|n: &LargeChange| n.ended) {
+        if let Event::LargeChange(change) = events.recv().await.unwrap() {
+            news.push(change);
+        }
+    }
+    let groups = world.fake.script().group_sizes.len();
+    let most = began.elapsed().as_millis() as usize / 300 + 2;
+    assert!(groups > most, "{groups} groups show nothing");
+    assert!(news.len() <= most, "{} news, not {most}", news.len());
 }

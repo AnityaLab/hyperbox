@@ -1266,6 +1266,33 @@ mod tests {
         }
     }
 
+    /// A flag job goes in front of a move, and each job keeps its own large change.
+    #[test]
+    fn a_job_keeps_its_large_change_when_it_goes_back_a_row() {
+        let (_dir, mut q) = queue();
+        let mut add = |action: Action, change| {
+            let target = Target {
+                change,
+                ..target("m1")
+            };
+            q.push_action(A, &target, action, || Ok(())).unwrap();
+            let mut select = q
+                .conn
+                .prepare("SELECT job LIKE '%SetFlags%', change FROM actions ORDER BY id")
+                .unwrap();
+            let rows = select.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+            rows.unwrap()
+                .collect::<rusqlite::Result<Vec<(bool, Option<i64>)>>>()
+        };
+        add(mv("m1", &["Travel"], &["INBOX"]), Some(7)).unwrap();
+        let rows = add(star("m1", true), None).unwrap();
+        assert_eq!(rows, [(true, None), (false, Some(7))]);
+        let rows = add(seen("m1"), Some(8)).unwrap();
+        assert_eq!(rows, [(true, Some(8)), (false, Some(7))]);
+        let rows = add(star("m1", false), None).unwrap();
+        assert_eq!(rows, [(true, Some(8)), (false, Some(7))]);
+    }
+
     /// Every job, in the order the loop takes them (claimed and finished).
     fn drain(q: &mut Queue) -> Vec<Action> {
         let mut out = Vec::new();
