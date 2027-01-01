@@ -974,6 +974,17 @@ fn method(
             let mut not_updated = serde_json::Map::new();
             for (id, patch) in args["update"].as_object().cloned().unwrap_or_default() {
                 let refusal = state.refused_mailboxes.get(&id).cloned();
+                let taken = patch.get("name").is_some_and(|name| {
+                    let parent = |m: &&Value| m["id"] == id;
+                    let parent = state.mailboxes.iter().find(parent).map(|m| &m["parentId"]);
+                    let near = |m: &&Value| m["id"] != id && Some(&m["parentId"]) == parent;
+                    state
+                        .mailboxes
+                        .iter()
+                        .filter(near)
+                        .any(|m| m["name"] == *name)
+                });
+                let refusal = refusal.or(taken.then(|| "invalidProperties".into()));
                 let mailbox = state.mailboxes.iter_mut().find(|m| m["id"] == id);
                 match (refusal, mailbox) {
                     (Some(kind), _) => {

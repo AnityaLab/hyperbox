@@ -164,6 +164,14 @@ impl MailSource for Jmap {
         Box::pin(folders::create(&self.api, parent, name))
     }
 
+    fn rename_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(folders::rename(&self.api, folder, name))
+    }
+
     /// One stream for the account (`push.rs`): any change calls `changed` with the Inbox, the
     /// first of `folders`.
     fn watch<'a>(

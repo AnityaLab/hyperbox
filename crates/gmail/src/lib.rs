@@ -44,6 +44,7 @@ mod parts;
 mod quota;
 #[cfg(test)]
 mod quota_fake;
+mod rename;
 mod summary;
 mod sync;
 mod wire;
@@ -66,9 +67,7 @@ use hyperbox_net::Lane;
 use crate::cursor::Cursor;
 use crate::http::Api;
 use crate::many::{Change as LabelChange, TrashBatch};
-use crate::wire::{
-    Attachment, InsertBody, LabelList, Message, Modify, Profile, SendAsList, SendBody,
-};
+use crate::wire::{Attachment, InsertBody, Message, Modify, Profile, SendAsList, SendBody};
 
 /// The Gmail API root in production.
 pub const DEFAULT_BASE_URL: &str = "https://gmail.googleapis.com";
@@ -98,6 +97,7 @@ pub struct GmailSource {
     /// Days a full sync goes back; `None`: all mail.
     window: Option<u32>,
     trash_batch: Mutex<TrashBatch>,
+    renames: rename::Renames,
 }
 
 impl GmailSource {
@@ -109,6 +109,7 @@ impl GmailSource {
             api: Api::new(token, base_url)?,
             window: None,
             trash_batch: Mutex::default(),
+            renames: rename::Renames::default(),
         })
     }
 
@@ -159,11 +160,6 @@ impl GmailSource {
     }
 
     // The async bodies of the `MailSource` methods; the trait impl boxes them.
-
-    async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
-        let list: LabelList = self.api.get(&["labels"], &[]).await?;
-        Ok(labels::listed(&list.labels))
-    }
 
     async fn set_label_hidden(&self, id: &str, hidden: bool) -> Result<()> {
         if labels::is_system_id(id) {
@@ -449,6 +445,14 @@ impl MailSource for GmailSource {
         name: &'a str,
     ) -> BoxFuture<'a, Result<RemoteFolder>> {
         Box::pin(self.create_label(parent, name))
+    }
+
+    fn rename_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(self.rename_label(folder, name))
     }
 
     fn sync<'a>(

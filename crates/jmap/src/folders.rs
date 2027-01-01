@@ -117,6 +117,18 @@ pub(crate) async fn create(api: &Api, parent: Option<&str>, name: &str) -> Resul
     })
 }
 
+/// The mailboxes inside keep their parent, so one change is all.
+pub(crate) async fn rename(api: &Api, id: &str, name: &str) -> Result<RemoteFolder> {
+    let list = || folders(api, Lane::Now);
+    new_folder::rename_once(id, name, list, || async move {
+        let answer = update(api, &[id], &json!({ "name": name }))
+            .await?
+            .remove(0);
+        answer.map_err(new_folder::refused_name)
+    })
+    .await
+}
+
 /// Hides one folder, or shows it. Each other one stays as it is for the user.
 pub(crate) async fn set_hidden(api: &Api, id: &str, hidden: bool) -> Result<()> {
     let listed = listed(api, Lane::Now).await?;
@@ -161,13 +173,17 @@ async fn subscribe_all(api: &Api, ids: &[&str]) -> Result<()> {
     refusal
 }
 
-/// The answer of the server for each folder.
 async fn subscribe(api: &Api, ids: &[&str], on: bool) -> Result<Vec<Result<()>>> {
+    update(api, ids, &json!({ "isSubscribed": on })).await
+}
+
+/// Makes the same change to each folder. The answer of the server for each.
+async fn update(api: &Api, ids: &[&str], change: &Value) -> Result<Vec<Result<()>>> {
     const SET: &str = "Mailbox/set";
     let session = api.session_in(Lane::Now).await?;
     let mut answers = Vec::with_capacity(ids.len());
     for part in ids.chunks(session.limits.set_objects) {
-        let patch = |id: &&str| ((*id).to_owned(), json!({ "isSubscribed": on }));
+        let patch = |id: &&str| ((*id).to_owned(), change.clone());
         let update: Map<_, _> = part.iter().map(patch).collect();
         let call = Call {
             name: SET,
