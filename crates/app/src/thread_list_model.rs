@@ -1767,7 +1767,7 @@ impl qobject::ThreadListModel {
         let s = service();
         s.spawn_change(async move {
             let done = action(s).await;
-            let undo = s.undo_log.keep(done.undo, done.filing);
+            let undo = s.undo_log.keep(&s.engine, done.undo, done.filing).await;
             let _ = qt.queue(move |mut model| {
                 let next = model.started + 1;
                 let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));

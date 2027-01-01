@@ -740,8 +740,10 @@ Item {
             ])
         }
         if (line?.kind !== "row") return []
-        const commands = FolderCommands.of(line.row).map(({ label, icon, command }) => {
+        const unified = line.account < 0 && line.mailbox === "inbox"
+        const commands = (unified ? FolderCommands.ofUnified : FolderCommands.of(line.row)).map(({ label, icon, command }) => {
             const run = () => folderCommand(line.account, line.row, command)
+            if (command.id === "read") return { kind: "item", label, icon, marks: true, reason: sidebar.readOff(line.account, line.row), run }
             if (command.id === "create") return createItem(line.account, label, run)
             if (command.id === "empty") return { kind: "item", label, icon, danger: true, reason: workOf(line)?.off ?? "", later: true, run }
             return command.id === "rename"
@@ -749,7 +751,8 @@ Item {
                 : { kind: "item", label, icon, run }
         })
         const makes = item => item.icon === "folder-plus"
-        return grouped([commands.filter(makes), commands.filter(item => !makes(item) && !item.danger), commands.filter(item => item.danger)])
+        const rest = commands.filter(item => !item.marks)
+        return grouped([commands.filter(item => item.marks), rest.filter(makes), rest.filter(item => !makes(item) && !item.danger), rest.filter(item => item.danger)])
     }
     function grouped(groups) {
         return groups.filter(group => group.length).reduce((all, group) => all.length ? all.concat({ kind: "line" }, group) : group, [])

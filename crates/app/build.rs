@@ -99,6 +99,7 @@ fn main() {
                     "qml/LargeChanges.qml",
                     "qml/FolderEmptying.qml",
                     "qml/EmptyFolderBar.qml",
+                    "qml/FolderReading.qml",
                     "qml/FolderRenaming.qml",
                     "qml/NewFolderDialog.qml",
                     "qml/NewFolderPlace.qml",
