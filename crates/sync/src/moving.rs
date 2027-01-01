@@ -326,7 +326,7 @@ fn work(s: &State, account: AccountId) -> Result<Option<&'static str>> {
             Some("a send")
         } else if has("SELECT EXISTS(SELECT 1 FROM draft_mirrors WHERE account = ? AND pending)")? {
             Some("draft copies")
-        } else if has("SELECT EXISTS(SELECT 1 FROM folder_changes WHERE account = ?)")? {
+        } else if has("SELECT EXISTS(SELECT 1 FROM hidden_changes WHERE account = ?)")? {
             Some("a folder change")
         } else {
             None
@@ -437,7 +437,12 @@ fn finish(s: &mut State, account: AccountId) -> Result<()> {
     tx.execute("DELETE FROM moves WHERE account = ?", [account.0])
         .db()?;
     // They name the ids of the old server.
-    for table in ["finished", "folder_changes", "folder_change_items"] {
+    for table in [
+        "finished",
+        "folder_changes",
+        "folder_change_items",
+        "hidden_changes",
+    ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE account = ?"),
             [account.0],

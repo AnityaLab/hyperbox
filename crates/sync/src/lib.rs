@@ -45,7 +45,7 @@ pub use drafts::{DiscardedEditor, DraftLocation, EditorDraft};
 mod edits;
 mod files;
 mod finished;
-mod folder_changes;
+mod hidden_changes;
 mod invitations;
 pub use files::{FileOptions, QUIET, private_dir, safe_name};
 pub use invitations::{Invitation, Outcome as InvitationOutcome};
@@ -1832,7 +1832,7 @@ impl Engine {
         let changed = self
             .inner
             .db
-            .call(move |s| folder_changes::hide(s, account, &folders, hidden))
+            .call(move |s| hidden_changes::hide(s, account, &folders, hidden))
             .await?;
         if !changed.is_empty() {
             self.changed(account);

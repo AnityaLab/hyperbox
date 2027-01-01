@@ -392,7 +392,7 @@ async fn an_account_that_goes_away_takes_its_changes_along() {
     offline(&t, false);
     let queue = rusqlite::Connection::open(t.dir.path().join("queue.sqlite3")).unwrap();
     let left: i64 = queue
-        .query_row("SELECT count(*) FROM folder_changes", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM hidden_changes", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
     run_for(600).await;

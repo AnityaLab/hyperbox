@@ -782,7 +782,7 @@ impl Worker {
             .call(move |s| {
                 let before = s.store.folders(account)?;
                 departed::note(s, account, &before, &remote)?;
-                s.queue.keep_folder_changes(account, &before, &mut remote)?;
+                s.queue.keep_hidden_changes(account, &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;
                 let mut by_id = saved.clone();
                 by_id.sort_by_key(|f| f.id.0);

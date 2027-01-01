@@ -490,7 +490,7 @@ impl Worker {
         self.signals.take_kick();
         let _guard = self.signals.page_gate.lock().await;
         self.retire_drafts().await?;
-        self.send_folder_changes().await?;
+        self.send_hidden_changes().await?;
         let more = self.flush_queue(batch).await?;
         if more && batch.draft_failed {
             return Ok(more);
@@ -565,7 +565,7 @@ impl Worker {
         self.db
             .call(move |s| {
                 let jobs = s.queue.next_job_due(account)?;
-                let folders = s.queue.next_folder_change_due(account)?;
+                let folders = s.queue.next_hidden_change_due(account)?;
                 let drafts = if drafts {
                     s.queue.next_draft_due(account)?
                 } else {
