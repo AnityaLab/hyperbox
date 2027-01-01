@@ -951,6 +951,11 @@ impl Worker {
                 others.extend(inbox);
                 others.extend(to.as_ref().filter(|f| !is_all(f)));
             }
+            // An email of a Folder inside Trash stays when it is in Trash or in another one there.
+            Act::Delete if semantics.many_folders && !local::holds_deleted(&rules.from) => {
+                let places = rules.mailbox.places();
+                others.extend(rules.mailbox.folders.iter().filter(|f| places.is_bin(f)));
+            }
             Act::Move { .. } | Act::Archive { .. } | Act::Trash | Act::Delete => {}
         }
         if let Some(unread) = &mut facts.unread {

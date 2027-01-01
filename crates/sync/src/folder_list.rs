@@ -187,7 +187,7 @@ impl Worker {
     /// [`crate::Engine::list_folder`].
     pub(crate) async fn list_folder(&self, folder: FolderId) -> Result<FolderList> {
         let account = self.account;
-        let _reads = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await?;
         let _changes = self.changes_too().await;
         // Any change that asks the server for nothing but the list.
         let rules = self
