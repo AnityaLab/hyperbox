@@ -28,6 +28,7 @@ use crate::bodies::InFlight;
 use crate::clock::{Backoff, Clock};
 use crate::db::{Db, State};
 use crate::edits::{AfterMove, Resolution};
+use crate::folder_moves::DoneMoves;
 use crate::hidden_changes::DoneHides;
 use crate::jobs::{self, Job, Queued, Taken};
 use crate::new_folders::NewFolders;
@@ -226,6 +227,9 @@ pub struct Worker {
     pub(crate) renames: Renames,
     /// Held while a rename of a Folder runs.
     pub(crate) rename_turn: tokio::sync::Mutex<()>,
+    pub(crate) done_moves: DoneMoves,
+    /// Held while the moves of the Folders go out.
+    pub(crate) move_turn: tokio::sync::Mutex<()>,
 }
 
 impl Worker {
@@ -599,6 +603,7 @@ impl Worker {
     async fn slice_of_jobs(&self, batch: &mut Batch) -> Result<bool> {
         self.retire_drafts().await?;
         self.send_hidden_changes().await?;
+        self.send_folder_moves().await?;
         self.flush_queue(batch).await
     }
 
@@ -677,7 +682,8 @@ impl Worker {
             .call(move |s| {
                 let jobs = s.queue.next_job_due(account)?;
                 let folders = s.queue.next_hidden_change_due(account)?;
-                Ok([jobs, folders].into_iter().flatten().min())
+                let places = crate::folder_moves::next_due(s, account)?;
+                Ok([jobs, folders, places].into_iter().flatten().min())
             })
             .await
     }

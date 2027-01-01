@@ -110,7 +110,7 @@ Item {
                 says("", "")
                 key(Qt.Key_Return)
                 is(note(), "Type a name for the folder.", "no name")
-                says("A/B", "Hyperbox does not allow “/” in a name. Choose another name.")
+                says("A/B", "Use “Move folder…” to change the place of a folder.")
                 says("x".repeat(work.nameLimit + 1), "Gmail allows " + work.nameLimit + " characters. Type a shorter name.")
                 says("travel", "“Travel” exists already. Choose another name.")
                 key(Qt.Key_Return)

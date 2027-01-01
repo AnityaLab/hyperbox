@@ -283,6 +283,17 @@ impl MailSource for Watched {
         self.source.rename_folder(folder, name)
     }
 
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(async move {
+            let _running = self.start(Lane::Change);
+            self.source.move_folder(folder, parent).await
+        })
+    }
+
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(async move {
             let _running = self.start(Lane::Change);

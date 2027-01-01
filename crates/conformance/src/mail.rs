@@ -14,6 +14,7 @@ use hyperbox_core::contract::source::{
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_core::groups::{one_by_one, split};
+use hyperbox_core::new_folder;
 use tokio::time::Instant;
 
 use crate::lanes::History;
@@ -117,6 +118,11 @@ pub struct Script {
     pub rename_answers: VecDeque<Result<bool>>,
     /// Every `rename_folder` that the server got.
     pub folder_renames: Vec<(String, String)>,
+    /// Answers to `move_folder`, in order; `Ok` when none is left. The `apply` delay, the
+    /// `answer_delay` and `lose_next_answer` count for it too.
+    pub move_answers: VecDeque<Result<()>>,
+    /// Every `move_folder` that the server got.
+    pub folder_moves: Vec<(String, Option<String>)>,
     /// This many `folders` lists do not have the made Folders yet.
     pub late_lists: usize,
     /// The next `apply` acts, then answers `Offline` (the answer was lost).
@@ -669,6 +675,42 @@ impl MailSource for Fake {
                 found.name = name.to_owned();
             }
             Ok(found.clone())
+        })
+    }
+
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(async move {
+            let delay = self.call("move_folder")?.apply_delay;
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            let (moved, lost, delay) = {
+                let mut s = self.script();
+                let place = parent.map(str::to_owned);
+                s.folder_moves.push((folder.to_owned(), place.clone()));
+                s.move_answers.pop_front().unwrap_or(Ok(()))?;
+                new_folder::movable(&s.folders, folder, parent)?;
+                let found = s.folders.iter_mut().find(|f| f.remote_id == folder);
+                let found = found.expect("`movable` found it");
+                found.parent = place;
+                let moved = found.clone();
+                (
+                    moved,
+                    std::mem::take(&mut s.lose_next_answer),
+                    s.answer_delay,
+                )
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if lost {
+                return Err(Error::Offline("connection lost".into()));
+            }
+            Ok(moved)
         })
     }
 

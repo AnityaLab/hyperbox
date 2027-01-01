@@ -104,6 +104,8 @@ Item {
         const before = own ? own.label.lastIndexOf(sign) + 1 : 0
         const last = before > 0 && name.startsWith(own.label.slice(0, before)) ? name.slice(before) : name
         if (last.trim() === "") return no(qsTr("Type a name for the folder."), false)
+        if (sign === "/" && last.includes(sign) && (own?.menu ?? []).some(command => command.id === "move"))
+            return no(qsTr("Use “Move folder…” to change the place of a folder."), true)
         if (sign !== "" && last.includes(sign))
             return no(both(qsTr("%1 does not allow “%2” in a name. Choose another name."), sign === "/" ? "Hyperbox" : entry.provider, sign), true)
         if (name.length > entry.nameLimit)

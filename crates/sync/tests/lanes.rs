@@ -207,6 +207,83 @@ async fn a_folder_list_from_before_a_hide_does_not_show_the_folder() {
     }
 }
 
+async fn parent_of(t: &Setup, remote_id: &str) -> Option<String> {
+    let account = t.account;
+    let all = t.engine.read(move |s| s.folders(account)).await.unwrap();
+    let parent = all
+        .iter()
+        .find(|f| f.remote_id == remote_id)
+        .unwrap()
+        .parent;
+    let parent = all.iter().find(|f| Some(f.id) == parent)?;
+    Some(parent.remote_id.clone())
+}
+
+/// The list of the folders is from before a move that the server did meanwhile, also when the
+/// list takes longer than the time in which a late one is expected.
+#[tokio::test(start_paused = true)]
+async fn a_folder_list_from_before_a_move_keeps_the_new_place() {
+    for account in apis() {
+        for list in [10, 180] {
+            let (t, _) = started(account.clone()).await;
+            t.fake.script().folders.push(folder("Work", "Work", None));
+            t.engine.wake(t.account);
+            run_for(2).await;
+            let (travel, work) = (t.folder_id("Travel").await, t.folder_id("Work").await);
+
+            t.fake.script().folders_delay = Some(Duration::from_secs(list));
+            t.engine.wake(t.account);
+            run_for(2).await;
+            let moved = t.engine.move_folder(t.account, travel, Some(work));
+            moved.await.unwrap();
+            run_for(2).await;
+            assert_eq!(t.fake.script().folder_moves.len(), 1, "during the list");
+            t.fake.script().folders_delay = None;
+            for _ in 0..list + 20 {
+                assert_eq!(
+                    parent_of(&t, "Travel").await.as_deref(),
+                    Some("Work"),
+                    "{list} s"
+                );
+                run_for(1).await;
+            }
+            assert_eq!(t.fake.script().folder_moves.len(), 1);
+        }
+    }
+}
+
+/// The name waits for the move that the lane of the changes sends, and does not send it again.
+#[tokio::test(start_paused = true)]
+async fn a_rename_waits_for_the_move_at_the_server() {
+    for account in apis() {
+        let (t, asked) = started(account).await;
+        t.fake.script().folders.push(folder("Work", "Work", None));
+        t.engine.wake(t.account);
+        run_for(2).await;
+        let (travel, work) = (t.folder_id("Travel").await, t.folder_id("Work").await);
+        t.fake.script().apply_delay = Some(Duration::from_secs(30));
+        let moved = t.engine.move_folder(t.account, travel, Some(work));
+        moved.await.unwrap();
+        run_for(1).await;
+        t.fake.page(vec![inbox(11)], "c2", false);
+        t.engine.wake(t.account);
+        let renamed = t.engine.rename_folder(t.account, travel, "Trips");
+        let reads = async {
+            run_for(1).await;
+            assert!(is_here(&t, "m11: INBOX").await, "new mail");
+            assert!(t.fake.script().folder_moves.is_empty(), "the move waits");
+            assert!(t.fake.script().folder_renames.is_empty(), "and the name");
+        };
+        let (renamed, ()) = tokio::join!(renamed, reads);
+        assert_eq!(renamed.unwrap().name, "Trips");
+        run_for(60).await;
+        assert_eq!(t.fake.script().folder_moves.len(), 1);
+        assert_eq!(t.fake.script().folder_renames.len(), 1);
+        assert_eq!(asked.most(Lane::Change), 1);
+        assert_eq!(parent_of(&t, "Travel").await.as_deref(), Some("Work"));
+    }
+}
+
 /// A rename that was cut off ends in the next rounds, one try in each, and does not wait for the
 /// change that is at the server.
 #[tokio::test(start_paused = true)]

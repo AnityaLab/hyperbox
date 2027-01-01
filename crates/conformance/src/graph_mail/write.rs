@@ -14,6 +14,8 @@
 //!   `POST /me/mailFolders` (`displayName`, `isHidden`; 409 `ErrorFolderExists` for a name the
 //!   parent has), and the same at `/me/mailFolders/{id}/childFolders`;
 //!   `PATCH /me/mailFolders/{id}` with `displayName` (the same 409);
+//!   `POST /me/mailFolders/{id}/move` with `destinationId` (200 with the folder; an id or a
+//!   well-known name, so `msgfolderroot` is the top level; the same 409);
 //!   `POST /me/mailFolders/{id}/messages` with MIME makes a draft there (201,
 //!   413 over [`MAX_SEND_REQUEST`]); `POST /me/messages/{id}/attachments` (a `fileAttachment`,
 //!   413 over the limit); `POST /me/messages/{id}/attachments/createUploadSession` (201, an
@@ -57,6 +59,7 @@ pub(super) fn answer(state: &mut MailState, request: &Request, segments: &[&str]
             create_folder(state, Some(parent), &body)
         }
         ("PATCH", ["v1.0", "me", "mailFolders", id]) => rename_folder(state, id, &body),
+        ("POST", ["v1.0", "me", "mailFolders", id, "move"]) => move_folder(state, id, &body),
         ("POST", ["v1.0", "me", "mailFolders", folder, "messages"]) => {
             create_draft(state, folder, request)
         }
@@ -151,6 +154,39 @@ fn rename_folder(state: &mut MailState, id: &str, body: &Value) -> Reply {
     }
     state.folders[at].name = name.to_owned();
     (200, Vec::new(), json!({ "id": id, "displayName": name }))
+}
+
+/// The folder goes with the folders inside. Its id stays, unless the test wants another one
+/// ([`MailState::new_ids_for_moves`]).
+fn move_folder(state: &mut MailState, id: &str, body: &Value) -> Reply {
+    if let Some(answer) = state.move_answers.pop_front() {
+        return error(answer, "ErrorInternalServerError");
+    }
+    let Some(place) = body.get("destinationId").and_then(Value::as_str) else {
+        return error(400, "ErrorInvalidRequest");
+    };
+    let parent = match place {
+        "msgfolderroot" => None,
+        place => match super::resolve(state, place) {
+            Some(place) => Some(place),
+            None => return error(404, "ErrorItemNotFound"),
+        },
+    };
+    let Some(at) = state.folders.iter().position(|f| f.id == id) else {
+        return error(404, "ErrorItemNotFound");
+    };
+    let name = state.folders[at].name.clone();
+    let near = |f: &FakeFolder| f.parent == parent && f.name.eq_ignore_ascii_case(&name);
+    if state.folders.iter().any(|f| f.id != id && near(f)) {
+        return error(409, "ErrorFolderExists");
+    }
+    state.folders[at].parent = parent;
+    let mut new = id.to_owned();
+    if state.new_ids_for_moves {
+        new = format!("{id}-moved");
+        state.give_id(id, &new);
+    }
+    (200, Vec::new(), json!({ "id": new, "displayName": name }))
 }
 
 /// A draft from MIME in `folder`.

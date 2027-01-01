@@ -804,9 +804,11 @@ impl Worker {
         self.finish_rename_before_a_list().await?;
         let done = self.done_hides.clone();
         done.forget();
-        let mut remote = self.source.folders().await?;
+        // Of the request: what ended since then is not too old for this list, however long it takes.
         let (now, new) = (tokio::time::Instant::now(), self.new_folders.clone());
+        let mut remote = self.source.folders().await?;
         let renames = self.renames.clone();
+        let moves = self.done_moves.clone();
         let (saved, changed) = self
             .db
             .call(move |s| {
@@ -814,6 +816,7 @@ impl Worker {
                 renames.apply(now, &mut remote);
                 let before = s.store.folders(account)?;
                 crate::renames::keep_places(s, account, &before, &mut remote)?;
+                crate::folder_moves::keep_places(s, account, &moves, now, &mut remote)?;
                 departed::note(s, account, &before, &remote)?;
                 s.queue
                     .keep_hidden_changes(account, done.list(), &before, &mut remote)?;

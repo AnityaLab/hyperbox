@@ -1,5 +1,6 @@
-//! The part of [`create_folder`](crate::contract::source::MailSource::create_folder) and of
-//! [`rename_folder`](crate::contract::source::MailSource::rename_folder) that is the same for each
+//! The part of [`create_folder`](crate::contract::source::MailSource::create_folder),
+//! [`rename_folder`](crate::contract::source::MailSource::rename_folder) and
+//! [`move_folder`](crate::contract::source::MailSource::move_folder) that is the same for each
 //! provider: never a second Folder with the name, also when the answer of the server is lost.
 
 use crate::contract::source::RemoteFolder;
@@ -113,6 +114,122 @@ where
     }
 }
 
+/// The Folder `id` of `folders`, when it can go into `parent`.
+pub fn movable<'a>(
+    folders: &'a [RemoteFolder],
+    id: &str,
+    parent: Option<&str>,
+) -> Result<&'a RemoteFolder> {
+    let Some(target) = folders.iter().find(|f| f.remote_id == id) else {
+        return Err(Error::NotFound(
+            "The server does not have this folder.".into(),
+        ));
+    };
+    if target.parent.as_deref() == parent {
+        return Ok(target);
+    }
+    if target.role.is_some() || !target.rights.rename {
+        return Err(Error::Rejected("This folder keeps its place.".into()));
+    }
+    if let Some(parent) = parent {
+        let Some(place) = folders.iter().find(|f| f.remote_id == parent) else {
+            return Err(Error::Rejected(
+                "The server does not have the new place.".into(),
+            ));
+        };
+        if !place.rights.add_folder {
+            return Err(Error::Rejected(
+                "This folder cannot have folders inside.".into(),
+            ));
+        }
+        if is_inside(folders, parent, id) {
+            return Err(Error::Rejected(
+                "A folder cannot go into a folder inside it.".into(),
+            ));
+        }
+    }
+    let near = |f: &&RemoteFolder| f.parent.as_deref() == parent && f.remote_id != id;
+    if folders
+        .iter()
+        .filter(near)
+        .any(|f| same(&f.name, &target.name))
+    {
+        return Err(Error::Rejected(EXISTS.into()));
+    }
+    Ok(target)
+}
+
+/// `folder` is `around` or is somewhere inside it.
+pub fn is_inside(folders: &[RemoteFolder], folder: &str, around: &str) -> bool {
+    let mut at = Some(folder);
+    // A list from a server can have a ring.
+    for _ in 0..=folders.len() {
+        let Some(id) = at else { return false };
+        if id == around {
+            return true;
+        }
+        let row = folders.iter().find(|f| f.remote_id == id);
+        at = row.and_then(|f| f.parent.as_deref());
+    }
+    false
+}
+
+/// [`move_folder`](crate::contract::source::MailSource::move_folder) for a provider that does it
+/// in one request: checks the list, sends, and looks again when the answer is an error. `send`
+/// gives the id that the Folder has now.
+pub async fn move_once<L, Listed, Sent>(
+    id: &str,
+    parent: Option<&str>,
+    list: L,
+    send: impl FnOnce() -> Sent,
+) -> Result<RemoteFolder>
+where
+    L: Fn() -> Listed,
+    Listed: Future<Output = Result<Vec<RemoteFolder>>>,
+    Sent: Future<Output = Result<String>>,
+{
+    let before = list().await?;
+    let target = movable(&before, id, parent)?;
+    if target.parent.as_deref() == parent {
+        return Ok(target.clone());
+    }
+    let moved = |id: String| RemoteFolder {
+        remote_id: id,
+        parent: parent.map(str::to_owned),
+        ..target.clone()
+    };
+    let refusal = match send().await {
+        Ok(id) => return Ok(moved(id)),
+        Err(e @ Error::Auth(_)) => return Err(e),
+        Err(e) => e,
+    };
+    // The server can have done it and then lost the connection.
+    let Ok(now) = list().await else {
+        return Err(refusal);
+    };
+    let there = |f: &&RemoteFolder| f.parent.as_deref() == parent;
+    match now.iter().find(|f| f.remote_id == id) {
+        Some(f) if there(&f) => return Ok(moved(id.to_owned())),
+        Some(_) => {}
+        None => {
+            // With a new id it is a Folder that the list before did not have.
+            let is_new = |f: &&RemoteFolder| before.iter().all(|b| b.remote_id != f.remote_id);
+            let mut news = now.iter().filter(there).filter(is_new);
+            if let Some(f) = news.find(|f| f.name == target.name) {
+                return Ok(moved(f.remote_id.clone()));
+            }
+        }
+    }
+    Err(match refusal {
+        // Not every server says which one of the two is gone.
+        Error::NotFound(message) => match movable(&now, id, parent) {
+            Err(reason) => reason,
+            Ok(_) => Error::Rejected(message),
+        },
+        other => other,
+    })
+}
+
 /// A name with the character that the server puts between the levels of a path.
 pub fn separator(sign: &str) -> Error {
     Error::Rejected(format!("This server does not allow “{sign}” in a name."))
@@ -125,6 +242,17 @@ pub fn refused_name(refusal: Error) -> Error {
         Error::Rejected(message) => {
             log::warn!("the name of a folder: {message}");
             Error::Rejected("The server does not allow this name.".into())
+        }
+        other => other,
+    }
+}
+
+/// [`refused_name`] for a move: the new place is the only part of the request that changes.
+pub fn refused_place(refusal: Error) -> Error {
+    match refusal {
+        Error::Rejected(message) => {
+            log::warn!("the place of a folder: {message}");
+            Error::Rejected("The server does not allow this place.".into())
         }
         other => other,
     }
@@ -288,5 +416,101 @@ mod tests {
             renamable(&folders, "5", "New"),
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// "Acme" (`1`) with "2026" (`2`) inside, "Team" (`3`) and a second "acme" (`4`) in "Team".
+    fn tree() -> Vec<RemoteFolder> {
+        let at = |id, name, parent: Option<&str>| RemoteFolder {
+            parent: parent.map(str::to_owned),
+            ..RemoteFolder::new(id, name, None)
+        };
+        vec![
+            at("1", "Acme", None),
+            at("2", "2026", Some("1")),
+            at("3", "Team", None),
+            at("4", "acme", Some("3")),
+            at("5", "Home", None),
+        ]
+    }
+
+    /// Moves a Folder of [`tree`]. `done` is the id that it has after the server did it.
+    fn put(
+        id: &str,
+        parent: Option<&str>,
+        done: Option<&str>,
+        answer: Result<()>,
+    ) -> (Result<RemoteFolder>, usize) {
+        let server = RefCell::new(tree());
+        let asked = RefCell::new(0);
+        let result = now(move_once(
+            id,
+            parent,
+            async || Ok(server.borrow().clone()),
+            async || {
+                *asked.borrow_mut() += 1;
+                if let Some(new) = done {
+                    let mut server = server.borrow_mut();
+                    let row = server.iter_mut().find(|f| f.remote_id == id).unwrap();
+                    row.parent = parent.map(str::to_owned);
+                    row.remote_id = new.to_owned();
+                }
+                answer.map(|()| done.unwrap_or(id).to_owned())
+            },
+        ));
+        (result, asked.into_inner())
+    }
+
+    #[test]
+    fn a_move_checks_the_list_before_the_request() {
+        for (id, parent) in [("1", "1"), ("1", "2"), ("1", "3"), ("1", "gone")] {
+            let (result, asked) = put(id, Some(parent), Some(id), Ok(()));
+            assert!(matches!(result, Err(Error::Rejected(_))), "{id} {parent}");
+            assert_eq!(asked, 0);
+        }
+        let (result, asked) = put("gone", None, None, Ok(()));
+        assert!(matches!(result, Err(Error::NotFound(_))));
+        assert_eq!(asked, 0);
+        // It is there already.
+        let (result, asked) = put("2", Some("1"), Some("2"), Ok(()));
+        assert_eq!((result.unwrap().parent.as_deref(), asked), (Some("1"), 0));
+        let (result, asked) = put("2", None, Some("2"), Ok(()));
+        assert_eq!((result.unwrap().parent, asked), (None, 1));
+    }
+
+    #[test]
+    fn a_folder_without_the_right_keeps_its_place() {
+        let mut folders = tree();
+        folders[0].rights.rename = false;
+        folders[4].rights.add_folder = false;
+        for (id, parent) in [("1", Some("5")), ("3", Some("5"))] {
+            let refused = movable(&folders, id, parent);
+            assert!(matches!(refused, Err(Error::Rejected(_))), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_to_a_move_looks_at_the_folder() {
+        let lost = || Err(Error::Offline("cut off".into()));
+        for new in ["1", "9"] {
+            let (result, asked) = put("1", Some("5"), Some(new), lost());
+            let moved = result.unwrap();
+            assert_eq!(
+                (&*moved.remote_id, moved.parent.as_deref()),
+                (new, Some("5"))
+            );
+            assert_eq!(asked, 1);
+        }
+        let (result, _) = put("1", Some("5"), None, lost());
+        assert!(matches!(result, Err(Error::Offline(_))));
+        // Both are there, so this is no folder that is gone.
+        let (result, _) = put("1", Some("5"), None, Err(Error::NotFound("404".into())));
+        assert!(matches!(result, Err(Error::Rejected(_))));
+    }
+
+    #[test]
+    fn a_ring_in_a_list_ends() {
+        let mut folders = tree();
+        folders[0].parent = Some("2".into());
+        assert!(!is_inside(&folders, "2", "3"));
     }
 }

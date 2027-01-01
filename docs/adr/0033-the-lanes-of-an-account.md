@@ -9,7 +9,7 @@ A person moves 50,000 emails. New mail, a folder that they open and the search m
 - **An account has three lanes.** Each lane is a task that does one thing at a time:
   - **Outbox** (`crates/sync/src/outbox_lane.rs`): the emails to send.
   - **Read** (`account.rs`, `syncing.rs`): the folder list, the pages of a sync, older pages, an opened folder, the search. Also the copies of drafts on the server: see "Both locks".
-  - **Changes** (`change_lane.rs`): the queue and the hidden folders.
+  - **Changes** (`change_lane.rs`): the queue, the hidden folders and the moves of folders.
 - **Read and Changes run together only when the source can do it.** `Worker::two_lanes` is the one place that says so, from two capabilities and not from the name of a provider:
   - `object_ids`: a move gives no message a new id. Else a read between the move and the end of its job has an id that nothing links to the message, and the app shows it two times.
   - `DeltaKind::History`: the server tells from a log what changed, so the next sync has each change that a read missed. A source that compares folders keeps a wrong answer.
@@ -41,6 +41,7 @@ A read can begin before a change and end after it. Each place that saves an answ
 | A page of the search, an older page, an opened folder | The same save as a page of the sync, with the last change before the request. |
 | A folder list and a hidden folder | The hides that ended since the request go on top of the list (`DoneHides`), then the ones that wait. |
 | A folder list and a rename of a folder | The folder keeps its id (ADR 0006), so a rename needs no lock. A rename that waits is tried once in each round of the Read lane, before the list, and the store keeps the names until it ends (`renames.rs`). |
+| A folder list and a move of a folder | The moves that ended go on top of the list (`DoneMoves`), then the ones that wait. Two minutes count from the request of the list, not from its answer. Only one task at a time sends the moves (`move_turn`), and a rename waits for them. A folder that gets a new id with its move is read again. |
 | The list of a whole folder | Both locks. |
 | The progress of a large change | One lane at a time, from the read of the numbers to the last event (`progress.rs`). |
 | A blocked account, or a refused sign-in | Both lanes wait. The jobs stay in the queue. |

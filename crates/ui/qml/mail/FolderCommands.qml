@@ -8,6 +8,7 @@ QtObject {
     readonly property var words: ({
         create: { label: qsTr("New folder inside…"), icon: "folder-plus" },
         rename: { label: qsTr("Rename"), icon: "pencil" },
+        move: { label: qsTr("Move folder…"), icon: "move" },
         hide: { label: qsTr("Hide folder"), icon: "eye-off" },
         show: { label: qsTr("Show folder"), icon: "eye" }
     })

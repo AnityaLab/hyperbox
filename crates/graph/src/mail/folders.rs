@@ -60,6 +60,8 @@ const ROLES: [(&str, FolderRole); 6] = [
     ("archive", FolderRole::Archive),
 ];
 const OUTBOX: &str = "outbox";
+/// The folder around the top level.
+const TOP: &str = "msgfolderroot";
 /// The well-known names that are not synced, with the folders below them.
 const SKIPPED: [&str; 2] = [OUTBOX, "syncissues"];
 /// The chats of Skype: not synced too.
@@ -357,6 +359,31 @@ impl GraphMail {
             }
         };
         new_folder::rename_once(id, name, list, send).await
+    }
+
+    /// The folders inside go with it, so one request is all.
+    pub(super) async fn put_into(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+    ) -> contract::Result<RemoteFolder> {
+        let list = || async { self.list_folders().await.map_err(|e| self.contract(e)) };
+        let send = || async {
+            let url = self.api.url(&["me", "mailFolders", id, "move"]);
+            let place = json!({ "destinationId": parent.unwrap_or(TOP) });
+            let request = Request::write(Method::POST, url, Some(place));
+            let answer = self.api.json(&request).await;
+            // The next list reads every folder again: the last one has the old place.
+            self.folders.lock().unwrap().followed = None;
+            match answer {
+                Ok(moved) => match Row::read(&moved) {
+                    Some(row) => Ok(row.id),
+                    None => Err(self.contract(error::unreadable())),
+                },
+                Err(e) => Err(new_folder::refused_place(self.contract(e))),
+            }
+        };
+        new_folder::move_once(id, parent, list, send).await
     }
 
     async fn new_place(&self) -> Result<Option<Followed>> {
