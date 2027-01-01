@@ -1,6 +1,8 @@
 //! "Delete forever" of every email of the trash, in groups: what the person did not choose stays,
 //! also after a stop, a lost connection, a refusal and an account that is removed.
 
+use tokio::sync::broadcast::Receiver;
+
 use super::*;
 
 /// 100 emails of the trash here, and the others on the server only. The one with the number 9000
@@ -65,6 +67,35 @@ async fn five_thousand_deletes_are_a_few_calls() {
         assert!(sizes.len() <= 20, "{kind:?}: {sizes:?}");
         world.assert_all(&want, &format!("{kind:?}")).await;
         assert_eq!(world.rows("deletes"), 0, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_server_says_how_many_emails_go() {
+    for kind in KINDS {
+        let world = trash(kind, 5000).await;
+        let folder = world.folder(kind.trash()).await;
+        let count = || world.engine.count_deletable(world.account, folder);
+        assert_eq!(count().await, Ok(5000), "{kind:?}");
+        assert_eq!(left(&world), 5001, "{kind:?}: the count changed something");
+
+        world.fake.script().down = Some(Error::Offline("gone".into()));
+        world.engine.wake(world.account);
+        run_for(30).await;
+        assert!(matches!(count().await, Err(Error::Offline(_))), "{kind:?}");
+        world.fake.script().down = None;
+        world.engine.wake(world.account);
+        world.settle().await;
+
+        world.fake.script().apply_delay = Some(Duration::from_millis(200));
+        world
+            .change(kind.trash(), FolderChange::DeleteForever)
+            .await;
+        // The server still has them, and they are in the change.
+        assert!(left(&world) > 1, "{kind:?}");
+        assert_eq!(count().await, Ok(0), "{kind:?}");
+        world.settle().await;
+        assert_eq!(count().await, Ok(0), "{kind:?}");
     }
 }
 
@@ -152,6 +183,72 @@ async fn refused_emails_of_a_group_come_back_alone() {
             told += usize::from(matches!(event, Event::DeleteRefused { .. }));
         }
         assert_eq!(told, 1, "{kind:?}");
+    }
+}
+
+/// The refusals and the end of a folder so far, in order. `None`: a refusal.
+fn told(events: &mut Receiver<Event>) -> Vec<Option<usize>> {
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::DeleteRefused { .. } => told.push(None),
+            Event::LargeChange(change) if change.ended => told.push(Some(change.refused)),
+            _ => {}
+        }
+    }
+    told
+}
+
+fn refuse(world: &World, id: &str) {
+    let refused = Error::Rejected("no permission".into());
+    (world.fake.script().apply_errors).insert(id.into(), refused);
+}
+
+/// The app knows then that a refusal after the end is not about the folder.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_a_folder_comes_before_its_end() {
+    for kind in KINDS {
+        let world = trash(kind, 600).await;
+        // Each group is slow enough to have its own news.
+        world.fake.script().apply_delay = Some(Duration::from_millis(400));
+        for n in 1..=600 {
+            refuse(&world, &format!("m{n}"));
+        }
+        let mut events = world.engine.events();
+        let delete = FolderChange::DeleteForever;
+        world.change(kind.trash(), delete).await;
+        world.settle().await;
+        assert_eq!(told(&mut events), [None, Some(600)], "{kind:?}");
+    }
+}
+
+/// A part was refused before the restart. The end of the folder has no refusal of its own then,
+/// and one more refused email has one.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_restart_and_the_end_is_told() {
+    for kind in KINDS {
+        let mut world = trash(kind, 2500).await;
+        world.fake.script().apply_delay = Some(Duration::from_millis(200));
+        refuse(&world, "m1");
+        let delete = FolderChange::DeleteForever;
+        world.change(kind.trash(), delete).await;
+        until_left(&world, 2..2000).await;
+        world.restart().await;
+        let waits = world.engine.large_changes().await.unwrap();
+        assert_eq!(waits[0].refused, 1, "{kind:?}");
+        let mut events = world.engine.events();
+        world.settle().await;
+        assert_eq!(told(&mut events), [Some(1)], "{kind:?}");
+
+        let account = world.account;
+        let kept = move |s: &dyn hyperbox_core::contract::store::Store| {
+            let thread = s.threads_for_remote(account, &["m1".into()])?[0];
+            Ok(s.thread(thread)?[0].0.id)
+        };
+        let kept = world.engine.read(kept).await.unwrap();
+        world.engine.delete_forever(vec![kept]).await.unwrap();
+        world.settle().await;
+        assert_eq!(told(&mut events), [None], "{kind:?}");
     }
 }
 

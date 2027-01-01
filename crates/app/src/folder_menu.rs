@@ -10,7 +10,7 @@ use crate::mailbox::{self, Parent, Row};
 /// A command on a Folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Command {
-    /// `create`, `rename`, `hide` or `show`; `FolderCommands.qml` has the words and the icon.
+    /// `create`, `rename`, `hide`, `show` or `empty`; `FolderCommands.qml` has the words and the icon.
     pub id: &'static str,
     /// The Folders that the command changes, or the one that a new Folder goes in. The undo of the
     /// command changes the same ones.
@@ -76,6 +76,16 @@ fn visibility(rows: &[Row], at: usize, hides: bool) -> Option<Command> {
         .collect();
     let id = if row.hidden { "show" } else { "hide" };
     (!folders.is_empty()).then_some(Command { id, folders })
+}
+
+/// Deletes all the mail of Trash or Spam forever. Not where the server keeps it: another person
+/// shares the Folder and did not allow that.
+pub fn empty(row: &Row, folders: &[Folder]) -> Option<Command> {
+    let folder = mailbox::folder_of(row, folders).filter(|f| f.rights.remove_mail)?;
+    ["trash", "spam"].contains(&row.key).then(|| Command {
+        id: "empty",
+        folders: vec![folder.id],
+    })
 }
 
 #[cfg(test)]
@@ -224,5 +234,32 @@ mod tests {
         for at in 0..rows.len() {
             assert_eq!(commands(&rows, at, true, true), [], "{}", rows[at].label);
         }
+    }
+
+    #[test]
+    fn only_trash_and_spam_can_be_emptied() {
+        let mut folders = vec![
+            Folder {
+                role: Some(FolderRole::Trash),
+                ..folder(1, None, "Deleted")
+            },
+            Folder {
+                role: Some(FolderRole::Spam),
+                ..folder(2, None, "Junk")
+            },
+            folder(3, Some(1), "Old"),
+            folder(4, None, "Receipts"),
+        ];
+        let of = |folders: &[Folder]| {
+            let rows = mailbox::rows(folders);
+            let commands = rows.iter().filter_map(|row| empty(row, folders));
+            commands.map(|c| (c.id, c.folders[0].0)).collect::<Vec<_>>()
+        };
+        let mut found = of(&folders);
+        found.sort_unstable();
+        assert_eq!(found, [("empty", 1), ("empty", 2)]);
+
+        folders[0].rights.remove_mail = false;
+        assert_eq!(of(&folders), [("empty", 2)]);
     }
 }

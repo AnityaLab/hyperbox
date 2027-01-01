@@ -18,6 +18,7 @@ import Hyperbox.Ui
 // `details` adds lines about a further loss, in fg ("2 unsent messages in the Outbox will be
 // deleted."). `extraText` adds a ghost button at the left ("Open Outbox"): it closes the dialog with
 // no change, then `extraClicked()` runs its action. Tab goes extra, Cancel, confirm.
+// `confirmText: ""`: there is nothing to confirm, and Cancel is the one way out.
 // `cancelText: ""`: a dialog with one way out has no Cancel; the focus then starts on the confirm.
 T.Dialog {
     id: control
@@ -67,7 +68,7 @@ T.Dialog {
         extraClicked()
     }
     function confirm() {
-        if (busy || confirmReason !== "")
+        if (busy || confirmText === "" || confirmReason !== "")
             return
         if (closeOnConfirm)
             accept()
@@ -222,6 +223,7 @@ T.Dialog {
                 }
                 Button {
                     id: confirmButton
+                    visible: control.confirmText !== ""
                     variant: control.danger ? "danger" : "primary"
                     onCard: true
                     enabled: control.confirmReason === ""

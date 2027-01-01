@@ -82,7 +82,8 @@ pub enum FolderChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FolderChangeId {
     pub account: AccountId,
-    pub(crate) id: i64,
+    /// No other change of any account has this number, also after a restart.
+    pub id: i64,
 }
 
 /// What [`crate::Engine::change_folder`] did.
@@ -481,39 +482,10 @@ impl Worker {
             return Ok(Default::default());
         }
         let only_unread = unread_only || to_read == Some(true);
-        let mut ids = self.list(&rules.from, only_unread).await?;
         let rules = Arc::new(rules);
-        let mut waiting = self.waiting(&rules, only_unread).await?;
-        for id in &ids {
-            waiting.remove(id);
-        }
-        let listed = ids.len();
-        ids.extend(waiting.keys().cloned());
-        let unread = (only_unread && !waiting.is_empty())
-            .then(|| ids[..listed].iter().cloned().collect::<HashSet<_>>());
-        let (stored, others) = self.sort(ids).await?;
-        let facts = match others.is_empty() {
-            true => Facts::default(),
-            false => {
-                let absent: HashSet<&String> = others.iter().collect();
-                waiting.retain(|id, _| absent.contains(id));
-                self.facts(&rules, waiting, unread).await?
-            }
-        };
-
+        let (stored, others, facts) = self.seen(&rules, only_unread).await?;
         if matches!(rules.act, Act::Delete) {
-            let rule = Arc::clone(&rules);
-            let chosen = move |_, m: &MessageMeta| rule.takes(m).then_some(m.id);
-            let chosen = self.each_stored(stored, chosen).await?;
-            let rule = Arc::clone(&rules);
-            let deletes = move |m: &MessageMeta, on_server| {
-                let action = Action::Delete {
-                    remote_id: m.remote_id.clone(),
-                };
-                let intent = || Intent::of_server(action, on_server);
-                (rule.takes(m)).then(|| (account, m.remote_id.clone(), intent()))
-            };
-            let others = self.each_absent(others, facts, rules, deletes).await?;
+            let (chosen, others) = self.to_delete(rules, stored, others, facts).await?;
             return Ok((self.delete_all(folder, chosen, others).await?, Vec::new()));
         }
 
@@ -540,6 +512,22 @@ impl Worker {
             .await?;
         self.publish().await;
         Ok((changed, if ends { threads } else { Vec::new() }))
+    }
+
+    /// [`crate::Engine::count_deletable`].
+    pub(crate) async fn count_deletable(&self, folder: FolderId) -> Result<usize> {
+        let account = self.account;
+        let _guard = self.foreground_gate().await;
+        let all = FolderChange::DeleteForever;
+        let rules = self
+            .db
+            .read(move |s| Rules::new(Mailbox::of(s, account)?, folder, false, all))
+            .await?;
+        self.reachable("Sign in to refresh this folder.")?;
+        let rules = Arc::new(rules);
+        let (stored, others, facts) = self.seen(&rules, false).await?;
+        let (chosen, others) = self.to_delete(rules, stored, others, facts).await?;
+        Ok(chosen.len() + others.len())
     }
 
     /// [`crate::Engine::undo_folder_change`].
@@ -657,6 +645,58 @@ impl Worker {
 
     async fn list(&self, folder: &Folder, unread_only: bool) -> Result<Vec<String>> {
         self.source.folder_ids(&folder.remote_id, unread_only).await
+    }
+
+    /// The emails of the Folder now, on the server and in the waiting jobs: the ids that the store
+    /// has, the others, and what is known about those.
+    async fn seen(
+        &self,
+        rules: &Arc<Rules>,
+        only_unread: bool,
+    ) -> Result<(Vec<String>, Vec<String>, Facts)> {
+        let mut ids = self.list(&rules.from, only_unread).await?;
+        let mut waiting = self.waiting(rules, only_unread).await?;
+        for id in &ids {
+            waiting.remove(id);
+        }
+        let listed = ids.len();
+        ids.extend(waiting.keys().cloned());
+        let unread = (only_unread && !waiting.is_empty())
+            .then(|| ids[..listed].iter().cloned().collect::<HashSet<_>>());
+        let (stored, others) = self.sort(ids).await?;
+        let facts = match others.is_empty() {
+            true => Facts::default(),
+            false => {
+                let absent: HashSet<&String> = others.iter().collect();
+                waiting.retain(|id, _| absent.contains(id));
+                self.facts(rules, waiting, unread).await?
+            }
+        };
+        Ok((stored, others, facts))
+    }
+
+    /// The emails that [`FolderChange::DeleteForever`] takes, of the ones [`Worker::seen`] gave.
+    async fn to_delete(
+        &self,
+        rules: Arc<Rules>,
+        stored: Vec<String>,
+        others: Vec<String>,
+        facts: Facts,
+    ) -> Result<(Vec<MessageId>, Vec<(AccountId, String, Intent)>)> {
+        let account = self.account;
+        let rule = Arc::clone(&rules);
+        let chosen = move |_, m: &MessageMeta| rule.takes(m).then_some(m.id);
+        let chosen = self.each_stored(stored, chosen).await?;
+        let rule = Arc::clone(&rules);
+        let deletes = move |m: &MessageMeta, on_server| {
+            let action = Action::Delete {
+                remote_id: m.remote_id.clone(),
+            };
+            let intent = || Intent::of_server(action, on_server);
+            (rule.takes(m)).then(|| (account, m.remote_id.clone(), intent()))
+        };
+        let others = self.each_absent(others, facts, rules, deletes).await?;
+        Ok((chosen, others))
     }
 
     /// The jobs of a saved change go in the queue.

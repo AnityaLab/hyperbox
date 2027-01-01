@@ -40,6 +40,15 @@ pub mod qobject {
             NOTIFY,
             cxx_name = "accountStatesJson"
         )]
+        // The changes of whole folders that a server has not finished, the oldest first
+        // (`large_changes`).
+        #[qproperty(
+            QString,
+            large_changes_json,
+            READ,
+            NOTIFY,
+            cxx_name = "largeChangesJson"
+        )]
         type MailService = super::MailServiceRust;
 
         /// A short message for a toast, such as an action the server refused.
@@ -94,6 +103,43 @@ pub mod qobject {
             kind: QString,
             reason: QString,
         );
+
+        /// How many emails the server would delete with `emptyFolder`. The answer is
+        /// `emailsCounted` with the same `ask`.
+        #[qinvokable]
+        #[cxx_name = "countEmails"]
+        fn count_emails(self: &MailService, ask: i32, account: f64, folder: f64);
+        /// The number, or -1 with why not (`large_changes::why_not`).
+        #[qsignal]
+        #[cxx_name = "emailsCounted"]
+        fn emails_counted(
+            self: Pin<&mut MailService>,
+            ask: i32,
+            emails: f64,
+            kind: QString,
+            reason: QString,
+        );
+        /// Deletes all the mail that Trash or Spam has now, forever. `largeChangesJson` shows how
+        /// far the server is.
+        #[qinvokable]
+        #[cxx_name = "emptyFolder"]
+        fn empty_folder(self: &MailService, account: f64, folder: f64);
+        /// The mail is out of the folder on this computer, or `kind` says why it is not. `undos`:
+        /// the actions that have no undo any more, for their mail is gone, as JSON.
+        #[qsignal]
+        #[cxx_name = "folderEmptied"]
+        fn folder_emptied(
+            self: Pin<&mut MailService>,
+            folder: f64,
+            emails: f64,
+            kind: QString,
+            reason: QString,
+            undos: QString,
+        );
+        /// The server answered for each email of a change: JSON, as in `largeChangesJson`.
+        #[qsignal]
+        #[cxx_name = "largeChangeEnded"]
+        fn large_change_ended(self: Pin<&mut MailService>, change: QString);
 
         /// Syncs every Account that is synced, offline or failed now, without the wait ("Check for
         /// new mail"): a person's refresh, with the IMAP full check (contract v14c).
@@ -477,11 +523,12 @@ use hyperbox_core::contract::model::{
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::new_folder;
-use hyperbox_sync::{AccountState, Event, OutboxState};
+use hyperbox_sync::{AccountState, Event, FolderChange, OutboxState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::commands::{self, ThreadMark};
+use crate::large_changes::{self, LargeChanges};
 use crate::menu_actions;
 use crate::service::{Refused, Service, SyncWindow, service};
 use account_state::{Since, accounts_text, state_texts};
@@ -496,6 +543,7 @@ pub struct MailServiceRust {
     status: QString,
     offline_json: QString,
     account_states_json: QString,
+    large_changes_json: QString,
 }
 
 impl Default for MailServiceRust {
@@ -512,6 +560,7 @@ impl Default for MailServiceRust {
             status: QString::from(status),
             offline_json: QString::from("[]"),
             account_states_json: QString::from(states.as_str()),
+            large_changes_json: QString::from("[]"),
         }
     }
 }
@@ -526,6 +575,14 @@ type Qt = cxx_qt::CxxQtThread<qobject::MailService>;
 
 fn notice_failure(qt: &Qt, error: &Error) -> std::result::Result<(), cxx_qt::ThreadingQueueError> {
     let text = format!("Could not apply a change: {error}");
+    qt.queue(move |service| service.notice(QString::from(text.as_str())))
+}
+
+fn notice_delete_refused(
+    qt: &Qt,
+    error: &Error,
+) -> std::result::Result<(), cxx_qt::ThreadingQueueError> {
+    let text = delete_refused(error);
     qt.queue(move |service| service.notice(QString::from(text.as_str())))
 }
 
@@ -582,6 +639,7 @@ impl cxx_qt::Initialize for qobject::MailService {
         s.spawn(async move {
             let mut since = Since::default();
             let mut syncing = false;
+            let mut large = LargeChanges::default();
             // The Accounts with a `tell_refused` on its way.
             let telling: Arc<Mutex<HashSet<AccountId>>> = Arc::default();
             loop {
@@ -597,6 +655,20 @@ impl cxx_qt::Initialize for qobject::MailService {
                     },
                 };
                 let membership_changed = event.is_none();
+                // The start, a missed event, or an Account that went with its changes.
+                if membership_changed {
+                    match s.engine.large_changes().await {
+                        Ok(changes) => large.read(changes),
+                        Err(e) => log::warn!("the changes of whole folders: {e}"),
+                    }
+                    let json = large.json();
+                    if qt
+                        .queue(move |service| service.set_large_changes(json))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 let sent = match event {
                     Some(Event::ActionFailed { account, error }) => {
                         if !s.undo_log.files(account) {
@@ -612,9 +684,29 @@ impl cxx_qt::Initialize for qobject::MailService {
                             Ok(())
                         }
                     }
-                    Some(Event::DeleteRefused { error, .. }) => {
-                        let text = delete_refused(&error);
-                        qt.queue(move |service| service.notice(QString::from(text.as_str())))
+                    Some(Event::DeleteRefused { account, error }) => {
+                        match large.refused(account, error) {
+                            Some(error) => notice_delete_refused(&qt, &error),
+                            None => Ok(()),
+                        }
+                    }
+                    Some(Event::LargeChange(change)) => {
+                        large.set(change);
+                        let untold = change.ended.then(|| large.untold(&change)).flatten();
+                        let json = large.json();
+                        let ended = change
+                            .ended
+                            .then(|| large_changes::facts(&change).to_string());
+                        let sent = qt.queue(move |mut service| {
+                            service.as_mut().set_large_changes(json);
+                            if let Some(ended) = ended {
+                                service.large_change_ended(QString::from(ended.as_str()));
+                            }
+                        });
+                        match untold {
+                            Some(error) => notice_delete_refused(&qt, &error),
+                            None => sent,
+                        }
                     }
                     Some(Event::FolderRefused {
                         account,
@@ -736,6 +828,18 @@ fn delete_refused(error: &Error) -> String {
         .to_owned()
 }
 
+/// A number of emails for QML, or -1 with why not.
+fn emails_answer(emails: Result<usize>) -> (f64, QString, QString) {
+    match emails {
+        Ok(emails) => (emails as f64, QString::default(), QString::default()),
+        Err(e) => {
+            log::info!("a folder was not emptied: {e}");
+            let (kind, reason) = large_changes::why_not(e);
+            (-1.0, QString::from(kind), QString::from(&reason))
+        }
+    }
+}
+
 /// Why a Folder was not created or renamed, as `folderCreated` and `folderRenamed` say it.
 fn not_done(error: Error) -> (&'static str, String) {
     match error {
@@ -782,6 +886,14 @@ impl qobject::MailService {
         if self.account_states_json != json {
             self.as_mut().rust_mut().account_states_json = json;
             self.account_states_json_changed();
+        }
+    }
+
+    fn set_large_changes(mut self: Pin<&mut Self>, json: String) {
+        let json = QString::from(json.as_str());
+        if self.large_changes_json != json {
+            self.as_mut().rust_mut().large_changes_json = json;
+            self.large_changes_json_changed();
         }
     }
 
@@ -881,6 +993,39 @@ impl qobject::MailService {
             let renamed = engine.rename_folder(account, folder, &name).await;
             let (folder, kind, reason) = folder_answer(renamed);
             let _ = qt.queue(move |service| service.folder_renamed(ask, folder, kind, reason));
+        });
+    }
+
+    fn count_emails(&self, ask: i32, account: f64, folder: f64) {
+        let (account, folder) = (AccountId(account as i64), FolderId(folder as i64));
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let counted = service().engine.count_deletable(account, folder).await;
+            let (emails, kind, reason) = emails_answer(counted);
+            let _ = qt.queue(move |service| service.emails_counted(ask, emails, kind, reason));
+        });
+    }
+
+    fn empty_folder(&self, account: f64, folder: f64) {
+        let (account, folder) = (AccountId(account as i64), FolderId(folder as i64));
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let s = service();
+            let all = FolderChange::DeleteForever;
+            let emptied = s.engine.change_folder(account, folder, false, all).await;
+            let undos = match &emptied {
+                Ok(_) => s.undo_log.forget_gone(&s.engine).await,
+                Err(_) => Ok(Vec::new()),
+            };
+            let undos = undos.unwrap_or_else(|e| {
+                log::warn!("the undo of mail that is gone: {e}");
+                Vec::new()
+            });
+            let undos = QString::from(&json!(undos).to_string());
+            let (emails, kind, reason) = emails_answer(emptied.map(|done| done.emails));
+            let _ = qt.queue(move |service| {
+                service.folder_emptied(folder.0 as f64, emails, kind, reason, undos);
+            });
         });
     }
 

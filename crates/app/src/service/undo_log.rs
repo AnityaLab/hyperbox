@@ -49,6 +49,17 @@ pub struct Refused {
     pub threads: Vec<ThreadId>,
 }
 
+/// The Messages that the step takes back from where the action put them.
+fn brought(step: &Undo) -> Vec<i64> {
+    match step {
+        Undo::Archived { messages } | Undo::Moved { messages, .. } => {
+            messages.iter().map(|(id, ..)| *id).collect()
+        }
+        Undo::Restore { messages } => messages.iter().map(|(id, _)| *id).collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl UndoLog {
     /// Keeps the steps of one action, on any number of Threads, and gives its number for
     /// [`UndoLog::undo`]. 0 when there is nothing to undo.
@@ -130,6 +141,52 @@ impl UndoLog {
         Ok(found)
     }
 
+    /// Takes the Messages that are gone for good out of the archives, the moves and the deletes:
+    /// nothing brings them back. The numbers of the actions that have nothing left to undo.
+    pub async fn forget_gone(&self, engine: &Engine) -> Result<Vec<i32>> {
+        let ids: HashSet<i64> = {
+            let actions = self.actions();
+            let steps = actions.kept.iter().flat_map(|a| &a.steps);
+            steps.flat_map(brought).collect()
+        };
+        let ids: Vec<i64> = ids.into_iter().collect();
+        let mut gone = HashSet::new();
+        for slice in ids.chunks(commands::READ_SLICE) {
+            let slice = slice.to_vec();
+            let read = engine.read(move |store| {
+                let mut gone = Vec::new();
+                for id in slice {
+                    match store.message(MessageId(id)) {
+                        Ok(_) => {}
+                        Err(Error::NotFound(_)) => gone.push(id),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(gone)
+            });
+            gone.extend(read.await?);
+        }
+        let mut ended = Vec::new();
+        self.actions().kept.retain_mut(|action| {
+            action.steps.retain_mut(|step| {
+                match step {
+                    Undo::Archived { messages } | Undo::Moved { messages, .. } => {
+                        messages.retain(|(id, ..)| !gone.contains(id));
+                    }
+                    Undo::Restore { messages } => messages.retain(|(id, _)| !gone.contains(id)),
+                    _ => return true,
+                }
+                !brought(step).is_empty()
+            });
+            let left = !action.steps.is_empty();
+            if !left {
+                ended.push(action.number);
+            }
+            left
+        });
+        Ok(ended)
+    }
+
     /// Each filing in the Account with its Messages.
     fn filed(&self, account: AccountId) -> Vec<(i32, Filing, Vec<i64>)> {
         let actions = self.actions();
@@ -172,7 +229,7 @@ mod tests {
     use hyperbox_core::contract::session::Session;
     use hyperbox_core::contract::source::Change;
     use hyperbox_core::contract::store::Store;
-    use hyperbox_sync::DEFAULT_POLL;
+    use hyperbox_sync::{DEFAULT_POLL, FolderChange};
 
     use super::*;
 
@@ -418,5 +475,27 @@ mod tests {
         let restarted = UndoLog::default();
         restarted.undo(&t.engine, number).await.unwrap();
         assert_eq!(inside(&t, &threads, travel).await, 1);
+    }
+
+    /// The mail of an emptied Trash is gone, and so is the Undo of what put it there. The Undo of
+    /// other mail stays.
+    #[tokio::test(start_paused = true)]
+    async fn no_undo_for_mail_that_is_gone_for_good() {
+        let (t, threads) = inbox(3).await;
+        let log = UndoLog::default();
+        let (trash, travel) = (t.folder_id("Trash").await, t.folder_id("Travel").await);
+        let gone = commands::trash_threads(&t.engine, threads[..2].to_vec()).await;
+        let gone = log.keep(gone.undo, None);
+        let other = moved(&t, &log, &threads[2..], travel).await;
+        run_for(5).await;
+        assert_eq!(log.forget_gone(&t.engine).await.unwrap(), Vec::<i32>::new());
+
+        let all = FolderChange::DeleteForever;
+        let emptied = t.engine.change_folder(t.account, trash, false, all).await;
+        assert_eq!(emptied.unwrap().emails, 2);
+        assert_eq!(log.forget_gone(&t.engine).await.unwrap(), [gone]);
+        log.undo(&t.engine, gone).await.unwrap();
+        log.undo(&t.engine, other).await.unwrap();
+        assert_eq!(inside(&t, &threads[2..], travel).await, 0);
     }
 }

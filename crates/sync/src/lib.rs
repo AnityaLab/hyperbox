@@ -1244,6 +1244,12 @@ impl Engine {
         Ok(changed)
     }
 
+    /// How many emails [`FolderChange::DeleteForever`] would take from this Folder now: the server
+    /// says it, so the ones that are not on this computer count. Changes nothing.
+    pub async fn count_deletable(&self, account: AccountId, folder: FolderId) -> Result<usize> {
+        self.worker(account)?.count_deletable(folder).await
+    }
+
     /// Undoes [`Engine::change_folder`]: each email gets back what it had, and one that something
     /// else changed since stays as it is. Returns how many change. `Error::NotFound` when the Undo
     /// is gone. After another error (offline) nothing changed, and the Undo is still there.
