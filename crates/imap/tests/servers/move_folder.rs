@@ -163,8 +163,9 @@ async fn a_refusal_keeps_the_place() {
 async fn a_lost_answer_looks_at_the_list_before_a_second_try() {
     let world = world().await;
     world.imap.lock().cut_next("RENAME", 0);
-    let answer = world.source().move_folder("Clients", Some("Clients2"));
-    assert_eq!(answer.await.unwrap().parent.as_deref(), Some("Clients2"));
+    let source = world.source();
+    let answer = source.move_folder("Clients", Some("Clients2")).await;
+    assert_eq!(answer.unwrap().parent.as_deref(), Some("Clients2"));
     assert_eq!(asked(&world), 1);
 
     // The server did it, and then nobody can ask: the old place means "call again".
