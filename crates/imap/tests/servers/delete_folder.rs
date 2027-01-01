@@ -251,14 +251,15 @@ async fn a_proton_label_goes_alone() {
     let answer = source.trash_folder("Labels/Blue").await.unwrap();
     assert_eq!(answer, None::<RemoteFolder>);
     assert_eq!(paths(&world), ["Folders/Work", "Labels/Red"]);
-    let mut s = world.imap.lock();
-    assert_eq!(changes(&s.log), s.logged("DELETE"));
-    assert_eq!(s.logged("DELETE").len(), 1);
-    assert_eq!(
-        (s.uids("Folders/Work"), s.uids("Labels/Red")),
-        (vec![1], vec![1])
-    );
-    drop(s);
+    {
+        let mut s = world.imap.lock();
+        assert_eq!(changes(&s.log), s.logged("DELETE"));
+        assert_eq!(s.logged("DELETE").len(), 1);
+        assert_eq!(
+            (s.uids("Folders/Work"), s.uids("Labels/Red")),
+            (vec![1], vec![1])
+        );
+    }
     // A label is no empty Folder, and a Folder of Proton goes the way of the Folders.
     reason(source.delete_folder("Labels/Red").await);
     reason(source.trash_folder("Folders/Work").await);
@@ -289,18 +290,19 @@ async fn a_gmail_label_goes_with_the_labels_inside_and_no_email() {
         let settings = settings((imap.address, Mode::Tls), (closed_port(), Mode::Tls));
         let source = source(settings, password(PASSWORD), &tls).with_gmail_extensions();
         assert_eq!(source.trash_folder("Work").await.unwrap(), None);
-        let mut s = imap.lock();
-        let left = s.mailboxes.iter().filter(|m| m.path.starts_with("Work"));
-        assert_eq!(left.count(), 0);
-        let deleted: Vec<String> = (s.logged("DELETE").iter())
-            .map(|line| line["DELETE ".len()..].trim_matches('"').to_owned())
-            .collect();
-        assert_eq!(deleted, ["Work/Acme/2026", "Work/Acme", "Work"]);
-        assert_eq!(changes(&s.log), s.logged("DELETE"));
-        assert_eq!(s.uids(gmail_imap::ALL).len(), 2);
-        assert_eq!(s.uids("INBOX").len(), 1);
-        assert_eq!(s.uids("Travel").len(), 1);
-        drop(s);
+        {
+            let mut s = imap.lock();
+            let left = s.mailboxes.iter().filter(|m| m.path.starts_with("Work"));
+            assert_eq!(left.count(), 0);
+            let deleted: Vec<String> = (s.logged("DELETE").iter())
+                .map(|line| line["DELETE ".len()..].trim_matches('"').to_owned())
+                .collect();
+            assert_eq!(deleted, ["Work/Acme/2026", "Work/Acme", "Work"]);
+            assert_eq!(changes(&s.log), s.logged("DELETE"));
+            assert_eq!(s.uids(gmail_imap::ALL).len(), 2);
+            assert_eq!(s.uids("INBOX").len(), 1);
+            assert_eq!(s.uids("Travel").len(), 1);
+        }
         let gone = source.trash_folder("Work").await;
         assert!(matches!(gone, Err(Error::NotFound(_))), "{gone:?}");
     }

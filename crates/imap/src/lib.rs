@@ -905,10 +905,7 @@ impl MailSource for ImapSource {
         Box::pin(self.change_path(folder, FolderChange::Parent(parent)))
     }
 
-    fn trash_folder<'a>(
-        &'a self,
-        folder: &'a str,
-    ) -> BoxFuture<'a, Result<Option<RemoteFolder>>> {
+    fn trash_folder<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<Option<RemoteFolder>>> {
         Box::pin(self.throw_folder(folder))
     }
 
