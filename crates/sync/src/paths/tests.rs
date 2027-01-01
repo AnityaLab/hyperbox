@@ -213,6 +213,8 @@ fn no_column_with_an_id_is_forgotten() {
                 "copy",
                 "parent",
                 "old_parent",
+                "back",
+                "label",
             ];
             let known = MESSAGES.iter().chain(&FOLDERS);
             if id.contains(&name.as_str())
@@ -224,6 +226,9 @@ fn no_column_with_an_id_is_forgotten() {
             }
         }
     }
+    // The `back` of an Undo has the ids of the store.
+    let undo = found.iter().position(|c| c == "folder_change_items.back");
+    found.remove(undo.unwrap());
     // `plan` empties the journal `action_edits` first. The old id says which rename it is, and
     // `move_keys` has the ids of Microsoft Graph.
     let others = ["action_edits", "folder_renames", "move_keys"];
@@ -279,6 +284,15 @@ fn the_jobs_and_what_is_finished_name_the_new_ids() {
             ("message", &json(&kept).unwrap()),
         ],
     );
+    let label = |id: &str, parent: &str| Label {
+        folder: RemoteFolder {
+            parent: Some(parent.into()),
+            ..RemoteFolder::new(id, "A", None)
+        },
+        id: FolderId(1),
+    };
+    let labels = json(&[label("Work/A", "Work"), label("Work2/A", "Work2")]).unwrap();
+    insert(&s, "label_deletes", &[("labels", &labels)]);
 
     plan(
         &mut s,
@@ -316,6 +330,8 @@ fn the_jobs_and_what_is_finished_name_the_new_ids() {
     );
     let kept: (MessageMeta, MessageBody) = parse(&column(&s, "deletes", "message")[0]).unwrap();
     assert_eq!(kept.0.remote_id, "Home/1");
+    let labels = json(&[label("Home/A", "Home"), label("Work2/A", "Work2")]).unwrap();
+    assert_eq!(column(&s, "label_deletes", "labels"), [labels]);
 }
 
 /// The store knows a Folder `Work2` from before, which is gone on the server.
@@ -377,7 +393,7 @@ fn the_ids_change_only_with_the_plan() {
 #[test]
 fn a_waiting_rename_of_an_older_version_stays() {
     let (s, _, dir) = world();
-    let old = "ALTER TABLE folder_renames DROP COLUMN plan; PRAGMA user_version = 25;";
+    let old = "ALTER TABLE folder_renames DROP COLUMN plan; PRAGMA user_version = 26;";
     s.queue.conn.execute_batch(old).unwrap();
     drop(s);
     let queue = Queue::open(&dir.path().join("q.sqlite3")).unwrap();
