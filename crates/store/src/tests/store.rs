@@ -421,7 +421,7 @@ fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
 fn many_ids_change_at_once_and_the_rows_stay() {
     let mut f = fixture();
     let mut add = |id: &str, folder| {
-        let meta = reply(f.account, id, &format!("{id}-parent"));
+        let mut meta = reply(f.account, id, &format!("{id}-parent"));
         meta.folders = vec![folder];
         f.store.upsert_message(&meta, &MessageBody::default())
     };
