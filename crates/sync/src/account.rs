@@ -661,9 +661,7 @@ impl Worker {
             Some(false) if self.two_lanes() => return self.flush_drafts().await.map(|()| None),
             _ => return Ok(None),
         }
-        self.db
-            .call(move |s| s.queue.next_draft_due(account))
-            .await
+        self.db.call(move |s| s.queue.next_draft_due(account)).await
     }
 
     /// The next due folder change or queued job.

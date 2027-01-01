@@ -183,6 +183,14 @@ pub(crate) fn ask(
 }
 
 impl Queue {
+    /// [`ask`] for those of these Messages that have a change which is not done.
+    pub(crate) fn ask_for_pending(&self, account: AccountId, remotes: &[String]) -> Result<()> {
+        for remote in self.pending(account, remotes)? {
+            ask(&self.conn, account, &remote, "folders", true)?;
+        }
+        Ok(())
+    }
+
     /// The start of a read: call it before the request goes out.
     pub(crate) fn asked(&self) -> Result<Asked> {
         let after = self.last_finished()?;

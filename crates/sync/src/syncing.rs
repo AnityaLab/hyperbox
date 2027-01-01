@@ -392,11 +392,19 @@ impl Worker {
             })
             .await?;
         let mut removed = false;
+        // A change can be at the server now, and the server says that the Message is gone. Nothing
+        // but this scan knows it: no later sync names a Message that went before the scan.
+        let changes_run = self.two_lanes();
         for chunk in unseen.chunks(SWEEP_CHUNK) {
             let (chunk, unopened) = (chunk.to_vec(), unopened.to_vec());
             removed |= self
                 .db
-                .call(move |s| sweep_chunk(s, account, &chunk, &unopened, listed))
+                .call(move |s| {
+                    if changes_run {
+                        s.queue.ask_for_pending(account, &chunk)?;
+                    }
+                    sweep_chunk(s, account, &chunk, &unopened, listed)
+                })
                 .await?;
         }
         self.db
