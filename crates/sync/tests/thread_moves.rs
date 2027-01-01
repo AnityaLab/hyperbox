@@ -7,9 +7,9 @@ use hyperbox_conformance::engine::*;
 use hyperbox_conformance::mail::*;
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{
-    Account, Flags, FolderId, FolderRole, MailBackend, MessageMeta, ThreadId,
+    Account, Flags, FolderId, FolderRole, MailBackend, MessageMeta, ProfileId, ThreadId,
 };
-use hyperbox_core::contract::source::{Action, Change};
+use hyperbox_core::contract::source::{Action, Change, RemoteFolder};
 use hyperbox_sync::{Change as Local, Moved, filed};
 
 const OFFLINE: Error = Error::Offline(String::new());
@@ -21,6 +21,7 @@ enum Kind {
     GmailApi,
     GmailImap,
     Fastmail,
+    Proton,
 }
 use Kind::*;
 
@@ -39,6 +40,10 @@ fn account(kind: Kind) -> Account {
     };
     match kind {
         Imap => imap_account(),
+        Proton => Account {
+            profile: ProfileId::Proton,
+            ..imap_account()
+        },
         Outlook => on(MailBackend::Graph),
         GmailApi => gmail_account(),
         GmailImap => google_imap_account(),
@@ -74,14 +79,23 @@ impl Mail {
     }
 
     async fn of(kind: Kind, messages: Vec<Change>) -> Self {
-        let mut folders = imap_folders();
+        Self::among(kind, imap_folders(), messages).await
+    }
+
+    async fn among(kind: Kind, mut folders: Vec<RemoteFolder>, messages: Vec<Change>) -> Self {
         folders.extend([
             folder("Drafts", "Drafts", Some(FolderRole::Drafts)),
             folder("Spam", "Spam", Some(FolderRole::Spam)),
             folder("All", "All Mail", Some(FolderRole::All)),
             folder("Starred", "Starred", Some(FolderRole::Starred)),
             folder("Work", "Work", None),
+            folder("Labels/Blue", "Labels/Blue", None),
+            folder("Labels/Red", "Labels/Red", None),
         ]);
+        Self::with(kind, folders, messages).await
+    }
+
+    async fn with(kind: Kind, folders: Vec<RemoteFolder>, messages: Vec<Change>) -> Self {
         let fake = Fake::new(folders);
         let count = messages.len();
         fake.page(messages, "c1", false);
@@ -905,9 +919,9 @@ async fn the_folders_that_hold_the_whole_thread() {
     ] {
         for kind in MANY_FOLDERS {
             let m = Mail::new(kind, &mail).await;
-            let account = m.t.account;
-            let folders = m.t.engine.read(move |s| s.folders(account)).await.unwrap();
-            let held = match filed(&m.messages().await, &folders) {
+            let id = m.t.account;
+            let folders = m.t.engine.read(move |s| s.folders(id)).await.unwrap();
+            let held = match filed(&m.messages().await, &folders, &account(kind)) {
                 Some(ids) => Some(m.names(&ids).await),
                 None => None,
             };
@@ -929,5 +943,150 @@ async fn a_refused_folder_gives_the_folders_back() {
             assert!(action_failed(&m.t.events()), "{kind:?}");
             assert_eq!(m.here().await, ["INBOX, Work"], "{kind:?}");
         }
+    }
+}
+
+/// With Proton Mail Bridge an email gets a label and stays in its folder; the undo takes only the
+/// labels away that came.
+#[tokio::test(start_paused = true)]
+async fn a_label_comes_and_goes_and_the_email_stays_in_its_folder() {
+    let mail = ["Work", "Labels/Blue, Work", "Sent", "Drafts", "Trash"];
+    let m = Mail::new(Proton, &mail).await;
+    let added = m.file(&["Labels/Blue"], &[]).await.unwrap();
+    run_for(5).await;
+    let changes = ["m1: +Labels/Blue", "m3: +Labels/Blue"];
+    assert_eq!(m.report(&added).await, changes);
+    assert_eq!(moves(&m.sent()), changes);
+    let with = [
+        "Labels/Blue, Work",
+        "Labels/Blue, Work",
+        "Labels/Blue, Sent",
+        "Drafts",
+        "Trash",
+    ];
+    assert_eq!(m.on_the_server(), with);
+    m.take_back(added).await;
+    run_for(5).await;
+    assert_eq!(m.on_the_server(), mail);
+
+    let removed = m.file(&[], &["Labels/Blue"]).await.unwrap();
+    run_for(5).await;
+    assert_eq!(m.report(&removed).await, ["m2: -Labels/Blue"]);
+    assert_eq!(
+        m.on_the_server(),
+        ["Work", "Work", "Sent", "Drafts", "Trash"]
+    );
+    m.take_back(removed).await;
+    run_for(5).await;
+    assert_eq!(m.on_the_server(), mail);
+    assert_eq!(m.here().await, mail);
+}
+
+/// A label is no folder to stay in, so an email never loses its folder to a change of it.
+#[tokio::test(start_paused = true)]
+async fn an_email_never_has_only_labels() {
+    let m = Mail::new(Proton, &["Labels/Blue, Work"]).await;
+    let removed = m.file(&[], &["Work"]).await;
+    assert!(matches!(removed, Err(Error::Rejected(_))), "{removed:?}");
+
+    // The folder that it left is gone since: it stays where it is.
+    let moved = m.move_to("Travel", Some("Work")).await;
+    run_for(5).await;
+    m.t.fake.script().folders.retain(|f| f.remote_id != "Work");
+    m.t.fake.page(vec![], "c2", false);
+    m.t.engine.wake(m.t.account);
+    run_for(5).await;
+    let back = m.undo("Travel", &moved).await;
+    assert!(matches!(back, Err(Error::Rejected(_))), "{back:?}");
+    assert_eq!(m.here().await, ["Labels/Blue, Travel"]);
+}
+
+/// With the list of a label open, each change is one of the email in its folder.
+#[tokio::test(start_paused = true)]
+async fn a_change_in_the_list_of_a_label_is_one_of_the_folder() {
+    let blue = "Labels/Blue";
+    let m = Mail::new(Proton, &["INBOX, Labels/Blue, Labels/Red", "Sent"]).await;
+    let moved = m.move_to("Work", Some(blue)).await;
+    run_for(5).await;
+    assert_eq!(moves(&m.sent()), ["m1: -INBOX +Work"]);
+    assert_eq!(m.on_the_server(), ["Labels/Blue, Labels/Red, Work", "Sent"]);
+    m.undo("Work", &moved).await.unwrap();
+    run_for(5).await;
+    assert_eq!(
+        m.on_the_server(),
+        ["INBOX, Labels/Blue, Labels/Red", "Sent"]
+    );
+
+    let thread = m.thread;
+    m.local(Local::Archive(thread)).await.unwrap();
+    run_for(5).await;
+    assert_eq!(moves(&m.sent())[2..], ["m1: -INBOX +Archive"]);
+    assert_eq!(m.here().await, ["Archive, Labels/Blue, Labels/Red", "Sent"]);
+
+    // A label as the target is one more label.
+    let m = Mail::new(Proton, &["INBOX"]).await;
+    m.move_to(blue, Some("INBOX")).await;
+    assert_eq!(m.here().await, ["INBOX, Labels/Blue"]);
+}
+
+/// The trash takes the labels of an email too; the undo gives them back, its folder first.
+#[tokio::test(start_paused = true)]
+async fn the_trash_and_its_undo_with_labels() {
+    let m = Mail::new(Proton, &["INBOX, Labels/Blue, Labels/Red"]).await;
+    let deleted = m.local(Local::Trash(m.thread)).await.unwrap();
+    run_for(5).await;
+    assert_eq!(m.on_the_server(), ["Trash"]);
+    let messages = deleted.into_iter().map(|d| (d.message, d.left)).collect();
+    m.local(Local::Restore { messages }).await.unwrap();
+    run_for(5).await;
+    let back = move_("m1", &["INBOX", "Labels/Blue", "Labels/Red"], &["Trash"]);
+    assert_eq!(m.sent().last(), Some(&back));
+    assert_eq!(m.here().await, ["INBOX, Labels/Blue, Labels/Red"]);
+}
+
+/// "Labels" of any other IMAP server is a folder.
+#[tokio::test(start_paused = true)]
+async fn folders_named_labels_are_folders_of_any_other_account() {
+    let m = Mail::new(Imap, &["Labels/Blue, Work", "Labels/Blue"]).await;
+    let id = m.t.account;
+    let folders = m.t.engine.read(move |s| s.folders(id)).await.unwrap();
+    assert_eq!(filed(&m.messages().await, &folders, &account(Imap)), None);
+    let moved = m.move_to("Travel", Some("Labels/Blue")).await;
+    assert_eq!(
+        m.report(&moved).await,
+        ["m1: -Labels/Blue +Travel", "m2: -Labels/Blue +Travel"]
+    );
+}
+
+/// Without an Archive folder, an email that is in another folder too only leaves the Inbox. One
+/// that is in the Inbox alone needs the archive.
+#[tokio::test(start_paused = true)]
+async fn out_of_the_inbox_without_an_archive_folder() {
+    let mail = |folders: &[&str]| new(1, folders, Flags::default(), Some("t-1"));
+    for (kind, folders, works) in [
+        (Fastmail, &["INBOX", "Travel"][..], true),
+        (Fastmail, &["INBOX", "Starred"], false),
+        (Fastmail, &["INBOX"], false),
+        (Imap, &["INBOX", "Travel"], false),
+    ] {
+        let mut all = imap_folders();
+        all.retain(|f| !matches!(f.role, Some(FolderRole::Archive | FolderRole::All)));
+        all.push(folder("Starred", "Starred", Some(FolderRole::Starred)));
+        let m = Mail::with(kind, all, vec![mail(folders)]).await;
+        let before = m.here().await;
+        let left = m.local(Local::Archive(m.thread)).await;
+        run_for(5).await;
+        if !works {
+            let text = left.unwrap_err().to_string();
+            assert!(text.starts_with("This account has no Archive"), "{text}");
+            assert_eq!(m.here().await, before, "{kind:?} {folders:?}");
+            assert!(m.sent().is_empty());
+            continue;
+        }
+        let left = left.unwrap();
+        assert_eq!(moves(&m.sent()), ["m1: -INBOX"]);
+        assert_eq!(m.here().await, ["Travel"]);
+        m.take_back(left).await;
+        assert_eq!(m.here().await, before);
     }
 }

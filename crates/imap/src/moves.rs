@@ -13,6 +13,8 @@ use hyperbox_core::contract::source::{Action, Applied, Change, Changes, RemoteFo
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_mime::headers;
 
+mod removal;
+
 use crate::actions::{not_found, open_mailbox};
 use crate::cursor::{parse_remote_id, remote_id_of};
 use crate::folders::is_no_mailbox;
@@ -775,6 +777,13 @@ impl<'a> Group<'a> {
         Ok(())
     }
 
+    /// The emails stay in their own mailbox, and only copies in other ones go.
+    fn only_removes(&self) -> bool {
+        self.takes == Takes::Named
+            && self.add.is_empty()
+            && !self.remove.iter().any(|p| p == self.home)
+    }
+
     /// The other copies of each Message: the ones that go, and whether one stays.
     async fn find_copies(
         &self,
@@ -836,7 +845,11 @@ impl<'a> Group<'a> {
         let ids: Vec<&str> = searched.keys().map(String::as_str).collect();
         for path in leaving.iter().filter(|path| **path != self.home) {
             match copies_in(session, path, &ids).await? {
-                Copies::Found(found) => {
+                Copies::Found(mut found) => {
+                    if self.only_removes() {
+                        removal::of_the_same_email(session, &mut found, &searched, mails, results)
+                            .await?;
+                    }
                     for copy in found {
                         if !claimed.insert(((*path).to_owned(), copy.uid)) {
                             continue;
@@ -989,7 +1002,11 @@ impl<'a> Group<'a> {
                 steps[if own { 2 } else { 3 }].add(Do::Move, target, copy, i);
             }
             for copy in &mail.copies[moves..] {
-                steps[4].add(Do::Delete, "", copy, i);
+                let what = match self.only_removes() {
+                    true => Do::Remove,
+                    false => Do::Delete,
+                };
+                steps[4].add(what, "", copy, i);
             }
         }
         for (step, Steps(commands)) in steps.into_iter().enumerate() {
@@ -1013,6 +1030,9 @@ impl<'a> Group<'a> {
                             match own {
                                 true if gone => results[mails[i].at] = Some(Ok(Applied::Unknown)),
                                 true => results[mails[i].at] = Some(Err(error.clone())),
+                                false if what == Do::Remove && !gone => {
+                                    results[mails[i].at] = Some(Err(error.clone()));
+                                }
                                 false => mails[i].elsewhere = true,
                             }
                         }
@@ -1226,7 +1246,10 @@ enum Do {
     Keep,
     Copy,
     Move,
+    /// Takes away a copy that is left after the copies moved.
     Delete,
+    /// Takes away a copy, which is the whole action: a refusal leaves no mark.
+    Remove,
 }
 
 /// What to do, the target, and the mailbox of the copies with its UIDVALIDITY.
@@ -1363,14 +1386,25 @@ impl Source<'_> {
             let set: UidSet = part.iter().copied().collect();
             let error = match self.command(session, what, target, &set).await {
                 Ok(landed) => {
+                    if what == Do::Remove {
+                        removal::take_out_what_stays(session, &mut part, done).await?;
+                    }
                     self.sort_out(session, what, target, part, landed, done)
                         .await?;
                     over_quota = 0;
                     continue;
                 }
-                Err(e) => only_here(session, e).await?,
+                Err(e) => match only_here(session, e).await {
+                    Ok(e) => e,
+                    Err(e) => {
+                        if what == Do::Remove {
+                            removal::unmark(session, &part).await;
+                        }
+                        return Err(e);
+                    }
+                },
             };
-            if matches!(what, Do::Move | Do::Delete) {
+            if matches!(what, Do::Move | Do::Delete | Do::Remove) {
                 // A MOVE can take some of its emails and then answer NO.
                 let there = present(session, &set).await?;
                 part.retain(|uid| {
@@ -1380,6 +1414,9 @@ impl Source<'_> {
                     }
                     left
                 });
+            }
+            if what == Do::Remove {
+                removal::unmark(session, &part).await;
             }
             let Error::Rejected(text) = &error else {
                 parts.push(part);
@@ -1438,7 +1475,7 @@ impl Source<'_> {
             }
             Do::Copy => session.uid_copy(set, target).await,
             Do::Move => session.uid_move(set, target).await,
-            Do::Delete => session.delete(set).await.map(|()| None),
+            Do::Delete | Do::Remove => session.delete(set).await.map(|()| None),
         }
     }
 

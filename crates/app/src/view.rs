@@ -3,10 +3,11 @@
 //! QML (`Format`), with the locale.
 
 use hyperbox_core::contract::model::{
-    Account, Address, Folder, FolderRole, MessageBody, MessageMeta, Timestamp,
+    Account, Address, Folder, FolderId, FolderRole, MessageBody, MessageMeta, Timestamp,
 };
 use hyperbox_core::contract::source::DraftMirror;
 use hyperbox_core::folder_path::Paths;
+use hyperbox_providers::Labels;
 use hyperbox_sync::{OutboxId, OutboxPreview};
 use serde::Serialize;
 
@@ -154,11 +155,18 @@ fn chips(
         (!inbox, f.role.is_none(), paths.of(f).to_lowercase())
     });
     let alone = |f: &Folder| thread.iter().any(|(m, _)| m.folders == [f.id]);
+    let labels = Labels::of(account);
+    let is_label = |id: &FolderId| folders.iter().any(|f| f.id == *id && labels.has(f));
+    let bare = || thread.iter().any(|(m, _)| m.folders.iter().all(is_label));
     let only = shown.len() == 1;
     let removal = |f: &Folder| match f.role {
         Some(FolderRole::Trash | FolderRole::Spam) => Removal::None,
         _ if !can_change || !f.rights.remove_mail => Removal::None,
         _ if account.semantics.no_folder => Removal::Offered,
+        _ if labels.has(f) && bare() => Removal::Last,
+        _ if labels.has(f) => Removal::Offered,
+        // An email has one real Folder next to its labels.
+        _ if !account.semantics.many_folders => Removal::None,
         // Out of the Inbox is an archive, which gives a message another Folder.
         Some(FolderRole::Inbox) if !only => Removal::Offered,
         Some(FolderRole::Inbox) => Removal::Last,
@@ -200,8 +208,7 @@ pub fn reader(
     let discarded = |meta: &MessageMeta| {
         has_reply_target && is_draft(meta, folders) && has_role(meta, folders, FolderRole::Trash)
     };
-    let can_add = account.semantics.many_folders
-        && hyperbox_sync::filed(thread.iter().map(|(m, _)| m), folders).is_some();
+    let can_add = hyperbox_sync::filed(thread.iter().map(|(m, _)| m), folders, account).is_some();
     Reader {
         subject: title(thread, folders).unwrap_or_default().to_owned(),
         account: AccountView {
@@ -389,7 +396,9 @@ fn local_part(email: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperbox_core::contract::model::{AccountId, AttachmentInfo, Flags, FolderId, MessageId};
+    use hyperbox_core::contract::model::{
+        AccountId, AttachmentInfo, Flags, MailSemantics, MessageId, ProfileId,
+    };
     use hyperbox_core::contract::source::FolderRights;
 
     fn account() -> Account {
@@ -586,6 +595,50 @@ mod tests {
                 assert_eq!(chips_of(&thread, account, &folders), expected, "{mail:?}");
             }
         }
+    }
+
+    /// An email at Proton has one folder, which it cannot leave here, and any labels.
+    #[test]
+    fn only_a_label_has_a_remove_button_at_proton() {
+        let at = |id, remote: &str, role| Folder {
+            remote_id: remote.to_owned(),
+            ..folder(id, remote, role)
+        };
+        let folders = [
+            at(1, "INBOX", Some(FolderRole::Inbox)),
+            at(2, "Folders/Travel", None),
+            at(3, "Labels/Blue", None),
+            at(4, "Labels/Red", None),
+            at(5, "Trash", Some(FolderRole::Trash)),
+        ];
+        let plain = Account {
+            semantics: MailSemantics::folders(),
+            ..account()
+        };
+        let proton = Account {
+            profile: ProfileId::Proton,
+            ..plain.clone()
+        };
+        let lina = person(Some("Lina"), "lina@example.com");
+        let signs = |mail: &[&[i64]], account: &Account| -> String {
+            let message = |ids: &&[i64]| {
+                let ids = ids.iter().copied().map(FolderId).collect();
+                (message(lina.clone(), vec![], ids), MessageBody::default())
+            };
+            let thread: Vec<_> = mail.iter().map(message).collect();
+            chips_of(&thread, account, &folders).join(" ")
+        };
+        for (mail, expected) in [
+            (&[&[1, 3, 4][..]][..], "INBOX- Labels/Blue Labels/Red"),
+            (&[&[2, 3], &[1]], "INBOX- Folders/Travel- Labels/Blue"),
+            (&[&[2]], "Folders/Travel-"),
+            // The server told of the label first.
+            (&[&[3]], "Labels/Blue!"),
+            (&[&[5, 3]], "Trash- Labels/Blue-"),
+        ] {
+            assert_eq!(signs(mail, &proton), expected, "{mail:?}");
+        }
+        assert_eq!(signs(&[&[1, 3]], &plain), "INBOX- Labels/Blue-");
     }
 
     #[test]

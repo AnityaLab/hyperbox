@@ -23,10 +23,11 @@ Item {
     readonly property int done: 2
     readonly property int spam: 3
     readonly property int travel: 5
-    // Messages of the thread are in the Inbox, in Spam, in Travel and in "Done", the folder that
-    // the person chose for the archive.
-    readonly property var thread: ({ id: 7, inboxId: inbox, archiveId: done, spamId: spam, trashId: 4, in: [inbox, done, spam, travel], folders: [
-        { id: inbox, role: "inbox" }, { id: done, role: "" }, { id: spam, role: "spam" }, { id: 4, role: "trash" }, { id: travel, role: "" }] })
+    readonly property int label: 6
+    // Messages of the thread are in the Inbox, in Spam, in Travel, in "Done", the folder that
+    // the person chose for the archive, and have a label.
+    readonly property var thread: ({ id: 7, inboxId: inbox, archiveId: done, spamId: spam, trashId: 4, in: [inbox, done, spam, travel, label], folders: [
+        { id: inbox, role: "inbox" }, { id: done, role: "" }, { id: spam, role: "spam" }, { id: 4, role: "trash" }, { id: travel, role: "" }, { id: label, role: "", label: true }] })
 
     ReaderActions { id: actions; shell: test; stack: null }
     ReaderActions { id: windowActions; shell: test; stack: null; windowed: true }
@@ -57,6 +58,7 @@ Item {
         // The rest of the thread comes to the folder on screen, from where the engine finds it.
         gives("the Inbox to itself", { mailbox: "inbox" }, inbox, -1, false)
         gives("a folder", { folderId: travel }, inbox, travel, true)
+        gives("a label, which the mail keeps", { folderId: label }, travel, -1, false)
         gives("a folder of another account", { folderId: 99 }, inbox, -1, false)
         gives("a mailbox that the thread left", { mailbox: "trash" }, inbox, -1, false)
         gives("Starred", { mailbox: "starred" }, travel, -1, false)

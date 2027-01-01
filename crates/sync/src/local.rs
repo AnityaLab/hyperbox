@@ -11,6 +11,7 @@ use hyperbox_core::contract::model::{
 use hyperbox_core::contract::source::Action;
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_providers::Labels;
 
 use crate::db::State;
 use crate::delta::{self, Places};
@@ -265,19 +266,29 @@ fn plan(store: &dyn Store, mailboxes: &mut Mailboxes, change: &Change) -> Result
 /// `ArchiveMode::MoveToArchive` moves to the Folder the person chose, else to the Folder with
 /// the Archive role, else to a Folder named "Archive", else to the Folder with the `All` role
 /// (`[Gmail]/All Mail`). Without one, or when the chosen Folder left the server, it is
-/// `Rejected` before any change: an IMAP Message cannot be in no mailbox, and mail never moves
+/// `Invalid` before any change: an IMAP Message cannot be in no mailbox, and mail never moves
 /// to a Folder the person did not choose.
 ///
 /// The `All` Folder is always in the action's `add`, also for a Message that is in it already:
 /// the source counts a copy in a virtual mailbox as no copy, so the Inbox copy must move there.
+///
+/// Where a Message can be in several Folders (Fastmail), one that is in another Folder too needs
+/// no archive: it only leaves the Inbox.
 fn archive(t: &ThreadFacts) -> Result<Plan> {
     let Some(inbox) = t.role(FolderRole::Inbox) else {
         return Ok(t.plan(Vec::new()));
     };
-    let archive = t.mailbox.archive()?;
+    let in_inbox = t.messages.iter().filter(|m| m.folders.contains(&inbox.id));
+    let stays = |m: &MessageMeta| {
+        let own = own_folders(m, &t.mailbox.folders, t.mailbox.labels());
+        own.iter().any(|f| f.id != inbox.id)
+    };
+    let archive = match t.mailbox.archive() {
+        Err(_) if t.account().semantics.many_folders && in_inbox.clone().all(stays) => None,
+        archive => archive?,
+    };
     let add: Vec<&Folder> = archive.into_iter().collect();
     let always = archive.is_some_and(|f| f.role == Some(FolderRole::All));
-    let in_inbox = t.messages.iter().filter(|m| m.folders.contains(&inbox.id));
     folder_change(t, in_inbox, &add, &[inbox], always)
 }
 
@@ -311,6 +322,8 @@ fn unarchive(t: &ThreadFacts) -> Result<Plan> {
 ///
 /// A draft and deleted mail change only when they leave a Folder of `remove`: a Folder that the
 /// Thread gets is not for them, as in a move.
+///
+/// A label is no Folder to stay in: a change that leaves a Message with only labels is `Rejected`.
 fn folders(t: &ThreadFacts, add: &[FolderId], remove: &[FolderId]) -> Result<Plan> {
     let find = |ids: &[FolderId]| {
         ids.iter()
@@ -319,8 +332,10 @@ fn folders(t: &ThreadFacts, add: &[FolderId], remove: &[FolderId]) -> Result<Pla
     };
     let (add, remove) = (find(add)?, find(remove)?);
     let one_folder = t.account().mail.backend == MailBackend::Graph;
-    let gets =
-        |m: &MessageMeta| !one_folder && files(place(m, &own_folders(m, &t.mailbox.folders)));
+    let labels = t.mailbox.labels();
+    let gets = |m: &MessageMeta| {
+        !one_folder && files(place(m, &own_folders(m, &t.mailbox.folders, labels)))
+    };
     let leaves = |m: &MessageMeta| remove.iter().any(|f| m.folders.contains(&f.id));
     let messages = t.messages.iter().filter(|m| leaves(m) || gets(m));
     folder_change(t, messages, &add, &remove, false)
@@ -338,15 +353,23 @@ pub(crate) enum Place {
     Sent,
 }
 
-/// The Folders that the Message leaves only when it moves. All Mail, Starred and Important are
-/// views of the server.
-pub(crate) fn own_folders<'a>(m: &MessageMeta, folders: &'a [Folder]) -> Vec<&'a Folder> {
-    use FolderRole::{All, Important, Starred};
+/// The Folders that the Message leaves only when it moves.
+pub(crate) fn own_folders<'a>(
+    m: &MessageMeta,
+    folders: &'a [Folder],
+    labels: Labels,
+) -> Vec<&'a Folder> {
     folders
         .iter()
-        .filter(|f| m.folders.contains(&f.id))
-        .filter(|f| !matches!(f.role, Some(All | Starred | Important)))
+        .filter(|f| m.folders.contains(&f.id) && is_own(f, labels))
         .collect()
+}
+
+/// All Mail, Starred and Important are views of the server, and a label stays with its Message
+/// wherever that one goes.
+fn is_own(folder: &Folder, labels: Labels) -> bool {
+    use FolderRole::{All, Important, Starred};
+    !matches!(folder.role, Some(All | Starred | Important)) && !labels.has(folder)
 }
 
 /// The Place of a Message in the Folders `own`; none for a draft, which never moves. A discarded
@@ -375,13 +398,19 @@ fn files(place: Option<Place>) -> bool {
 }
 
 /// The Folders that already hold each Message of a Thread that [`Change::Folders`] would add:
-/// adding the Thread to one of them changes nothing for the person. `None` when the Thread is no
-/// mail to file: it is in Trash or Spam, or a draft.
+/// adding the Thread to one of them changes nothing for the person. `None` when the Thread can get
+/// none: a Message of the Account is in one Folder and there is no label, or the Thread is no mail
+/// to file (it is in Trash or Spam, or a draft).
 pub fn filed<'a>(
     messages: impl IntoIterator<Item = &'a MessageMeta>,
     folders: &'a [Folder],
+    account: &Account,
 ) -> Option<Vec<FolderId>> {
-    let mail = placed(messages, folders);
+    let labels = Labels::of(account);
+    if !account.semantics.many_folders && !folders.iter().any(|f| labels.has(f)) {
+        return None;
+    }
+    let mail = placed(messages, folders, labels);
     let any = |place| mail.iter().any(|(.., p)| *p == place);
     if any(Place::Deleted) && !any(Place::Kept) {
         return None;
@@ -407,8 +436,15 @@ pub fn filed<'a>(
 /// They leave `from`, else Trash and Spam, else the Inbox; on IMAP and Outlook also the one Folder
 /// that a Message is in. An IMAP Message with copies outside the Inbox gets one more, so no mail
 /// is lost. On Gmail and Fastmail the rest of the Thread gets `to` too, except deleted mail.
+///
+/// A label as `from` counts as none too: each Message leaves the Folder that it is in and keeps the
+/// label. A label as `to` only adds the label.
 fn move_thread(t: &ThreadFacts, to: FolderId, from: Option<FolderId>) -> Result<Plan> {
     let to = t.folder(to)?;
+    let labels = t.mailbox.labels();
+    if labels.has(to) {
+        return folders(t, &[to.id], &[]);
+    }
     let from = from.map(|id| t.folder(id)).transpose()?;
     let many = t.account().semantics.many_folders;
     let no_folder = t.account().semantics.no_folder;
@@ -416,7 +452,7 @@ fn move_thread(t: &ThreadFacts, to: FolderId, from: Option<FolderId>) -> Result<
     // `Action::Trash`. A Gmail Message keeps its labels: "Not spam" must find them again.
     let alone = many && !no_folder && holds_deleted(to);
 
-    let mail = placed(&t.messages, &t.mailbox.folders);
+    let mail = placed(&t.messages, &t.mailbox.folders, labels);
     if mail.is_empty() {
         return Err(Error::Invalid(
             "Hyperbox cannot move a draft. It stays in Drafts until you send it.".into(),
@@ -458,9 +494,10 @@ fn move_thread(t: &ThreadFacts, to: FolderId, from: Option<FolderId>) -> Result<
 fn placed<'a>(
     messages: impl IntoIterator<Item = &'a MessageMeta>,
     folders: &'a [Folder],
+    labels: Labels,
 ) -> Vec<(&'a MessageMeta, Vec<&'a Folder>, Place)> {
     let with_place = |m| {
-        let own = own_folders(m, folders);
+        let own = own_folders(m, folders, labels);
         place(m, &own).map(|place| (m, own, place))
     };
     messages.into_iter().filter_map(with_place).collect()
@@ -479,9 +516,10 @@ pub struct Movable {
 pub fn movable<'a>(
     messages: impl IntoIterator<Item = &'a MessageMeta>,
     folders: &'a [Folder],
-    no_folder: bool,
+    account: &Account,
 ) -> Vec<Movable> {
-    let mail = placed(messages, folders);
+    let no_folder = account.semantics.no_folder;
+    let mail = placed(messages, folders, Labels::of(account));
     let first = mail.iter().map(|(.., place)| *place).min();
     mail.into_iter()
         .map(|(_, own, place)| Movable {
@@ -546,7 +584,8 @@ pub(crate) fn back_step(
         return Ok(None);
     }
     let step = step(meta, &back, &taken);
-    if step.after.is_empty() && !mailbox.account.semantics.no_folder {
+    let homeless = step.after.is_empty() && !mailbox.account.semantics.no_folder;
+    if homeless || (!taken.is_empty() && mailbox.only_labels(&step.after)) {
         return Err(Error::Rejected(
             "The folder that the message left is gone. Move the message to another folder.".into(),
         ));
@@ -645,7 +684,10 @@ pub(crate) fn restore_step(
         // Only in a virtual mailbox: the server still needs a target.
         add.clone_from(&back);
     }
-    if add.is_empty() && !no_folder {
+    // The server takes the Message out of the trash only for a Folder, and the labels come after.
+    let labels = mailbox.labels();
+    add.sort_by_key(|f| labels.has(f));
+    if add.first().is_none_or(|f| labels.has(f)) && !no_folder {
         return Err(Error::Rejected(
             "The folder of the deleted message is gone. Move the message from Trash.".into(),
         ));
@@ -699,7 +741,8 @@ fn folder_change<'a>(
             continue;
         }
         let step = step(m, if add_always { add } else { &added }, &removed);
-        if step.after.is_empty() && !t.account().semantics.no_folder {
+        let homeless = step.after.is_empty() && !t.account().semantics.no_folder;
+        if homeless || (!removed.is_empty() && t.mailbox.only_labels(&step.after)) {
             return Err(Error::Rejected(
                 "An IMAP message must stay in a folder. Choose a folder to move it to.".into(),
             ));
@@ -839,6 +882,18 @@ impl Mailbox {
         })
     }
 
+    pub fn labels(&self) -> Labels {
+        Labels::of(&self.account)
+    }
+
+    /// Whether a Message with a label would have no Folder in `after`: the label is no place to
+    /// stay in.
+    fn only_labels(&self, after: &[FolderId]) -> bool {
+        let labels = self.labels();
+        let mut there = self.folders.iter().filter(|f| after.contains(&f.id));
+        there.clone().any(|f| labels.has(f)) && !there.any(|f| is_own(f, labels))
+    }
+
     pub fn places(&self) -> Places {
         Places::new(&self.folders, self.account.semantics.no_folder)
     }
@@ -861,7 +916,7 @@ impl Mailbox {
             ArchiveMode::RemoveInbox => Ok(None),
             ArchiveMode::MoveToArchive => {
                 let target = archive::target(&self.account.settings, &self.folders);
-                let refused = || Error::Rejected(target.problem().unwrap_or_default().into());
+                let refused = || Error::Invalid(target.problem().unwrap_or_default().into());
                 target.folder().map(Some).ok_or_else(refused)
             }
         }

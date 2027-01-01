@@ -383,7 +383,7 @@ async fn imap_archive_without_an_archive_folder_is_rejected_before_any_change() 
     let (thread, _) = t.find(1).await;
     assert!(matches!(
         t.engine.archive(thread).await,
-        Err(Error::Rejected(_))
+        Err(Error::Invalid(_))
     ));
     assert_eq!(t.threads(Query::unified_inbox()).await.len(), 1);
     // An IMAP Message cannot be left in no Folder either.
@@ -446,7 +446,7 @@ async fn imap_archive_uses_the_chosen_folder_and_stops_when_it_is_gone() {
     fake.script().down = Some(OFFLINE);
     let (thread, before) = t.find(2).await;
     match t.engine.archive(thread).await {
-        Err(Error::Rejected(message)) => {
+        Err(Error::Invalid(message)) => {
             assert!(message.contains("you chose"), "{message}")
         }
         other => panic!("archive with the chosen folder gone: {other:?}"),

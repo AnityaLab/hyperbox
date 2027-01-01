@@ -1112,8 +1112,8 @@ impl Engine {
         }
     }
 
-    /// Takes the Thread out of the Inbox. `Error::Rejected` for an IMAP Account without an
-    /// Archive folder, before any change.
+    /// Takes the Thread out of the Inbox. `Error::Invalid` for an Account that needs an Archive
+    /// folder and has none, before any change.
     /// A "No reply yet" reminder of the Thread ends with it.
     pub async fn archive(&self, thread: ThreadId) -> Result<()> {
         self.change_thread(Change::Archive(thread)).await.map(drop)

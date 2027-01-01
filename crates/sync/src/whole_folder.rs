@@ -146,7 +146,8 @@ enum Act {
         /// It leaves every Folder, not only this one: Fastmail shows a deleted Message in each
         /// Folder that it keeps.
         alone: bool,
-        /// The server fills this Folder, so no Message leaves it (Gmail's Sent and All Mail).
+        /// No Message leaves this Folder: the server fills it (Gmail's Sent and All Mail), or
+        /// `to` is a label and the Message only gets that one.
         stays: bool,
     },
     Archive {
@@ -201,6 +202,7 @@ impl Rules {
                 if stays && !semantics.no_folder {
                     return invalid("The server fills this folder. Move mail from another folder.");
                 }
+                let stays = stays || mailbox.labels().has(&to);
                 Act::Move {
                     alone: mailbox.keeps_folders() && local::holds_deleted(&to),
                     to,
@@ -253,12 +255,15 @@ impl Rules {
         let (step, back) = match &self.act {
             Act::Flags(changes) => (Step::flags(m, *changes)?, None),
             Act::Move { to, alone, stays } => {
-                let own = local::own_folders(m, folders);
+                let labels = self.mailbox.labels();
+                let own = local::own_folders(m, folders, labels);
                 // A draft never moves.
                 local::place(m, &own)?;
+                // The mail of a label leaves the Folder that it is in, and keeps the label.
+                let whole = *alone || (labels.has(&self.from) && !stays);
                 let left = own
                     .into_iter()
-                    .filter(|f| f.id != to.id && (*alone || (f.id == self.from.id && !stays)));
+                    .filter(|f| f.id != to.id && (whole || (f.id == self.from.id && !stays)));
                 let left: Vec<&Folder> = left.collect();
                 let got: Vec<&Folder> = [to].into_iter().filter(new).collect();
                 if left.is_empty() && got.is_empty() {

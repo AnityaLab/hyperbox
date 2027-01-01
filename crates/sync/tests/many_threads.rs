@@ -281,7 +281,7 @@ async fn an_account_without_an_archive_folder_refuses() {
             archived.unwrap();
             assert!(matches!(sent[..], [Action::Move { .. }]), "{kind}");
         } else {
-            assert!(matches!(archived, Err(Error::Rejected(_))), "{kind}");
+            assert!(matches!(archived, Err(Error::Invalid(_))), "{kind}");
             assert!(sent.is_empty(), "{kind}");
         }
     }

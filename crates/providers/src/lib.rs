@@ -14,6 +14,7 @@ mod generic;
 mod gmx;
 mod google;
 mod icloud;
+mod labels;
 mod microsoft;
 mod proton;
 mod webde;
@@ -34,6 +35,7 @@ pub use generic::GENERIC;
 pub use gmx::{GMX_COM, GMX_NET};
 pub use google::GOOGLE;
 pub use icloud::ICLOUD;
+pub use labels::Labels;
 pub use microsoft::{MICROSOFT_365, OUTLOOK};
 pub use proton::PROTON;
 pub use webde::WEB_DE;
@@ -91,6 +93,9 @@ pub struct Profile {
     /// server writes (RFC 8601), when the provider documents it. `None`: no mail is trusted to
     /// change the calendar; invitations show unverified.
     pub authserv_id: Option<&'static str>,
+    /// Where the IMAP server keeps a mailbox for each label, with the delimiter: a copy in one of
+    /// them is a label of an email that stays in its folder ([`Labels`]).
+    pub label_root: Option<&'static str>,
     pub help: Help,
 }
 
@@ -507,5 +512,11 @@ mod tests {
         for p in PROFILES.iter().filter(|p| p.id != ProfileId::Microsoft) {
             assert_eq!(p.imap_limits, NO_LIMITS, "{}", p.key);
         }
+    }
+
+    #[test]
+    fn only_proton_has_labels_and_only_below_their_mailbox() {
+        let with_root: Vec<_> = PROFILES.iter().filter(|p| p.label_root.is_some()).collect();
+        assert!(matches!(with_root[..], [p] if p.id == ProfileId::Proton));
     }
 }

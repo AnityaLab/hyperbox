@@ -362,9 +362,11 @@ Item {
         if (keyboard && menu.navigable().length) menu.makeCurrent(menu.navigable()[0])
     }
     // The folder that the person looks at, or -1 where the list is not one folder: the engine then
-    // finds what each message leaves. A search in an open folder lists only that folder.
+    // finds what each message leaves. A search in an open folder lists only that folder. A label is
+    // no such folder: mail moves out of its real folder and keeps the label.
     function viewFolder(c) {
         const holds = f => c.in.includes(f.id)
+        if (c.folders.some(f => f.label && f.id === shell.folderId)) return -1
         // The reader can keep a thread that left the open folder (KeptThread).
         if (shell.folderId >= 0) return c.in.includes(shell.folderId) ? shell.folderId : -1
         if (shell.threads.searching) return -1
