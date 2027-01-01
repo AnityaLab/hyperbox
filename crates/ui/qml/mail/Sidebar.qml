@@ -66,6 +66,9 @@ T.Pane {
     // The person hides, shows, creates or renames a folder: { account, key, hidden, made, named }, its key as in `openFolders`. A
     // new object for each time. The folder list that comes for it does not wait for the pointer.
     property var asked: null
+    // The work on whole folders: { "account:key": { off, turns } }, its key as in `openFolders`. `off`:
+    // why Trash or Spam cannot be emptied now, or "". `turns`: the row of the folder has a spinner.
+    property var folderWork: ({})
     // The folder whose name is open for a change, or null: { account, folder, name, text, note, bad, busy, spins }.
     // `text` is what the field starts with, `note` the words under it (`bad`: an error), `busy` the
     // wait for the server.

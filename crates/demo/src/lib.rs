@@ -274,6 +274,23 @@ impl DemoSource {
         }
     }
 
+    /// The Account's demo mail, with a copy of it in the Trash and one in Spam.
+    pub fn discarded(tone: u8) -> Self {
+        let mut source = Self::repeated(tone, 3);
+        let mail = source
+            .mail
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for m in mail {
+            for (copy, folder) in [("-c1", mail::TRASH), ("-c2", SPAM)] {
+                if m.remote_id.ends_with(copy) {
+                    m.folders = vec![folder.into()];
+                }
+            }
+        }
+        source
+    }
+
     /// A copy of what the app asked this source to do.
     pub fn recorded(&self) -> Recorded {
         self.record().clone()
@@ -347,6 +364,11 @@ impl DemoSource {
             self.record().gone.insert(remote_id.to_owned());
         }
         !stays
+    }
+
+    /// The ids of the Messages that are gone for good.
+    pub fn deleted(&self) -> HashSet<String> {
+        self.record().gone.clone()
     }
 
     fn messages(&self) -> MutexGuard<'_, Vec<DemoMessage>> {
@@ -518,7 +540,7 @@ impl MailSource for DemoSource {
             if !self.folders.iter().any(|f| f.remote_id == folder) {
                 return Err(Error::NotFound("unknown demo folder".into()));
             }
-            let gone = self.record().gone.clone();
+            let gone = self.deleted();
             let mail = self.messages();
             let prefix = format!("demo:{folder}:");
             let start = match from {
@@ -554,6 +576,20 @@ impl MailSource for DemoSource {
                 unopened: Vec::new(),
             })
         })
+    }
+
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        let gone = self.deleted();
+        let ids = (self.messages().iter())
+            .filter(|m| m.folders.iter().any(|f| f == folder) && !gone.contains(&m.remote_id))
+            .filter(|m| !(unread_only && m.flags.seen))
+            .map(|m| m.remote_id.clone())
+            .collect();
+        Box::pin(std::future::ready(Ok(ids)))
     }
 
     fn body<'a>(&'a self, remote_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {

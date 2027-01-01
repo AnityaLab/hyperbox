@@ -214,6 +214,7 @@ fn read(
                 "menu": folder_menu::commands(&shown, at, renames, moves, can.hides.contains(&account.id)),
                 "place": folder_menu::place(&shown, at, &folders).map_or(-1, |id| id.0),
                 "unopened": mailbox::folder_of(row, &folders).is_some_and(|f| unopened.contains(&f.id)),
+                "empties": folder_menu::empty(row, &folders),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
             }));

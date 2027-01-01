@@ -684,7 +684,7 @@ impl Worker {
         sent
     }
 
-    fn refused(&self) -> MutexGuard<'_, Option<Error>> {
+    pub(crate) fn refused(&self) -> MutexGuard<'_, Option<Error>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
