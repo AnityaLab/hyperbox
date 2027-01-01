@@ -496,10 +496,32 @@ AppFrame {
     function offerUndo(message, icon, undo, thread, refused, moved) {
         const from = place
         const opens = () => moved ? root.place === from && inbox.rowOf(thread) < 0 : root.mailbox === "inbox" && root.folder === ""
-        compose.showToast({ message, icon, action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true, replaces: !refused }, () => {
+        const act = () => {
             MailService.undoAction(undo)
             if (thread >= 0 && !inbox.searching && opens()) root.unarchived = thread
-        })
+        }
+        offered = { undo, act }
+        compose.showToast({ message, icon, action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true, replaces: !refused }, act)
+    }
+    // The last Undo of a move, and its action.
+    property var offered: null
+    // The mail of these moves is gone for ever: nothing brings it back.
+    function dropUndo(undos) {
+        if (!offered || !undos.includes(offered.undo)) return
+        const act = offered.act
+        offered = null
+        if (compose.waitingToast?.action === act) compose.waitingToast = null
+        if (compose.undoAction === act) compose.toast.close()
+    }
+    // The person emptied the folder on screen: no thread of it is open or checked any more.
+    function clearRows() {
+        endRemoval()
+        kept.release()
+        // First: a thread that was open before the checks must not come back.
+        list.currentIndex = -1
+        inbox.clearChecked()
+        actions.dismiss()
+        if (readerPaged) showPage(1)
     }
     // The same after a mark on more than one thread: they stay in the list, or come back with it.
     function offerUndoMark(mark, changed, undo) {
@@ -601,7 +623,7 @@ AppFrame {
         && !messageStack.senderOpen
     // The keys that act on a thread or move the list's cursor: not on the Mailboxes page of a narrow
     // window, where neither the list nor a thread shows. The jumps, search and compose work there.
-    readonly property bool listKeys: mailKeys && !(compact && page === 0)
+    readonly property bool listKeys: mailKeys && !(compact && page === 0) && !list.cleared
     KeyAction { action: "view.zoomIn"; enabled: root.listKeys && root.thread !== null; onActivated: pane.zoomTo(messageStack.stepZoom(1)) }
     KeyAction { action: "view.zoomOut"; enabled: root.listKeys && root.thread !== null; onActivated: pane.zoomTo(messageStack.stepZoom(-1)) }
     KeyAction { action: "view.zoomReset"; enabled: root.listKeys && root.thread !== null; onActivated: pane.zoomTo(1) }
@@ -1018,6 +1040,24 @@ AppFrame {
         id: recentFolders
         accounts: root.nav.accounts
     }
+    // The row in the sidebar of what the list shows, or null for all accounts.
+    readonly property var rowOnScreen: scopeAccount?.rows.find(row => folderRow ? row.id === folderRow.id : row.key !== "" && row.key === mailbox) ?? null
+    readonly property alias largeChanges: largeChanges
+    LargeChanges {
+        id: largeChanges
+        shell: root
+        mailStatus: status
+        sidebarState: sidebarState
+    }
+    readonly property alias folderEmptying: folderEmptying
+    FolderEmptying {
+        id: folderEmptying
+        shell: root
+        sidebarState: sidebarState
+        changes: largeChanges
+        threads: inbox
+        list: list
+    }
     readonly property alias folderCreation: folderCreation
     FolderCreation {
         id: folderCreation
@@ -1288,11 +1328,16 @@ AppFrame {
     }
     // The commands of the folder on screen, for the palette: the same as in its menu.
     function folderMenuItems() {
-        return FolderCommands.of(folderRow).map(({ label, icon, command }) => {
-            const run = () => runFolderCommand(scope, folderRow, command)
+        const row = folderRow ?? rowOnScreen
+        return FolderCommands.of(row).map(({ label, icon, command }) => {
+            const run = () => runFolderCommand(scope, row, command, "palette")
+            if (command.id === "empty") {
+                const tip = folderEmptying.off(scope, row)
+                return { label, icon, command, kbd: Keymap.hint("folders.empty"), off: tip !== "", tip, run }
+            }
             if (command.id !== "create") return { label, icon, command, kbd: Keymap.hint("folders.hide"), run }
             const tip = sidebarState.offline(scope) ? sidebarState.offlineText : ""
-            return { label: qsTr("New folder inside %1…").arg(folderRow.label), icon, command, off: tip !== "", tip, run }
+            return { label: qsTr("New folder inside %1…").arg(row.label), icon, command, off: tip !== "", tip, run }
         })
     }
     // "New folder" for the account on screen; where there is none, it asks for the place first.
@@ -1317,7 +1362,9 @@ AppFrame {
         }
         newFolder(folderAccount?.creates ? folderAccount : null)
     }
-    function runFolderCommand(account, row, command) {
+    // `via`: where the person chose it, as Analytics names it.
+    function runFolderCommand(account, row, command, via = "context_menu") {
+        if (command.id === "empty") return folderEmptying.open(account, row, via)
         if (command.id === "create") return folderCreation.open(account, row)
         const hidden = command.id === "hide"
         hideFolders(account, row, command.folders, hidden)
@@ -1338,9 +1385,14 @@ AppFrame {
     KeyAction { action: "mail.goFolders"; enabled: root.mailKeys; onActivated: root.focusFolders() }
     KeyAction {
         action: "folders.hide"
-        readonly property var command: (root.folderRow?.menu ?? []).find(command => command.id !== "create") ?? null
+        readonly property var command: (root.folderRow?.menu ?? []).find(command => command.id === "hide" || command.id === "show") ?? null
         enabled: root.mailKeys && command !== null
         onActivated: root.runFolderCommand(root.scope, root.folderRow, command)
+    }
+    KeyAction {
+        action: "folders.empty"
+        enabled: root.mailKeys && !!root.rowOnScreen?.empties
+        onActivated: root.runFolderCommand(root.scope, root.rowOnScreen, root.rowOnScreen.empties, "shortcut")
     }
     KeyAction { action: "folders.create"; enabled: root.mailKeys && root.nav.accounts.length > 0; onActivated: root.newFolderHere() }
     Instantiator {
@@ -1952,6 +2004,7 @@ AppFrame {
                 panelLeaves: root.compact
                 folderError: inbox.folderError
                 asked: sidebarState.asked
+                folderWork: folderEmptying.work
                 onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
                 onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
@@ -2128,6 +2181,7 @@ AppFrame {
                 panelLeaves: true
                 folderError: inbox.folderError
                 asked: sidebarState.asked
+                folderWork: folderEmptying.work
                 onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
                 startAt: overlay.scrolled
                 Component.onDestruction: overlay.scrolled = scrolled
@@ -2380,8 +2434,14 @@ AppFrame {
         listEnd: !root.draftsView && !root.outboxView && !inbox.searching ? listEndLine : null
         resultsFooter: inbox.searching && !inbox.queryError
             && (root.searchState.busy || mailSearch.failedSearch.length || root.searchState.prepareError || root.searchState.more) ? searchFeedback : null
-        syncActivities: status.syncActivities
-        footerStart: root.outboxView && root.outboxFailed > 0 ? qsTr("%n not sent", "", root.outboxFailed)
+        cleared: folderEmptying.covers
+        // A large change: its words, then what is next in `footerStart`, without the count of threads.
+        readonly property string changeKind: inbox.searching || root.outboxView && root.outboxFailed > 0 ? "" : largeChanges.kind
+        footerKind: changeKind
+        footerProgress: changeKind === "" ? -1 : largeChanges.progress
+        syncActivities: inbox.searching ? [] : largeChanges.entries.concat(status.syncActivities)
+        footerStart: changeKind !== "" ? largeChanges.text
+            : root.outboxView && root.outboxFailed > 0 ? qsTr("%n not sent", "", root.outboxFailed)
             : inbox.searching ? (root.searchOffline ? qsTr("Offline. Searched this computer only. Some message text is not downloaded yet.")
             : root.searchState.busy ? root.searchedHere : root.searchStatus)
             : status.syncing ? qsTr("Syncing…")
@@ -2392,15 +2452,17 @@ AppFrame {
             : root.fixStatus !== "" ? root.fixStatus
             : status.viewStatus
         // Search over what is downloaded (old-mail.md S2, S4).
-        footerIcon: inbox.searching && root.searchOffline ? "wifi-off" : ""
+        footerIcon: changeKind !== "" ? largeChanges.icon : inbox.searching && root.searchOffline ? "wifi-off" : ""
         footerTip: inbox.searching && inbox.missingBodies > 0
             ? qsTr("Hyperbox downloads message text in the background: %1 messages left.").arg(inbox.missingBodies.toLocaleString(Format.locale, "f", 0)) : ""
-        footerTone: root.outboxView ? (root.outboxFailed > 0 ? "danger" : "")
+        footerTone: changeKind !== "" ? (changeKind === "paused" ? "warning" : "")
+            : root.outboxView ? (root.outboxFailed > 0 ? "danger" : "")
             : !inbox.searching && root.fixStatus !== "" ? "danger"
             : !inbox.searching && (status.viewStatus === "Offline" || status.viewStatus === "Sync failed") ? "warning" : ""
         // The unread count is in the header; the footer counts threads ("1 of 16 threads" while
         // a Show only filter is on).
-        footerEnd: root.scheduledView ? qsTr("%n scheduled", "", outboxRows.count)
+        footerEnd: changeKind === "runs" || changeKind === "paused" ? largeChanges.end
+            : root.scheduledView ? qsTr("%n scheduled", "", outboxRows.count)
             : root.outboxView ? qsTr("%n waiting", "", outboxRows.count)
             : inbox.searching || root.draftsView ? qsTr("Newest first")
             : root.firstSyncs.length > 0
@@ -2423,7 +2485,8 @@ AppFrame {
         groups: JSON.parse(inbox.groupsJson || "[]")
         // A filter that matches nothing shows only its end line, never the mailbox's empty state.
         // While the rows on screen leave and older ones take their place, the mailbox is not empty.
-        emptyState: root.outboxView || (!root.draftsView && (listOptions.filtering || inbox.threadCount > 0)) ? null : inbox.searching ? (inbox.queryError || inbox.folderLoading || root.searchState.busy
+        emptyState: folderEmptying.here && !inbox.searching && (list.cleared || inbox.threadCount === 0) ? mailboxEmpty
+            : root.outboxView || (!root.draftsView && (listOptions.filtering || inbox.threadCount > 0)) ? null : inbox.searching ? (inbox.queryError || inbox.folderLoading || root.searchState.busy
             || (root.searchState.eligible && !root.searchState.started && !root.searchState.settled) ? null : noMatches) : root.problem !== null || inbox.folderError || root.folderProblem !== "" ? noMailYet
             : mailboxEmpty
         loading: root.firstLoad
@@ -2487,6 +2550,15 @@ AppFrame {
                     status.askRefresh()
                     MailService.retryAccount(root.scope)
                 }
+            },
+            EmptyFolderBar {
+                visible: !inbox.searching && !!root.rowOnScreen?.empties && inbox.threadCount > 0 && list.rowsSeen > 0
+                Layout.fillWidth: true
+                opacity: list.rowsSeen
+                name: root.rowOnScreen?.label ?? ""
+                threads: root.listEnd.state === "end" ? inbox.threadCount : -1
+                off: root.rowOnScreen?.empties ? folderEmptying.off(root.scope, root.rowOnScreen) : ""
+                onEmptyClicked: folderEmptying.open(root.scope, root.rowOnScreen, "button")
             },
             // Ctrl A (artboard Selection, state all): every loaded thread is checked. The offer
             // to select the whole mailbox waits for the bulk-by-query contract.
@@ -2593,7 +2665,10 @@ AppFrame {
             readonly property string since: root.syncedAt > 0
                 ? new Date(root.syncedAt).toLocaleTimeString(Format.locale, Locale.ShortFormat) : ""
             // The key "" is a folder: setMailbox sets it before the folder's name.
-            readonly property var words: root.folder !== "" || root.mailbox === ""
+            readonly property var words: folderEmptying.here
+                ? { title: qsTr("Emptying %1…").arg(root.mailboxTitle),
+                    body: folderEmptying.hereOffline ? qsTr("Connect to the internet to delete the rest.") : qsTr("You can work in other folders while this runs.") }
+                : root.folder !== "" || root.mailbox === ""
                 ? { title: qsTr("Nothing in %1").arg(root.mailboxTitle), body: qsTr("Threads you move to %1 show up here.").arg(root.mailboxTitle) }
                 : ({
                     inbox: { title: qsTr("Inbox clear"),

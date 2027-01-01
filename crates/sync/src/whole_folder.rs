@@ -82,7 +82,8 @@ pub enum FolderChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FolderChangeId {
     pub account: AccountId,
-    pub(crate) id: i64,
+    /// No other change of any account has this number, also after a restart.
+    pub id: i64,
 }
 
 /// What [`crate::Engine::change_folder`] did.

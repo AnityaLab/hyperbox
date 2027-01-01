@@ -80,6 +80,11 @@ pub enum Stage {
     Search,
     SlowFiles,
     FolderClosed,
+    /// Each folder has old mail that is only on the server, and deletes are slow. `refuses`: the
+    /// server keeps the mail that is on this computer.
+    OldMail {
+        refuses: bool,
+    },
     Older(OlderEnd),
     Body(BodyEnd),
     Fix(Fix),
@@ -337,6 +342,8 @@ impl Stage {
             "folders" => Some(Stage::Folders),
             "slow-files" => Some(Stage::SlowFiles),
             "folder-closed" => Some(Stage::FolderClosed),
+            "old-mail" => Some(Stage::OldMail { refuses: false }),
+            "old-mail-refused" => Some(Stage::OldMail { refuses: true }),
             "body-slow" => Some(Stage::Body(BodyEnd::Slow)),
             "body-offline" => Some(Stage::Body(BodyEnd::Offline)),
             "body-failed" => Some(Stage::Body(BodyEnd::Failed)),
@@ -422,6 +429,10 @@ pub struct Staged {
     brought: Mutex<Brought>,
 }
 
+/// The emails of a folder in the `old-mail` stages that no sync brings, and how their ids start.
+const OLD_MAIL: usize = 4_800;
+const OLD: &str = "demo-old-";
+
 /// What the syncs of a `send-copy` stage brought.
 #[derive(Default)]
 struct Brought {
@@ -438,6 +449,7 @@ impl Staged {
             Stage::Paged => DemoSource::repeated(tone, 10),
             Stage::Folders | Stage::Search => DemoSource::repeated(tone, 2),
             Stage::Older(_) => DemoSource::repeated(tone, 8),
+            Stage::OldMail { .. } => DemoSource::discarded(tone),
             Stage::Proton if tone == Fix::Bridge.tone() => DemoSource::bridge(),
             _ => DemoSource::new(tone),
         };
@@ -546,6 +558,24 @@ impl MailSource for Staged {
         self.demo.folders()
     }
 
+    /// In the `old-mail` stages the server has [`OLD_MAIL`] more emails in each folder.
+    fn folder_ids<'a>(
+        &'a self,
+        folder: &'a str,
+        unread_only: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let mut ids = self.demo.folder_ids(folder, unread_only).await?;
+            if let Stage::OldMail { .. } = self.stage {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let gone = self.demo.deleted();
+                let old = (0..OLD_MAIL).map(|n| format!("{OLD}{folder}-{n}"));
+                ids.extend(old.filter(|id| !gone.contains(id)));
+            }
+            Ok(ids)
+        })
+    }
+
     fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
         self.demo.set_hidden(folder, hidden)
     }
@@ -608,6 +638,7 @@ impl MailSource for Staged {
                 | Stage::Search
                 | Stage::SlowFiles
                 | Stage::FolderClosed
+                | Stage::OldMail { .. }
                 | Stage::Fix(_)
                 | Stage::Fastmail
                 | Stage::Proton
@@ -878,7 +909,23 @@ impl MailSource for Staged {
         actions: &'a [Action],
         priority: Priority,
     ) -> BoxFuture<'a, Vec<Result<Applied>>> {
-        self.demo.apply_all(actions, priority)
+        let Stage::OldMail { refuses } = self.stage else {
+            return self.demo.apply_all(actions, priority);
+        };
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut ends = Vec::with_capacity(actions.len());
+            for action in actions {
+                let refused = refuses
+                    && matches!(action, Action::Delete { remote_id } if !remote_id.starts_with(OLD));
+                ends.push(if refused {
+                    Err(Error::Rejected("demo: the email is locked".into()))
+                } else {
+                    self.demo.apply(action).await
+                });
+            }
+            ends
+        })
     }
 
     fn mirror_draft<'a>(
@@ -986,6 +1033,8 @@ mod tests {
             ("fastmail", Stage::Fastmail),
             ("proton", Stage::Proton),
             ("folder-closed", Stage::FolderClosed),
+            ("old-mail", Stage::OldMail { refuses: false }),
+            ("old-mail-refused", Stage::OldMail { refuses: true }),
             ("send-slow", Stage::Send(SendEnd::Slow)),
             ("send-reject", Stage::Send(SendEnd::Reject)),
             ("send-signin", Stage::Send(SendEnd::SignIn)),

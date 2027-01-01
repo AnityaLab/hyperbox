@@ -691,6 +691,7 @@ Item {
                             icon.name: modelData.icon
                             kbd: modelData.kbd ?? ""
                             reason: modelData.reason ?? ""
+                            danger: modelData.danger ?? false
                             enabled: reason === ""
                             checkable: modelData.checked !== undefined
                             checked: modelData.checked ?? false
@@ -708,6 +709,7 @@ Item {
     function createItem(account, label, run) {
         return { kind: "item", label, icon: "folder-plus", kbd: Keymap.hint("folders.create"), reason: createOff(account), later: true, run }
     }
+    function workOf(line) { return line?.row ? sidebar.folderWork[line.account + ":" + (line.row.folder ? line.row.id : line.row.key)] ?? null : null }
     // The items for a line, with { kind: "line" } between two groups of them.
     function itemsOf(id) {
         const line = at(id)
@@ -724,9 +726,10 @@ Item {
         if (line?.kind !== "row") return []
         const commands = FolderCommands.of(line.row).map(({ label, icon, command }) => {
             const run = () => folderCommand(line.account, line.row, command)
+            if (command.id === "empty") return { kind: "item", label, icon, danger: true, reason: workOf(line)?.off ?? "", later: true, run }
             return command.id === "create" ? createItem(line.account, label, run) : { kind: "item", label, icon, run }
         })
-        return grouped([commands.filter(item => item.later), commands.filter(item => !item.later)])
+        return grouped([commands.filter(item => item.later && !item.danger), commands.filter(item => !item.later), commands.filter(item => item.danger)])
     }
     function grouped(groups) {
         return groups.filter(group => group.length).reduce((all, group) => all.length ? all.concat({ kind: "line" }, group) : group, [])
@@ -985,8 +988,8 @@ Item {
                 leftPadding: slot.mixed(slot.was?.pad ?? 0, line?.pad ?? 10)
                 current: line !== null && tree.sidebar.isSelected(line.account, line.mailbox, line.folder)
                 quiet: line !== null && (line.bare || line.quiet)
-                health: line?.making ? "syncing" : ""
-                healthText: qsTr("Creating the folder…")
+                health: line?.making || tree.workOf(line)?.turns ? "syncing" : ""
+                healthText: line?.making ? qsTr("Creating the folder…") : qsTr("Hyperbox is changing this folder…")
                 offReason: line?.key === "new" ? tree.createOff(line.account) : ""
                 unread: line?.strong ?? false
                 count: line?.count ?? 0

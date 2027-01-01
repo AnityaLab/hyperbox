@@ -66,6 +66,9 @@ T.Pane {
     // The person hides, shows or creates a folder: { account, key, hidden, made }, its key as in `openFolders`. A
     // new object for each time. The folder list that comes for it does not wait for the pointer.
     property var asked: null
+    // The work on whole folders: { "account:key": { off, turns } }, its key as in `openFolders`. `off`:
+    // why Trash or Spam cannot be emptied now, or "". `turns`: the row of the folder has a spinner.
+    property var folderWork: ({})
 
     signal composeClicked()
     // `folder` is the folder's row, or null for a mailbox.
