@@ -14,6 +14,7 @@
 //! | `body-retry` | folder headers arrive. The first two foreground body requests fail offline and at the server, then succeed |
 //! | `slow-files` | the mail at once; each attachment arrives over [`SLOW_FILE`] with progress |
 //! | `folders` | account sync stays pending. Opening a folder returns headers; reopening Sent reveals a second batch |
+//! | `folder-closed` | the mail at once, but the server does not open the folder [`CLOSED`] of each Account. A person's first refresh meets no network, the second opens the folder |
 //! | `older` | account sync stays pending; folders page from the server. The first older page fails at the server once ("Try again" gets it), then the pages go on to the folder's end |
 //! | `body-slow`, `body-offline`, `body-failed`, `body-busy`, `body-deleted` | the first sync brings headers only (with their previews); an opened message's body then takes 6 s, or fails: no network (the account goes offline), at the server, a server that asks to wait 60 s, gone from the server |
 //! | `older-offline`, `older-busy`, `older-signin` | as `older`, but every older page fails: no network, a server that asks to wait 60 s, a sign-in that expired |
@@ -61,6 +62,9 @@ pub const PAGED: usize = 30;
 /// wire.
 pub const SLOW_SEND: Duration = Duration::from_secs(3);
 
+/// The folder that `folder-closed` does not open: Travel of the first demo Account.
+pub const CLOSED: &str = "Label_1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Loading,
@@ -74,6 +78,7 @@ pub enum Stage {
     BodyRetry,
     Search,
     SlowFiles,
+    FolderClosed,
     Older(OlderEnd),
     Body(BodyEnd),
     Fix(Fix),
@@ -328,6 +333,7 @@ impl Stage {
             "search" => Some(Stage::Search),
             "folders" => Some(Stage::Folders),
             "slow-files" => Some(Stage::SlowFiles),
+            "folder-closed" => Some(Stage::FolderClosed),
             "body-slow" => Some(Stage::Body(BodyEnd::Slow)),
             "body-offline" => Some(Stage::Body(BodyEnd::Offline)),
             "body-failed" => Some(Stage::Body(BodyEnd::Failed)),
@@ -397,6 +403,8 @@ pub struct Staged {
     refusals: AtomicUsize,
     /// A person asked for a sync ([`MailSource::refresh`]) since the last sync began.
     asked: AtomicBool,
+    /// How often a person asked for a sync.
+    refreshes: AtomicUsize,
     /// `send-offline`: a send failed for want of the network.
     offline_failed: AtomicBool,
     /// `send-offline`: a person refreshed after that failure, and the network is back.
@@ -435,10 +443,18 @@ impl Staged {
                 _ => 0,
             }),
             asked: AtomicBool::new(false),
+            refreshes: AtomicUsize::new(0),
             offline_failed: AtomicBool::new(false),
             online: AtomicBool::new(false),
             brought: Mutex::default(),
         }
+    }
+
+    /// The server does not open this folder now (`folder-closed`).
+    fn is_closed(&self, folder: &str) -> bool {
+        self.stage == Stage::FolderClosed
+            && folder == CLOSED
+            && self.refreshes.load(Ordering::SeqCst) < 2
     }
 
     /// Spends one refusal: true while any are left.
@@ -549,6 +565,9 @@ impl MailSource for Staged {
                 Stage::Slow if since.is_none() => tokio::time::sleep(SLOW).await,
                 Stage::RefreshSlow if since.is_some() => tokio::time::sleep(SLOW_REFRESH).await,
                 Stage::Offline => return Err(Error::Offline("demo: no network".into())),
+                Stage::FolderClosed if self.refreshes.load(Ordering::SeqCst) == 1 => {
+                    return Err(Error::Offline("demo: no network".into()));
+                }
                 Stage::Busy if !self.waited.swap(true, Ordering::SeqCst) => {
                     return Err(Error::Server {
                         message: "demo: quota".into(),
@@ -566,6 +585,7 @@ impl MailSource for Staged {
                 | Stage::Empty
                 | Stage::Search
                 | Stage::SlowFiles
+                | Stage::FolderClosed
                 | Stage::Fix(_)
                 | Stage::Fastmail
                 | Stage::Send(_)
@@ -579,6 +599,9 @@ impl MailSource for Staged {
             if let Stage::Copy(copy) = self.stage {
                 page.changes.extend(self.server_copies(copy));
             }
+            if self.is_closed(CLOSED) {
+                page.unopened.push(CLOSED.into());
+            }
             self.sync_ready.store(true, Ordering::Release);
             Ok(page)
         })
@@ -588,6 +611,7 @@ impl MailSource for Staged {
     /// `send-offline` the network is back once a send failed.
     fn refresh(&self) {
         self.asked.store(true, Ordering::SeqCst);
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
         if self.offline_failed.load(Ordering::SeqCst) {
             self.online.store(true, Ordering::SeqCst);
         }
@@ -602,6 +626,9 @@ impl MailSource for Staged {
         Box::pin(async move {
             match self.stage {
                 Stage::Loading => std::future::pending::<()>().await,
+                Stage::FolderClosed if self.is_closed(folder) => {
+                    return Err(Error::Rejected("demo: the folder does not open".into()));
+                }
                 Stage::Slow if !self.sync_ready.load(Ordering::Acquire) => {
                     tokio::time::sleep(SLOW).await
                 }
@@ -934,6 +961,7 @@ mod tests {
         assert_eq!(Stage::parse(""), None);
         for (value, stage) in [
             ("fastmail", Stage::Fastmail),
+            ("folder-closed", Stage::FolderClosed),
             ("send-slow", Stage::Send(SendEnd::Slow)),
             ("send-reject", Stage::Send(SendEnd::Reject)),
             ("send-signin", Stage::Send(SendEnd::SignIn)),

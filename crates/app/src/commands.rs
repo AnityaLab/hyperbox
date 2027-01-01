@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use hyperbox_core::contract::model::{
-    FlagChanges, FolderId, MessageId, MessageMeta, ThreadId, ThreadRow,
+    AccountId, FlagChanges, FolderId, FolderRole, MessageId, MessageMeta, ThreadId, ThreadRow,
 };
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_sync::{Change, Engine, Mark, Moved};
@@ -33,7 +33,8 @@ pub enum Undo {
     Unarchive {
         thread: i64,
     },
-    /// Out of the archive: each Message that the action took out of the Inbox.
+    /// Out of the archive, or an action that added or removed a Folder: each Message that it
+    /// changed, with the Folders it left and got.
     Archived {
         messages: Vec<MovedMessage>,
     },
@@ -227,6 +228,18 @@ pub struct MovedThreads {
     pub threads: Vec<ThreadId>,
     pub undo: Vec<Undo>,
     pub error: Option<Error>,
+    /// The Folder that the Threads got or left with "Add to folder…" or its remove button.
+    pub filing: Option<Filing>,
+}
+
+/// One Folder more or less for Threads of one Account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filing {
+    pub account: AccountId,
+    pub folder: FolderId,
+    /// The Folder's name for the person.
+    pub name: String,
+    pub added: bool,
 }
 
 /// Changes the Threads together, each one once. One that cannot change does not stop the others.
@@ -302,6 +315,45 @@ pub async fn move_threads(
 ) -> MovedThreads {
     let change = |(thread, to, from)| (thread, Change::Move { thread, to, from });
     change_threads(engine, moves.into_iter().map(change).collect()).await
+}
+
+/// Adds the Threads to the Folder of `filing`, or takes them out of it. Out of the Inbox is
+/// [`archive_threads`], so a server gets the same change and the Undo is the same.
+pub async fn file_threads(engine: &Engine, threads: Vec<ThreadId>, filing: Filing) -> MovedThreads {
+    let (account, folder) = (filing.account, filing.folder);
+    let role = engine.read(move |store| {
+        let folders = store.folders(account)?;
+        Ok(folders.iter().find(|f| f.id == folder).and_then(|f| f.role))
+    });
+    let done = match role.await {
+        Err(e) => MovedThreads {
+            error: Some(e),
+            ..Default::default()
+        },
+        Ok(Some(FolderRole::Inbox)) if !filing.added => archive_threads(engine, threads).await,
+        Ok(_) => {
+            let (add, remove) = match filing.added {
+                true => (vec![folder], Vec::new()),
+                false => (Vec::new(), vec![folder]),
+            };
+            let change = |thread| {
+                let (add, remove) = (add.clone(), remove.clone());
+                (
+                    thread,
+                    Change::Folders {
+                        thread,
+                        add,
+                        remove,
+                    },
+                )
+            };
+            change_threads(engine, threads.into_iter().map(change).collect()).await
+        }
+    };
+    MovedThreads {
+        filing: Some(filing),
+        ..done
+    }
 }
 
 /// The undo steps of an action on one Thread; none when nothing changed.
@@ -444,7 +496,7 @@ async fn folders_of(engine: &Engine, thread: ThreadId) -> Result<Vec<Vec<FolderI
 mod tests {
     use hyperbox_conformance::engine::*;
     use hyperbox_conformance::mail::*;
-    use hyperbox_core::contract::model::{Account, Flags};
+    use hyperbox_core::contract::model::{Account, Flags, MailSemantics};
 
     use super::*;
 
@@ -519,6 +571,64 @@ mod tests {
         assert_eq!(moved.undo.len(), 1);
         let error = moved.error;
         assert!(matches!(error, Some(Error::NotFound(_))), "{error:?}");
+    }
+
+    fn filing(t: &Setup, folder: FolderId, added: bool) -> Filing {
+        Filing {
+            account: t.account,
+            folder,
+            name: "A folder".into(),
+            added,
+        }
+    }
+
+    /// One email is in Travel already, and one is a sent answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_undo_of_a_filing_gives_each_message_its_own_folders_back() {
+        for added in [true, false] {
+            let mail: [&[&str]; 3] = [&["INBOX"], &["INBOX", "Travel"], &["Sent"]];
+            let (t, thread) = thread(gmail_account(), &mail).await;
+            let travel = t.folder_id("Travel").await;
+            let before = sorted_folders(&t.engine, thread).await;
+
+            let filing = filing(&t, travel, added);
+            let done = file_threads(&t.engine, vec![thread], filing.clone()).await;
+            assert_eq!(done.threads, [thread]);
+            assert_eq!(done.filing, Some(filing));
+            let after = sorted_folders(&t.engine, thread).await;
+            let inside = |m: &Vec<FolderId>| m.contains(&travel) == added;
+            assert!(after.iter().all(inside), "{after:?}");
+            undo(&t.engine, saved(done.undo)).await.unwrap();
+            assert_eq!(sorted_folders(&t.engine, thread).await, before);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn out_of_the_inbox_is_an_archive() {
+        let jmap = || Account {
+            semantics: MailSemantics {
+                many_folders: true,
+                ..MailSemantics::folders()
+            },
+            ..imap_account()
+        };
+        for account in [gmail_account(), jmap()] {
+            let mail: [&[&str]; 3] = [&["INBOX"], &["INBOX", "Travel"], &["Sent"]];
+            let (t, thread) = thread(account, &mail).await;
+            let inbox = t.folder_id("INBOX").await;
+            let before = sorted_folders(&t.engine, thread).await;
+
+            let archived = archive_threads(&t.engine, vec![thread]).await;
+            let expected = sorted_folders(&t.engine, thread).await;
+            undo(&t.engine, archived.undo.clone()).await.unwrap();
+
+            let filing = filing(&t, inbox, false);
+            let done = file_threads(&t.engine, vec![thread], filing).await;
+            assert_eq!(done.undo, archived.undo);
+            assert_eq!(sorted_folders(&t.engine, thread).await, expected);
+            undo(&t.engine, done.undo).await.unwrap();
+            assert_eq!(sorted_folders(&t.engine, thread).await, before);
+        }
     }
 
     /// An archive of an older version saved the Thread alone.

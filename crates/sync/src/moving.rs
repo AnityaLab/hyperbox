@@ -707,12 +707,15 @@ fn folder_map(
             taken.insert(to.to_owned());
         }
     }
-    let unmapped: Vec<&Folder> = imap
+    // A Folder that only holds Folders has no mail to pair.
+    let holders: Vec<&Folder> = imap.iter().filter(|f| f.holds_mail).collect();
+    let unmapped: Vec<&Folder> = holders
         .iter()
+        .copied()
         .filter(|f| !map.contains_key(&f.remote_id))
         .collect();
     for f in unmapped {
-        if !unique(&f.name, imap.iter().map(|f| f.name.as_str())) {
+        if !unique(&f.name, holders.iter().map(|f| f.name.as_str())) {
             continue;
         }
         if let Some(g) = graph.iter().find(|g| {

@@ -83,7 +83,8 @@ Item {
                 actions.dismiss()
                 shell.go(-1, "inbox", "")
             } },
-            { what: "a thread is open", until: () => shell.mailbox === "inbox" && shell.thread !== null && view.count > 3, then: () => {
+            // A menu that still fades out takes the next click.
+            { what: "a thread is open", until: () => !actions.menu.visible && shell.mailbox === "inbox" && shell.thread !== null && view.count > 3, then: () => {
                 test.open = shell.currentThread
                 test.other = shell.threads.threadId(2)
                 test.subject = shell.rowHeader(test.other).subject
@@ -151,10 +152,9 @@ Item {
             // The menu is still open as its Archive closes the window.
             { what: "Archive in its menu", until: () => choice(second.actions.menu, "archive"),
               then: () => click(choice(second.actions.menu, "archive")) },
-            { what: "the archived thread's window closes", until: () => test.closed === 2 && shell.threads.rowOf(test.other) < 0 && shell.toast.visible, then: () => {
+            { what: "the archived thread's window closes, and the main window offers Undo", until: () => test.closed === 2 && shell.threads.rowOf(test.other) < 0 && shell.toast.visible && shell.toast.action === "Undo", then: () => {
                 check(test.windows.length === 1 && shows(test.windows[0], test.open), "the other window stays")
                 check(shell.threads.rowOf(test.open) >= 0, "and its thread too")
-                check(shell.toast.visible && shell.toast.action === "Undo", "the main window offers Undo")
                 shell.toast.actionClicked()
             } },
             { what: "Undo brings the thread back", until: () => shell.threads.rowOf(test.other) >= 0, then: () => test.windows[0].close() },

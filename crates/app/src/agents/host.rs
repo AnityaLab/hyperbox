@@ -541,7 +541,8 @@ impl Host for AppHost {
                 let accounts = s.accounts();
                 s.read(move |store| {
                     for a in &accounts {
-                        if store.folders(a.id)?.iter().any(|f| f.id == FolderId(n)) {
+                        let mut folders = store.folders(a.id)?.into_iter();
+                        if folders.any(|f| f.id == FolderId(n) && f.holds_mail) {
                             return Ok(a.id);
                         }
                     }
@@ -1551,10 +1552,11 @@ fn apply(state: &mut Value, input: &DraftInput) {
     }
 }
 
-/// The folders of an account for an agent. The name is the path, which `in:` finds again.
+/// The folders of an account that can hold mail, for an agent. The name is the path, which `in:`
+/// finds again.
 fn folder_list(folders: &[Folder]) -> Value {
     let paths = Paths::new(folders);
-    json!({"folders": folders.iter().map(|f| json!({
+    json!({"folders": folders.iter().filter(|f| f.holds_mail).map(|f| json!({
         "id": Id::Folder(f.id.0).to_string(),
         "name": paths.of(f),
         "role": f.role.map(|r| format!("{r:?}").to_lowercase()),
@@ -1589,6 +1591,15 @@ mod tests {
                 {"id": "fld_1", "name": "Work", "role": null},
                 {"id": "fld_2", "name": "Work/Clients", "role": null},
             ]})
+        );
+        let bare = Folder {
+            holds_mail: false,
+            ..folder(1, "Work", None)
+        };
+        assert_eq!(
+            folder_list(&[bare, folder(2, "Clients", Some(FolderId(1)))]),
+            json!({"folders": [{"id": "fld_2", "name": "Work/Clients", "role": null}]}),
+            "a folder that cannot hold mail is no place for an agent"
         );
     }
 

@@ -7,7 +7,8 @@ import "../../../ui/tests/support"
 // Run by crates/app/tests/qml.rs. Work has two folders "2026": "Clients › North › 2026" and
 // "Invoices › 2026". A move by typed words goes to the right one, and the toast has its path. The
 // folders used last are on top, for a thread, a selection, a search and a reader window; an Undo
-// does not take them away. A folder with a part of the threads takes the rest.
+// does not take them away. The second thread of Work is in both folders from the start:
+// a folder with a part of the threads takes the rest.
 Item {
     id: test
     width: 1280
@@ -21,8 +22,8 @@ Item {
 
     readonly property var stored: JSON.parse(boxes.json)
     readonly property var work: stored.accounts.find(a => a.name === "Work")
-    readonly property real north: idOf("Label_5")
-    readonly property real invoices: idOf("Label_6")
+    readonly property real north: idOf("Label_11")
+    readonly property real invoices: idOf("Label_12")
     readonly property real clients: idOf("Label_2")
     property var moved: []
     // In the subject of the first one.
@@ -82,8 +83,8 @@ Item {
                 pick("north 2026")
             } },
             { what: "the toast has the path", until: () => test.said("Moved to Clients › North › 2026"), then: () => test.open(test.north) },
-            { what: "the thread is in the right folder", until: () => test.holds(test.north, [test.moved[0]]), then: () => test.open(test.invoices) },
-            { what: "the other folder is empty", until: () => test.holds(test.invoices, []), then: () => shell.go(test.work.id, "inbox") },
+            { what: "the thread is in the right folder", until: () => test.holds(test.north, [test.moved[0], test.moved[1]]), then: () => test.open(test.invoices) },
+            { what: "the other folder did not get it", until: () => test.holds(test.invoices, [test.moved[1]]), then: () => shell.go(test.work.id, "inbox") },
 
             // A selection.
             { what: "the Inbox again", until: () => test.inInbox(2), then: () => {

@@ -124,7 +124,8 @@ pub enum Change {
     /// [`Change::Back`].
     Unarchive(ThreadId),
     Trash(ThreadId),
-    /// Adds and removes Folders on every Message of the Thread.
+    /// Adds Folders to each Message of the Thread, except a draft and deleted mail, and takes
+    /// each Message out of the Folders of `remove`.
     Folders {
         thread: ThreadId,
         add: Vec<FolderId>,
@@ -136,8 +137,8 @@ pub enum Change {
         to: FolderId,
         from: Option<FolderId>,
     },
-    /// Undoes an archive or a move: each Message leaves what it got and gets back what it left.
-    /// `to` is the Folder that the person moved them to.
+    /// Undoes an archive, a move or a change of Folders: each Message leaves what it got and gets
+    /// back what it left. `to` is the Folder that the person moved them to.
     Back {
         to: Option<FolderId>,
         messages: Vec<Moved>,
@@ -307,6 +308,9 @@ fn unarchive(t: &ThreadFacts) -> Result<Plan> {
 /// Message must stay in a mailbox: a change that leaves one in none is `Rejected` before any
 /// change. On Graph a Message is in exactly one Folder, so only the Messages in a removed
 /// Folder move, as Outlook does; the others (a reply in Sent) stay where they are.
+///
+/// A draft and deleted mail change only when they leave a Folder of `remove`: a Folder that the
+/// Thread gets is not for them, as in a move.
 fn folders(t: &ThreadFacts, add: &[FolderId], remove: &[FolderId]) -> Result<Plan> {
     let find = |ids: &[FolderId]| {
         ids.iter()
@@ -315,10 +319,10 @@ fn folders(t: &ThreadFacts, add: &[FolderId], remove: &[FolderId]) -> Result<Pla
     };
     let (add, remove) = (find(add)?, find(remove)?);
     let one_folder = t.account().mail.backend == MailBackend::Graph;
-    let messages = t
-        .messages
-        .iter()
-        .filter(|m| !one_folder || remove.iter().any(|f| m.folders.contains(&f.id)));
+    let gets =
+        |m: &MessageMeta| !one_folder && files(place(m, &own_folders(m, &t.mailbox.folders)));
+    let leaves = |m: &MessageMeta| remove.iter().any(|f| m.folders.contains(&f.id));
+    let messages = t.messages.iter().filter(|m| leaves(m) || gets(m));
     folder_change(t, messages, &add, &remove, false)
 }
 
@@ -363,6 +367,38 @@ pub(crate) fn place(m: &MessageMeta, own: &[&Folder]) -> Option<Place> {
 /// Mail in Trash or Spam: a server deletes it after some time.
 pub(crate) fn holds_deleted(folder: &Folder) -> bool {
     matches!(folder.role, Some(FolderRole::Trash | FolderRole::Spam))
+}
+
+/// Whether a Message in this Place gets the Folders that its Thread gets.
+fn files(place: Option<Place>) -> bool {
+    matches!(place, Some(Place::Kept | Place::Sent))
+}
+
+/// The Folders that already hold each Message of a Thread that [`Change::Folders`] would add:
+/// adding the Thread to one of them changes nothing for the person. `None` when the Thread is no
+/// mail to file: it is in Trash or Spam, or a draft.
+pub fn filed<'a>(
+    messages: impl IntoIterator<Item = &'a MessageMeta>,
+    folders: &'a [Folder],
+) -> Option<Vec<FolderId>> {
+    let mail = placed(messages, folders);
+    let any = |place| mail.iter().any(|(.., p)| *p == place);
+    if any(Place::Deleted) && !any(Place::Kept) {
+        return None;
+    }
+    let mail: Vec<_> = mail.iter().filter(|(.., p)| files(Some(*p))).collect();
+    if mail.is_empty() {
+        return None;
+    }
+    let sent = |own: &[&Folder]| own.iter().any(|f| f.role == Some(FolderRole::Sent));
+    let held = |f: &&Folder| {
+        let inside = |m: &MessageMeta| m.folders.contains(&f.id);
+        // A sent answer is in no Inbox, and its Thread is still in the Inbox.
+        let whole = |own: &[&Folder]| f.role == Some(FolderRole::Inbox) && sent(own);
+        mail.iter().any(|(m, ..)| inside(m))
+            && mail.iter().all(|(m, own, _)| inside(m) || whole(own))
+    };
+    Some(folders.iter().filter(held).map(|f| f.id).collect())
 }
 
 /// [`Change::Move`]: the Messages in `from`, or without one (a search) those of the first [`Place`]. A `from` that no Message can leave,

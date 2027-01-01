@@ -268,6 +268,13 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "moveThreads"]
         fn move_threads(self: Pin<&mut ThreadListModel>, moves: &QString, name: &QString);
+        /// Adds Threads of one Account to a Folder, or takes them out of it, JSON `{ threads,
+        /// account, folder, name, added, leaves }`: with `leaves` their rows go at once. The
+        /// engine follows, then `threadsFiled` says how it went. `name` is the Folder's name for
+        /// the person.
+        #[qinvokable]
+        #[cxx_name = "fileThreads"]
+        fn file_threads(self: Pin<&mut ThreadListModel>, filing: &QString);
 
         /// Multi-select: checks or unchecks the Thread of `row` (X, a checkbox, Ctrl click).
         #[qinvokable]
@@ -345,6 +352,18 @@ pub mod qobject {
             folder: f64,
             account: f64,
         );
+        /// A `fileThreads` ended, and `changed` Threads got or left the Folder. `filing` is its
+        /// JSON; the rest as in `threadsMoved`.
+        #[qsignal]
+        #[cxx_name = "threadsFiled"]
+        fn threads_filed(
+            self: Pin<&mut ThreadListModel>,
+            filing: QString,
+            changed: i32,
+            undo: i32,
+            thread: f64,
+            refused: bool,
+        );
         /// An `archiveThreads` (`action` "archive") or a `trashThreads` ("delete") changed
         /// `changed` Threads. The rest as in `threadsMoved`.
         #[qsignal]
@@ -376,7 +395,7 @@ use hyperbox_sync::{AccountState, Event};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::AbortHandle;
 
-use crate::commands::{self, MovedThreads};
+use crate::commands::{self, Filing, MovedThreads};
 use crate::mailbox::{self, Mailbox};
 use crate::service::{Service, service};
 use crate::view;
@@ -428,6 +447,17 @@ struct Move {
     /// The person chose the Folder in the move picker, in this account.
     #[serde(default)]
     picked: Option<i64>,
+}
+
+/// What `fileThreads` does.
+#[derive(serde::Deserialize)]
+struct FileThreads {
+    threads: Vec<ThreadId>,
+    account: AccountId,
+    folder: FolderId,
+    name: String,
+    added: bool,
+    leaves: bool,
 }
 
 /// How an action on the list's Threads went, for its toast.
@@ -611,7 +641,8 @@ impl View {
             let folder = folders
                 .iter()
                 .find(|f| match &self.mailbox {
-                    Mailbox::Folder(id) => f.id == *id,
+                    // The server has no mailbox behind a Folder that only holds Folders.
+                    Mailbox::Folder(id) => f.id == *id && f.holds_mail,
                     _ => f.role == role,
                 })
                 .map(|f| f.remote_id.clone());
@@ -1551,6 +1582,28 @@ impl qobject::ThreadListModel {
         });
     }
 
+    fn file_threads(self: Pin<&mut Self>, filing: &QString) {
+        let asked: FileThreads = match serde_json::from_str(&filing.to_string()) {
+            Ok(asked) => asked,
+            Err(e) => return log::warn!("file: {e}"),
+        };
+        let left = match asked.leaves {
+            true => asked.threads.clone(),
+            false => Vec::new(),
+        };
+        let told = filing.clone();
+        let filing = Filing {
+            account: asked.account,
+            folder: asked.folder,
+            name: asked.name,
+            added: asked.added,
+        };
+        let work = |s: &'static Service| commands::file_threads(&s.engine, asked.threads, filing);
+        self.act(left, work, move |model, done| {
+            model.threads_filed(told, done.changed, done.undo, done.first, done.refused);
+        });
+    }
+
     fn toggle_checked(mut self: Pin<&mut Self>, row: i32) {
         let Some(id) = usize::try_from(row)
             .ok()
@@ -1714,7 +1767,7 @@ impl qobject::ThreadListModel {
         let s = service();
         s.spawn_change(async move {
             let done = action(s).await;
-            let undo = s.undo_log.keep(done.undo);
+            let undo = s.undo_log.keep(done.undo, done.filing);
             let _ = qt.queue(move |mut model| {
                 let next = model.started + 1;
                 let settled = left.into_iter().map(|id| (id, Hidden::Until(next)));
@@ -2019,6 +2072,25 @@ mod tests {
             let remote = (account, Some(folder.remote_id));
             assert_eq!(view.folders(&store).unwrap(), [remote]);
         }
+    }
+
+    #[test]
+    fn a_folder_that_only_holds_folders_is_never_asked_for() {
+        use hyperbox_core::contract::source::RemoteFolder;
+        let mut store = hyperbox_store::SqliteStore::in_memory().unwrap();
+        let account = crate::service::google_account("omar@example.org".into(), "Work".into(), 1);
+        let account = store.add_account(&account).unwrap();
+        let bare = RemoteFolder {
+            holds_mail: false,
+            ..RemoteFolder::new("Work", "Work", None)
+        };
+        let folders = store.set_folders(account, &[bare]).unwrap();
+        let view = View {
+            mailbox: Mailbox::Folder(folders[0].id),
+            scope: Some(account),
+            ..Default::default()
+        };
+        assert_eq!(view.folders(&store).unwrap(), []);
     }
 
     /// The Thread of a send can be far down the mailbox, outside the loaded page: the read finds

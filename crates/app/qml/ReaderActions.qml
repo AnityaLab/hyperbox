@@ -129,6 +129,7 @@ Item {
             ? action("archive", qsTr("Archive"), "archive", Keymap.hint("mail.archive"), archiveReason(c))
             : action("inbox", qsTr("Move to Inbox"), "inbox", Keymap.hint("mail.archive"), c.inboxId < 0 ? qsTr("This account has no Inbox folder.") : ""))
         entries.push(action("move", qsTr("Move to folder…"), "move", Keymap.hint("mail.move"), moveReason))
+        if (c.canAdd) entries.push(action("add", qsTr("Add to folder…"), "plus"))
         entries.push(c.starred ? action("unstar", qsTr("Unstar"), "star-fill", Keymap.hint("mail.star")) : action("star", qsTr("Star"), "star", Keymap.hint("mail.star")))
         entries.push(c.unread ? action("read", qsTr("Mark as read"), "mark-read", Keymap.hint("mail.toggleRead")) : action("unread", qsTr("Mark as unread"), "mark-unread", Keymap.hint("mail.toggleRead")))
         if (bulk) {
@@ -364,7 +365,8 @@ Item {
     // finds what each message leaves. A search in an open folder lists only that folder.
     function viewFolder(c) {
         const holds = f => c.in.includes(f.id)
-        if (shell.folderId >= 0) return c.folders.some(f => f.id === shell.folderId) ? shell.folderId : -1
+        // The reader can keep a thread that left the open folder (KeptThread).
+        if (shell.folderId >= 0) return c.in.includes(shell.folderId) ? shell.folderId : -1
         if (shell.threads.searching) return -1
         if (shell.mailbox === "archive") return shell.scope < 0 ? -1 : c.archiveId
         return c.folders.find(f => f.role === shell.mailbox && holds(f))?.id ?? -1
@@ -398,6 +400,17 @@ Item {
         shell.threads.moveThreads(JSON.stringify(moves), name)
         moved(moves.map(m => m.id))
     }
+    // The remove button of `folder` in the head of the reader (view.rs, Chip).
+    function leaveFolder(thread, folder) {
+        const open = !windowed && (shell.folderId >= 0 ? shell.folderId === folder.id
+            : !shell.threads.searching && folder.role !== "" && folder.role === shell.mailbox && (folder.role !== "archive" || shell.scope >= 0))
+        if (open) shell.keepOpen(thread)
+        const path = folder.path.length > 3 ? [folder.path[0], "…", folder.path[folder.path.length - 1]] : folder.path
+        file([thread], shell.thread.account.id, folder.id, path.join(" › "), false, open)
+    }
+    function file(threads, account, folder, name, added, leaves = false) {
+        shell.threads.fileThreads(JSON.stringify({ threads, account, folder, name, added, leaves }))
+    }
     // The action is the selection's: its rows leave together.
     function onChecked(ids) {
         if (alone || selected.length === 0) return false
@@ -406,7 +419,7 @@ Item {
     }
     // The usage count of each action (docs/adr/0026); the others count nothing.
     readonly property var features: ({reply: "reply", replyAll: "reply_all", replyList: "reply_all", forward: "forward",
-        forwardAttached: "forward", archive: "archive", delete: "delete", inbox: "move", move: "move", spam: "spam",
+        forwardAttached: "forward", archive: "archive", delete: "delete", inbox: "move", move: "move", add: "move", spam: "spam",
         notSpam: "spam", star: "star", unstar: "star", read: "mark_read", unread: "mark_read", fromSender: "search"})
     function run(id, via = "context_menu") {
         const m = messageTarget, c = many ? many.facts : targets[0], ids = many ? many.ids : targets.map(row => row.id)
@@ -432,6 +445,7 @@ Item {
             picker.show(rows, c, onChecked(ids), presentIn(rows), shell.recentFolders.of(c.accountId))
             return
         }
+        case "add": picker.show(rowsOf(), c, onChecked(ids), c.filed, shell.recentFolders.of(c.accountId), true); return
         case "inbox": runMoves(rowsOf().map(row => move(row, row.inboxId)), qsTr("Inbox"), onChecked(ids)); return
         case "spam": runMoves(rowsOf().map(row => move(row, row.spamId)), qsTr("Spam"), onChecked(ids)); return
         case "notSpam": runMoves(rowsOf().map(row => move(row, row.inboxId, row.spamId)), qsTr("Inbox"), onChecked(ids)); return
@@ -564,6 +578,10 @@ Item {
         onShortcutsRequested: { close(); shell.openShortcutSheet("palette") }
         onActivated: item => {
             const picked = facts.accountId
+            if (adding) {
+                actions.file(rows.map(c => c.id), picked, item.folderId, nameOf(item), true)
+                return
+            }
             actions.runMoves(rows.map(c => Object.assign(actions.move(c, item.folderId), { picked })), nameOf(item), bulk)
         }
     }

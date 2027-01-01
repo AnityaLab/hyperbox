@@ -93,6 +93,8 @@ fn main() {
                     "qml/UsageDataDialog.qml",
                     "qml/UsageSettings.qml",
                     "qml/ReaderActions.qml",
+                    "qml/KeptThread.qml",
+                    "qml/FolderToasts.qml",
                     "qml/MovePicker.qml",
                     "qml/RecentFolders.qml",
                     "qml/ReaderState.qml",

@@ -24,7 +24,7 @@ use hyperbox_core::demo::demo;
 use hyperbox_core::folder_path;
 
 use mail::DemoMessage;
-pub use mail::{LONG_THREAD, LONG_THREAD_LIST, QUOTED_IMAGES};
+pub use mail::{CONTRACT, LONG_THREAD, LONG_THREAD_LIST, QUOTED_IMAGES};
 
 /// The "now" of the demo: 2026-11-10T10:00:00Z, a Tuesday. Tests and captures format the demo
 /// dates against it.
@@ -117,8 +117,18 @@ fn folders(tone: u8) -> Vec<RemoteFolder> {
             user("Label_2", "Clients"),
             user("Label_3", "Clients/North"),
             user("Label_4", "Invoices"),
-            user("Label_5", "Clients/North/2026"),
-            user("Label_6", "Invoices/2026"),
+            user(mail::CONTRACTS, "Clients/North/Contracts"),
+            user("Label_6", "Clients/North/Contracts/Renewals"),
+            user("Label_7", "Clients/North/Contracts/Renewals/Q1"),
+            user("Label_8", "Clients/North/Contracts/Renewals/Q1/Signed"),
+            // As a mailbox that an IMAP server keeps only for the ones inside.
+            RemoteFolder {
+                holds_mail: false,
+                ..user("Label_9", "Projects")
+            },
+            user("Label_10", "Projects/Website"),
+            user("Label_11", "Clients/North/2026"),
+            user("Label_12", "Invoices/2026"),
         ]),
         _ => {}
     }

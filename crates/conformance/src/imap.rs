@@ -146,6 +146,16 @@ pub struct Server {
     pub cuts: Vec<(String, usize)>,
     /// Mailboxes that SELECT opens only to read.
     pub read_only: Vec<String>,
+    /// `(start, delimiter)`: LIST gives this delimiter, or NIL, for a path with this start. The
+    /// first match counts; without one it is `/`.
+    pub delimiters: Vec<(String, Option<char>)>,
+    /// `(path, letters)`: the answer to MYRIGHTS (RFC 4314) for this path, without its first
+    /// words. One that starts with `NO` or `BAD` is a refusal. The others have every right.
+    pub rights: Vec<(String, String)>,
+}
+
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 type Change = Box<dyn FnOnce(&mut Server) + Send>;
@@ -164,6 +174,11 @@ impl Server {
             messages: Vec::new(),
             vanished: Vec::new(),
         });
+    }
+
+    fn rights_of(&self, path: &str) -> String {
+        let set = self.rights.iter().find(|(p, _)| p == path);
+        set.map_or("lrswipkxtea".into(), |(_, letters)| letters.clone())
     }
 
     /// Adds a message; returns its UID.
@@ -350,6 +365,8 @@ impl FakeImap {
             copyuid: None,
             cuts: Vec::new(),
             read_only: Vec::new(),
+            delimiters: Vec::new(),
+            rights: Vec::new(),
             stale_status: Vec::new(),
             alpn: Vec::new(),
         }));
@@ -763,11 +780,34 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                 let name = if server.list_literals {
                     format!("{{{}}}\r\n{}", m.path.len(), m.path)
                 } else {
-                    format!("\"{}\"", m.path.replace('\\', "\\\\").replace('"', "\\\""))
+                    quoted(&m.path)
                 };
-                out += &format!("* LIST ({}) \"/\" {name}\r\n", m.attributes.join(" "));
+                let delimiter = server
+                    .delimiters
+                    .iter()
+                    .find(|(start, _)| m.path.starts_with(start.as_str()))
+                    .map_or(Some('/'), |(_, delimiter)| *delimiter)
+                    .map_or("NIL".into(), |d| quoted(&d.to_string()));
+                let attributes = m.attributes.join(" ");
+                out += &format!("* LIST ({attributes}) {delimiter} {name}\r\n");
+                if rest.len() > 2 {
+                    let letters = server.rights_of(&m.path);
+                    if !letters.starts_with("NO") && !letters.starts_with("BAD") {
+                        out += &format!("* MYRIGHTS {name} {letters}\r\n");
+                    }
+                }
             }
             out += &ok("listed");
+        }
+        "MYRIGHTS" => {
+            let path = rest[0].text();
+            let letters = server.rights_of(&path);
+            if letters.starts_with("NO") || letters.starts_with("BAD") {
+                out += &format!("{tag} {letters}\r\n");
+            } else {
+                out += &format!("* MYRIGHTS {} {letters}\r\n", quoted(&path));
+                out += &ok("rights");
+            }
         }
         "NAMESPACE" => {
             out += &format!("* NAMESPACE {}\r\n", server.namespace);
