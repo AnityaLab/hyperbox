@@ -344,7 +344,10 @@ async fn a_trash_without_folders_gets_the_emails() {
     let moves = changes.iter().filter(|c| *c == "UID MOVE").count();
     assert_eq!(deletes, 4, "{changes:?}");
     assert_eq!(changes.len(), deletes + moves, "{changes:?}");
-    assert!(commands < 250, "{:?}", &app.imap.lock().log[from..]);
+    assert!(moves < 20, "{changes:?}");
+    // The sync reads the new mail of Trash in pages.
+    let limit = 250 + rows.len() / 5;
+    assert!(commands < limit, "{:?}", &app.imap.lock().log[from..]);
 }
 
 /// The app stops after the first group, and again after the first deleted folder.
