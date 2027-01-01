@@ -97,6 +97,8 @@ fn main() {
                     "qml/FolderToasts.qml",
                     "qml/FolderCreation.qml",
                     "qml/FolderRenaming.qml",
+                    "qml/FolderMoving.qml",
+                    "qml/FolderPlaces.qml",
                     "qml/NewFolderDialog.qml",
                     "qml/NewFolderPlace.qml",
                     "qml/SlowAnswer.qml",

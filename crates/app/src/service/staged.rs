@@ -558,6 +558,14 @@ impl MailSource for Staged {
         self.demo.create_folder(parent, name)
     }
 
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        self.demo.move_folder(folder, parent)
+    }
+
     fn rename_folder<'a>(
         &'a self,
         folder: &'a str,

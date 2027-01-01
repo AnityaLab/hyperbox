@@ -180,6 +180,11 @@ fn read(
         let mut inbox = 0;
         // The IMAP client has no rename yet.
         let renames = !matches!(account.mail.backend, MailBackend::Imap(_));
+        // The other providers have no move of a folder yet. The demo, a Gmail account, shows it.
+        let moves = matches!(
+            account.mail.backend,
+            MailBackend::Graph | MailBackend::Jmap { .. }
+        ) || account.settings["demo"] == true;
         let shown = mailbox::rows(&folders);
         for (at, row) in shown.iter().enumerate() {
             let q = mailbox::row_query(row, account, &folders);
@@ -206,7 +211,8 @@ fn read(
                 "path": row.path,
                 "holdsMail": row.folder.is_none_or(|f| f.holds_mail),
                 "hidden": row.hidden,
-                "menu": folder_menu::commands(&shown, at, renames, can.hides.contains(&account.id)),
+                "menu": folder_menu::commands(&shown, at, renames, moves, can.hides.contains(&account.id)),
+                "place": folder_menu::place(&shown, at, &folders).map_or(-1, |id| id.0),
                 "unopened": mailbox::folder_of(row, &folders).is_some_and(|f| unopened.contains(&f.id)),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
@@ -597,6 +603,54 @@ mod tests {
         let unopened: Vec<_> = rows.iter().filter(|r| r["unopened"] == true).collect();
         let labels: Vec<_> = unopened.iter().map(|r| &r["label"]).collect();
         assert_eq!(labels, ["Sent", "Travel"]);
+    }
+
+    #[test]
+    fn only_outlook_and_jmap_move_a_folder() {
+        let imap = MailBackend::Imap(hyperbox_core::contract::model::Endpoint {
+            host: "mail.example.com".into(),
+            port: 993,
+            security: hyperbox_core::contract::model::Security::Tls,
+            user: "me@example.com".into(),
+        });
+        let jmap = MailBackend::Jmap {
+            session: "https://jmap.example.com/session".into(),
+        };
+        for (backend, moves) in [
+            (MailBackend::Graph, true),
+            (jmap, true),
+            (MailBackend::GmailRest, false),
+            (imap, false),
+        ] {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let mut account =
+                crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+            account.mail.backend = backend.clone();
+            let id = store.add_account(&account).unwrap();
+            let mut travel = RemoteFolder::new("Travel", "Travel", None);
+            travel.rights.rename = true;
+            store.set_folders(id, &[travel]).unwrap();
+            let accounts = store.accounts().unwrap();
+            let can = Can {
+                hides: HashSet::new(),
+                creates: HashSet::new(),
+            };
+            let read = read(
+                &store,
+                &accounts,
+                &Marks::new(),
+                HashMap::new(),
+                &[],
+                &HashSet::new(),
+                &can,
+            )
+            .unwrap();
+            let rows = read["accounts"][0]["rows"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["label"] == "Travel").unwrap();
+            let menu = row["menu"].as_array().unwrap();
+            assert_eq!(menu.iter().any(|c| c["id"] == "move"), moves, "{backend:?}");
+            assert_eq!(row["place"], row["id"]);
+        }
     }
 
     #[test]
