@@ -82,7 +82,7 @@ Item {
         for (const child of item.children) { const hit = find(child, match); if (hit) return hit }
         return null
     }
-    function row(name) { return find(main.contentItem, i => i.line !== undefined && i.turn !== undefined && i.text === name && i.visible) }
+    function row(name) { return find(shell.folderPanel ?? main.contentItem, i => i.line !== undefined && i.turn !== undefined && i.text === name && i.visible) }
 
     // [name, what makes it, what must be true]
     readonly property var states: [
@@ -130,6 +130,12 @@ Item {
                 return
             }
             if (Date.now() - test.since < 900) return
+            // A window with no place for the folders has them in a panel over the list.
+            if (!test.at && !test.made && !test.shell.panelShown) {
+                test.shell.focusFolders()
+                test.since = Date.now()
+                return
+            }
             const [name, make, ready] = test.states[test.at]
             if (!test.made) {
                 make()
