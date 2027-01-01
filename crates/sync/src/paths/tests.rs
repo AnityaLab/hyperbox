@@ -377,7 +377,8 @@ fn the_ids_change_only_with_the_plan() {
 #[test]
 fn a_waiting_rename_of_an_older_version_stays() {
     let (s, _, dir) = world();
-    let old = "ALTER TABLE folder_renames DROP COLUMN plan; PRAGMA user_version = 25;";
+    let old = "DROP TABLE no_folder_in_trash; ALTER TABLE folder_renames DROP COLUMN plan;
+         PRAGMA user_version = 26;";
     s.queue.conn.execute_batch(old).unwrap();
     drop(s);
     let queue = Queue::open(&dir.path().join("q.sqlite3")).unwrap();

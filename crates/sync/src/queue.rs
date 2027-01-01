@@ -19,7 +19,7 @@ use crate::{OutboxId, OutboxItem, OutboxState};
 use hyperbox_core::contract::source::SyncCursor;
 
 /// The newest schema of the queue file that this build reads and writes.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 29;
 
 const SCHEMA: &str = "
 CREATE TABLE actions (
@@ -337,6 +337,9 @@ impl Queue {
             if version < 27 {
                 tx.execute_batch(crate::paths::SCHEMA).db()?;
             }
+            if version < 29 {
+                tx.execute_batch(crate::folder_moves::SCHEMA_29).db()?;
+            }
             if tx
                 .prepare("PRAGMA foreign_key_check")
                 .db()?
@@ -369,6 +372,7 @@ impl Queue {
         )
         .db()?;
         tx.execute_batch(crate::label_deletes::RELEASE_ALL).db()?;
+        tx.execute_batch(crate::folder_moves::RELEASE_ALL).db()?;
         crate::progress::recover(&tx)?;
         tx.commit().db()?;
         conn.pragma_update(None, "foreign_keys", true).db()?;
@@ -1008,6 +1012,7 @@ impl Queue {
             "folder_moves",
             "label_deletes",
             "label_delete_emails",
+            "no_folder_in_trash",
             "older",
             "draft_imports",
             "draft_retirements",
@@ -1359,7 +1364,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(&format!(
-            "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE no_folder_in_trash; DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread; DROP TABLE actions;
              {}
              PRAGMA user_version=12;
@@ -1436,7 +1441,7 @@ mod tests {
         drop(Queue::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
-            "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
+            "DROP TABLE no_folder_in_trash; DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies; ALTER TABLE moves DROP COLUMN gmail;
              ALTER TABLE move_plan DROP COLUMN thread;
              PRAGMA user_version=11;
              INSERT INTO draft_mirrors(account,key,revision,deleted,pending,first_pending,due,attempted,location_revision,location) VALUES
@@ -1555,7 +1560,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE no_folder_in_trash; DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; DROP TABLE imip_sent;
                  PRAGMA user_version=6;",
@@ -1589,7 +1594,7 @@ mod tests {
         queue
             .conn
             .execute_batch(
-                "DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
+                "DROP TABLE no_folder_in_trash; DROP TABLE label_deletes; DROP TABLE label_delete_emails; DROP TABLE folder_moves; DROP TABLE folder_renames; DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; DROP TABLE deletes; DROP TABLE gmail_copies;
                  DROP TABLE move_plan; DROP TABLE move_keys; DROP TABLE moves; DROP TABLE invitation_mails; DROP TABLE invitations;
                  DROP TABLE own_answers; PRAGMA user_version=7;",
             )

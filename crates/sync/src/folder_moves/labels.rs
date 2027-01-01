@@ -33,6 +33,12 @@ impl FolderMove {
             parent,
             back,
             attempts: 0,
+            // A delete in groups waited for its undo.
+            next_at: if self.kind == Kind::Groups {
+                0
+            } else {
+                self.next_at
+            },
             ..self
         }
     }

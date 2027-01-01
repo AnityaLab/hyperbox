@@ -571,6 +571,7 @@ impl Worker {
     /// be ready.
     pub(crate) async fn slice(&self, batch: &mut Batch) -> Result<bool> {
         self.signals.take_kick();
+        self.delete_in_groups().await?;
         if self.two_lanes() {
             self.slice_of_drafts().await?;
             return Ok(false);
@@ -673,12 +674,16 @@ impl Worker {
         if self.is_blocked(Service::Mail) {
             return Ok(None);
         }
+        let account = self.account;
+        let rounds = move |s: &mut State| crate::folder_moves::next_round_due(s, account);
+        let rounds = self.db.call(rounds).await?;
         let drafts = self.next_draft().await?;
+        let mine = [rounds, drafts].into_iter().flatten().min();
         if self.two_lanes() {
-            return Ok(drafts);
+            return Ok(mine);
         }
         let jobs = self.next_change().await?;
-        Ok([jobs, drafts].into_iter().flatten().min())
+        Ok([jobs, mine].into_iter().flatten().min())
     }
 
     /// The next due server draft.

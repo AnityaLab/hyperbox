@@ -14,8 +14,10 @@
 //! place that another one leaves.
 //!
 //! A delete in an account with real folders is a move into Trash, and its undo a move back, so
-//! both are rows here too ([`Kind`], [`trash`]). What is special for labels is in [`labels`].
+//! both are rows here too ([`Kind`], [`trash`]). Where Trash takes no folder, the row is the one of
+//! [`groups`]. What is special for labels is in [`labels`].
 
+mod groups;
 mod labels;
 mod trash;
 
@@ -38,6 +40,10 @@ use crate::label_deletes::has_labels;
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
 
+pub use groups::{DeleteWay, way};
+pub(crate) use groups::{
+    RELEASE_ALL, SCHEMA as SCHEMA_29, next_due as next_round_due, release, release_name,
+};
 pub(crate) use labels::is_half;
 pub(crate) use trash::{delete, has_name, restore};
 
@@ -75,6 +81,10 @@ enum Kind {
     Restore,
     /// Of a label whose move to another place went out and is perhaps not finished.
     Detour,
+    /// A delete in [`groups`] that the person can still undo.
+    Groups,
+    /// The same, and its emails go.
+    Emptying,
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +115,9 @@ impl FolderMove {
                 0 => Kind::Move,
                 1 => Kind::Trash,
                 2 => Kind::Restore,
-                _ => Kind::Detour,
+                3 => Kind::Detour,
+                4 => Kind::Groups,
+                _ => Kind::Emptying,
             },
             name: row.get(8)?,
             back: row.get(9)?,
@@ -283,6 +295,7 @@ pub(crate) fn start(
     // The queue first: after a stop between the two, the next sync puts the move in the store.
     let waiting = s.queue.folder_moves(account)?;
     match waiting.into_iter().find(|m| m.remote_id == now.remote_id) {
+        Some(row) if row.kind == Kind::Emptying => return Err(groups::goes()),
         Some(row) if !row.sent && row.old_parent == place => s.queue.end_folder_move(row.id)?,
         Some(row) => {
             let row = if has_labels(s, account)? {
@@ -368,6 +381,10 @@ fn possible(folders: &[Folder], waiting: Vec<FolderMove>) -> Vec<FolderMove> {
             f.parent.clone_from(&row.old_parent);
         }
     }
+    // The server never hears of a place for these.
+    let waiting: Vec<FolderMove> = (waiting.into_iter())
+        .filter(|row| !row.kind.is_in_groups())
+        .collect();
     // Trash takes each folder: one that has the name of another one gets a free name.
     let can = |row: &&FolderMove| {
         row.kind == Kind::Trash || movable(&server, &row.remote_id, row.parent.as_deref()).is_ok()
@@ -517,7 +534,7 @@ fn refuse(s: &mut State, account: AccountId, sent: &FolderMove) -> Result<Option
     let folders = s.store.folders(account)?;
     let mut list = as_remote(&folders);
     // A move that waited when the person deleted the folder still has to go out.
-    let to_back = row.kind == Kind::Trash
+    let to_back = row.kind.is_delete()
         && row.back != row.old_parent
         && fits(&list, &row.remote_id, row.back.as_deref());
     // Until the next list says where the server has it.
@@ -649,6 +666,7 @@ impl Worker {
                 Ok(folder.map(|folder| Answer { folder, was }))
             }
             Kind::Restore => self.ask_to_restore(sent).await.map(Some),
+            Kind::Groups | Kind::Emptying => unreachable!("`possible` leaves these out"),
         }
     }
 
@@ -707,9 +725,13 @@ impl Worker {
         for id in deletes.await? {
             self.refuse_label_delete(id, &error).await?;
         }
+        let refusal = error.clone();
         let told = self
             .db
             .call(move |s| {
+                if sent.kind == Kind::Trash {
+                    groups::remember(s, account, &refusal)?;
+                }
                 let Some(folder) = refuse(s, account, &sent)? else {
                     return Ok(None);
                 };
@@ -730,7 +752,7 @@ impl Worker {
                     name,
                     parent,
                 },
-                Kind::Trash => Event::FolderDeleteRefused {
+                Kind::Trash | Kind::Groups | Kind::Emptying => Event::FolderDeleteRefused {
                     account,
                     folder,
                     name,
