@@ -52,7 +52,9 @@ use std::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use hyperbox_core::contract::Result;
-use hyperbox_core::contract::model::{Account, AccountId, FolderId, Timestamp};
+use hyperbox_core::contract::model::{
+    Account, AccountId, Folder, FolderId, MailBackend, Timestamp,
+};
 use hyperbox_core::contract::query::{Clause, Query, State, Term};
 use hyperbox_core::contract::source::DraftMirror;
 use hyperbox_core::contract::store::Store;
@@ -114,6 +116,36 @@ fn new_since(account: AccountId, mark: Timestamp) -> Query {
     q
 }
 
+/// The sign that an IMAP server has between a Folder and the one inside it, as its ids show it: no
+/// name can have it. `None` when no Folder shows it, and for "/", which makes a path anyway.
+fn separator(account: &Account, folders: &[Folder]) -> Option<char> {
+    if !matches!(account.mail.backend, MailBackend::Imap(_)) {
+        return None;
+    }
+    let sign = |f: &Folder| {
+        let parent = folders.iter().find(|p| Some(p.id) == f.parent)?;
+        f.remote_id.strip_prefix(&parent.remote_id)?.chars().next()
+    };
+    folders.iter().find_map(sign).filter(|&c| c != '/')
+}
+
+/// The most characters in a name. Gmail counts the whole path.
+fn name_limit(account: &Account) -> u32 {
+    match account.mail.backend {
+        MailBackend::GmailRest => 225,
+        _ => 255,
+    }
+}
+
+/// What the servers let a person do with the folder list.
+#[derive(Default)]
+struct Can {
+    /// The Accounts whose provider can hide a Folder.
+    hides: HashSet<AccountId>,
+    /// The Accounts that take a new Folder at the top level.
+    creates: HashSet<AccountId>,
+}
+
 /// The sidebar's mailboxes and counts, from the store.
 fn read(
     store: &dyn Store,
@@ -122,8 +154,7 @@ fn read(
     mut drafts: HashMap<AccountId, u32>,
     copies: &[(AccountId, String, String)],
     unopened: &HashSet<FolderId>,
-    // The Accounts whose provider can hide a Folder.
-    hides: &HashSet<AccountId>,
+    can: &Can,
 ) -> Result<Value> {
     for (account, count) in store.draft_counts(copies)? {
         *drafts.entry(account).or_default() += count;
@@ -163,7 +194,7 @@ fn read(
                 "path": row.path,
                 "holdsMail": row.folder.is_none_or(|f| f.holds_mail),
                 "hidden": row.hidden,
-                "menu": folder_menu::commands(&shown, at, hides.contains(&account.id)),
+                "menu": folder_menu::commands(&shown, at, can.hides.contains(&account.id)),
                 "unopened": mailbox::folder_of(row, &folders).is_some_and(|f| unopened.contains(&f.id)),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
@@ -193,6 +224,9 @@ fn read(
             "new": new,
             "unified": mailbox::in_unified(account),
             "listed": !folders.is_empty(),
+            "creates": can.creates.contains(&account.id),
+            "separator": separator(account, &folders).map_or_else(String::new, String::from),
+            "nameLimit": name_limit(account),
             "rows": rows,
         }));
     }
@@ -277,9 +311,18 @@ async fn load(s: &'static Service, marks: Marks) -> String {
             })
             .collect();
         let unopened = s.engine.unopened();
-        let ids = accounts.iter().map(|a| a.id);
-        let hides = ids.filter(|&id| s.engine.hides_folders(id)).collect();
-        s.read(move |store| read(store, &accounts, &marks, local, &copies, &unopened, &hides))
+        let of = |can: &dyn Fn(AccountId) -> bool| -> HashSet<_> {
+            accounts
+                .iter()
+                .map(|a| a.id)
+                .filter(|&id| can(id))
+                .collect()
+        };
+        let can = Can {
+            hides: of(&|id| s.engine.hides_folders(id)),
+            creates: of(&|id| s.engine.creates_folders(id)),
+        };
+        s.read(move |store| read(store, &accounts, &marks, local, &copies, &unopened, &can))
             .await
     }
     .await
@@ -429,7 +472,7 @@ mod tests {
             HashMap::new(),
             &[],
             &HashSet::new(),
-            &HashSet::new(),
+            &Can::default(),
         )
         .unwrap();
         let rows = read["accounts"][0]["rows"].as_array().unwrap();
@@ -485,7 +528,7 @@ mod tests {
             HashMap::new(),
             &[],
             &HashSet::new(),
-            &HashSet::new(),
+            &Can::default(),
         )
         .unwrap();
         let mut shown = Vec::new();
@@ -532,7 +575,7 @@ mod tests {
             HashMap::new(),
             &[],
             &closed,
-            &HashSet::new(),
+            &Can::default(),
         )
         .unwrap();
         let entry = &read["accounts"][0];
@@ -544,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_account_that_hides_folders_has_commands_for_them() {
+    fn each_account_has_the_commands_that_its_server_takes() {
         let mut store = SqliteStore::in_memory().unwrap();
         for n in 1..=2 {
             let address = format!("me{n}@example.com");
@@ -560,6 +603,10 @@ mod tests {
             store.set_folders(account, &remote).unwrap();
         }
         let accounts = store.accounts().unwrap();
+        let can = Can {
+            hides: HashSet::from([accounts[0].id]),
+            creates: HashSet::from([accounts[1].id]),
+        };
         let read = read(
             &store,
             &accounts,
@@ -567,7 +614,7 @@ mod tests {
             HashMap::new(),
             &[],
             &HashSet::new(),
-            &HashSet::from([accounts[0].id]),
+            &can,
         )
         .unwrap();
         let rows = |account: usize| {
@@ -579,7 +626,10 @@ mod tests {
         assert_eq!(sent["menu"], json!([]));
         assert_eq!(
             travel["menu"],
-            json!([{ "id": "hide", "folders": [travel["id"]] }])
+            json!([
+                { "id": "create", "folders": [travel["id"]] },
+                { "id": "hide", "folders": [travel["id"]] }
+            ])
         );
         assert_eq!(
             old["menu"],
@@ -589,6 +639,38 @@ mod tests {
             (&travel["hidden"], &old["hidden"]),
             (&json!(false), &json!(true))
         );
-        assert!(rows(1).iter().all(|row| row["menu"] == json!([])));
+        let [_, travel, old] = rows(1);
+        assert_eq!(
+            (&travel["menu"], &old["menu"]),
+            (
+                &json!([{ "id": "create", "folders": [travel["id"]] }]),
+                &json!([])
+            )
+        );
+        let creates = [0, 1].map(|n| &read["accounts"][n]["creates"]);
+        assert_eq!(creates, [false, true]);
+    }
+
+    #[test]
+    fn a_folder_inside_another_shows_the_sign_that_no_name_can_have() {
+        let folder = |id: &str, parent: Option<&str>| RemoteFolder {
+            parent: parent.map(str::to_owned),
+            ..RemoteFolder::new(id, id, None)
+        };
+        let sign = |account: Account, remote: &[RemoteFolder]| {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let id = store.add_account(&account).unwrap();
+            let folders = store.set_folders(id, remote).unwrap();
+            separator(&store.accounts().unwrap()[0], &folders)
+        };
+        let imap = || crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let inside = |sep| folder(&format!("Work{sep}Acme"), Some("Work"));
+        let work = || folder("Work", None);
+        assert_eq!(sign(imap(), &[work(), inside(".")]), Some('.'));
+        assert_eq!(sign(imap(), &[work(), inside("/")]), None);
+        assert_eq!(sign(imap(), &[work(), folder("Work.Acme", None)]), None);
+        // The ids of this provider say nothing.
+        let gmail = crate::service::gmail_api_account("me@example.com", "Work", 1);
+        assert_eq!(sign(gmail, &[work(), inside("2")]), None);
     }
 }

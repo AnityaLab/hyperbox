@@ -14,7 +14,8 @@ import Hyperbox.Ui
 // An item is { label, hint, icon, account (tone 1 … 4), person, kbd, current, path, marks, off, side,
 // tip }; a `current` item (the thread's folder in the Move picker) shows a check. It and an `off` one
 // cannot be picked: `side` at its end and `tip`, its tooltip, say why. A folder has its `path` with
-// the `marks` of FolderPath in place of the label. A group without a title has no heading. Pickers
+// the `marks` of FolderPath in place of the label. `unmarked`: its label shows no match. `keep`: the
+// palette stays open when it is picked; while its work runs it is `busy`. A group without a title has no heading. Pickers
 // built on it set `prefix` ("Move to") and `placeholder`. Up and Down move the active item at once,
 // Enter picks it and closes, Esc closes and gives the focus back.
 T.Popup {
@@ -30,8 +31,12 @@ T.Popup {
     property string title: qsTr("Command palette")
     // One line under the input: why Enter does nothing.
     property string note
+    // The note says what is wrong with the typed text.
+    property bool noteDanger: false
     // No item is active at first.
     property bool still: false
+    // The work of a picked item runs: the items change around it, and it stays the active one.
+    property bool held: false
     // Under "No matches".
     property string emptyText: qsTr("Try a sender, a folder name, or an action like “archive”.")
     // The index of the active item, counted over all groups.
@@ -70,10 +75,11 @@ T.Popup {
     }
     function activate(index) {
         const item = items[index]
-        if (!item || item.current || item.off)
+        if (!item || item.current || item.off || item.busy)
             return
         activated(item)
-        close()
+        if (!item.keep)
+            close()
     }
 
     // The list's most height: 420 px, or 96 px above the window bottom in a low window. The input
@@ -111,8 +117,9 @@ T.Popup {
         Qt.callLater(toTop)
     }
     function toTop() { list.contentY = list.originY - list.topMargin }
-    onItemsChanged: start()
-    onStillChanged: start()
+    onItemsChanged: if (!held) start()
+    onStillChanged: if (!held) start()
+    onHeldChanged: if (!held) start()
     Component.onCompleted: if (activeIndex < 0) start()
 
     // .hb-palette: 560 px wide, 16 px from each side of a narrow window; centered, 96 px from the top. A modal
@@ -245,15 +252,15 @@ T.Popup {
                 Icon {
                     Layout.alignment: Qt.AlignTop
                     Layout.topMargin: 1
-                    name: "info"
+                    name: control.noteDanger ? "alert" : "info"
                     size: 15
-                    color: Theme.fgSubtle
+                    color: control.noteDanger ? Theme.danger : Theme.fgSubtle
                 }
                 Label {
                     objectName: "paletteNote"
                     Layout.fillWidth: true
                     style: Theme.text.row
-                    color: Theme.fgMuted
+                    color: control.noteDanger ? Theme.danger : Theme.fgMuted
                     wrapMode: Text.Wrap
                     text: control.note
                 }
@@ -321,6 +328,8 @@ T.Popup {
                         current: modelData.current ?? false
                         off: modelData.off ?? false
                         query: control.query
+                        unmarked: modelData.unmarked ?? false
+                        busy: modelData.busy ?? false
                         active: flatIndex === control.activeIndex
                         onClicked: control.activate(flatIndex)
                     }

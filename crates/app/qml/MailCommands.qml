@@ -65,6 +65,7 @@ Item {
                 .concat(select)
                 .concat(shell.folderGroupItems())
                 .concat(shell.folderMenuItems())
+                .concat(shell.newFolderItem())
                 .concat(shell.paneItems())
                 .concat([{id: "shortcuts", label: qsTr("Keyboard shortcuts"), icon: "keyboard", kbd: Keymap.hint("workspace.shortcuts"), run: () => commands.openShortcuts("palette")}])
             const folders = [{id: "folder:-1:inbox", label: qsTr("Unified Inbox"), icon: "inbox", run: () => shell.go(-1, "inbox")}]

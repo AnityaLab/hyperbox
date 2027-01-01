@@ -35,11 +35,15 @@ T.AbstractButton {
     // Mail: the hidden folders of the account, and whether they show.
     property int hiddenFolders: 0
     property bool hiddenOpen: false
+    // Mail: the account takes a new folder, and why not now ("" when it does).
+    property bool creates: false
+    property string createOff
     readonly property bool menuOpen: menu.item?.visible ?? false
 
     // A click or Enter or Space: the group opens or closes; with Alt, every group (`all`).
     signal switched(bool open, bool all)
     signal hiddenSwitched(bool open)
+    signal createRequested()
 
     // The last toggle came from a key: an open then scrolls the panel.
     property bool keyboard: false
@@ -80,7 +84,26 @@ T.AbstractButton {
         id: menu
         active: false
         sourceComponent: Menu {
-            onClosed: head.forceActiveFocus()
+            id: card
+            // The dialog of a new folder opens when the focus is back on the head.
+            property bool creating: false
+            onClosed: {
+                const create = creating
+                creating = false
+                head.forceActiveFocus()
+                if (create) head.createRequested()
+            }
+            MenuItem {
+                visible: head.creates
+                height: visible ? implicitHeight : 0
+                text: qsTr("New folder…")
+                icon.name: "folder-plus"
+                kbd: Keymap.hint("folders.create")
+                enabled: head.createOff === ""
+                reason: head.createOff
+                onTriggered: card.creating = true
+            }
+            MenuSeparator { visible: head.creates; height: visible ? implicitHeight : 0 }
             MenuItem {
                 visible: head.hiddenFolders > 0
                 height: visible ? implicitHeight : 0

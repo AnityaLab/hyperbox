@@ -5,6 +5,9 @@
 use crate::contract::source::RemoteFolder;
 use crate::contract::{Error, Result};
 
+/// The refusal of a name that a Folder has already.
+pub const EXISTS: &str = "A folder with this name exists already.";
+
 /// Looks for the Folder, makes it, and looks again when the answer does not say that it is there.
 /// `list` reads the Folders from the server, `is_it` knows the new one among them, and `make` gets
 /// the list from before.
@@ -22,9 +25,7 @@ where
 {
     let folders = list().await?;
     if folders.iter().any(&is_it) {
-        return Err(Error::Rejected(
-            "A folder with this name exists already.".into(),
-        ));
+        return Err(Error::Rejected(EXISTS.into()));
     }
     if let Some(parent) = parent {
         let Some(parent) = folders.iter().find(|f| f.remote_id == parent) else {

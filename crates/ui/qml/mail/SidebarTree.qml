@@ -1,4 +1,5 @@
 import QtQuick
+import QtQml.Models
 import Hyperbox.Ui
 
 // The mailboxes and the folders in the Sidebar's scroll: the lines of SidebarRows, with items for
@@ -41,7 +42,8 @@ Item {
 
     // The branch at this line opens or closes; `keys` are the folders to change.
     signal branchToggled(real account, var keys, bool open)
-    // A choice in the menu of a folder: its row, and the command of it.
+    // A choice in the menu of a folder: its row, and the command of it. A null row: a new folder at
+    // the top level of the account.
     signal folderCommand(real account, var row, var command)
 
     function at(id) { return order.has(id) ? lines[order.get(id)] : null }
@@ -71,7 +73,10 @@ Item {
         function onCountUnreadChanged() { tree.renew() }
         function onUnifiedChanged() { tree.renew() }
         function onOutboxChanged() { tree.renew() }
-        function onAskedChanged() { tree.asked = tree.sidebar.asked }
+        function onAskedChanged() {
+            tree.asked = tree.sidebar.asked
+            if (tree.asked?.made) tree.renew()
+        }
     }
     onBusyChanged: {
         // A pointer that leaves gives up the rows that stayed and the lines that waited.
@@ -92,7 +97,7 @@ Item {
     property bool own: false
     // The line whose arrow moves by a key: the scroll goes with it.
     property string opener
-    // The person hides or shows a folder (`Sidebar.asked`), until the rows have it. `landed` is the
+    // The person hides, shows or creates a folder (`Sidebar.asked`), until the rows have it. `landed` is the
     // same one while the lines change for it, and `goal` the line that comes on screen then.
     property var asked: null
     property var landed: null
@@ -102,6 +107,11 @@ Item {
         if (!stale) return
         stale = false
         const calm = takeRows()
+        // The rows can have a new folder before the answer to the person does.
+        if (asked?.made && rows.node(rows.accounts.find(a => a.id === asked.account), asked.key)) {
+            landed = asked
+            asked = null
+        }
         const now = rows.account?.id ?? -1
         const same = view === now
         rows.staying = busy && same ? lines.filter(line => line.kept) : []
@@ -142,7 +152,7 @@ Item {
             else if (goal !== "") reach(goal)
             place()
         }
-        if (landed) flash(landed.hidden ? "h:" + landed.account : goal)
+        if (landed) flash(landed.hidden ? "h:" + landed.account : goal, landed.made)
         landed = null
         if (focused === "") return
         // An open menu looks after the focus when it closes.
@@ -261,7 +271,7 @@ Item {
     function sameFolders(a, b) {
         if (a === b) return true
         return a.length === b.length && a.every((row, i) => row.id === b[i].id && row.key === b[i].key
-            && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail
+            && row.making === b[i].making && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail
             && (row.hidden === true) === (b[i].hidden === true))
     }
     function withNumbers(shown, fresh) {
@@ -582,8 +592,12 @@ Item {
     // of its own opens and closes. With `all`, a click only opens and closes, with everything inside.
     function activate(id, all) {
         const line = at(id)
-        if (!line) return
+        if (!line || line.making) return
         clicked = id
+        if (line.key === "new") {
+            if (!createOff(line.account)) folderCommand(line.account, null, { id: "create" })
+            return
+        }
         if (line.kind === "group" || line.bare || all && line.branch) return toggle(id, all)
         if (holding && line.row && !sidebar.accounts.some(a => a.id === line.account
                 && (a.rows ?? []).some(row => row.id === line.row.id && row.key === line.row.key))) {
@@ -639,8 +653,8 @@ Item {
         own = false
     }
 
-    // ---- The menu of a folder, and of the line of the hidden ones. Nothing opens on a line without
-    // a command.
+    // ---- The menu of a folder, of the line of the hidden ones and of the account (on the label
+    // "Folders"). Nothing opens on a line without a command.
     Loader {
         id: menu
         // The line that the menu is about, "" without one.
@@ -653,48 +667,88 @@ Item {
         sourceComponent: Menu {
             id: card
             property var items: []
+            // A choice that opens a dialog waits until the focus is back in the tree: the dialog
+            // gives the focus back to where it was.
+            property var next: null
             onClosed: {
-                const id = menu.lineId
+                const id = menu.lineId, run = next
+                next = null
                 menu.lineId = ""
                 tree.menuOpen = false
                 if (menu.focuses) tree.focusLine(id, false, menu.byKey ? Qt.TabFocusReason : Qt.PopupFocusReason)
+                if (run) run()
             }
             Instantiator {
                 model: card.items
-                delegate: MenuItem {
-                    required property var modelData
-                    text: modelData.label
-                    icon.name: modelData.icon
-                    checkable: modelData.checked !== undefined
-                    checked: modelData.checked ?? false
-                    onTriggered: modelData.run()
+                delegate: DelegateChooser {
+                    role: "kind"
+                    DelegateChoice { roleValue: "line"; delegate: MenuSeparator {} }
+                    DelegateChoice {
+                        delegate: MenuItem {
+                            required property var modelData
+                            text: modelData.label
+                            icon.name: modelData.icon
+                            kbd: modelData.kbd ?? ""
+                            reason: modelData.reason ?? ""
+                            enabled: reason === ""
+                            checkable: modelData.checked !== undefined
+                            checked: modelData.checked ?? false
+                            onTriggered: modelData.later ? card.next = modelData.run : modelData.run()
+                        }
+                    }
                 }
                 onObjectAdded: (index, item) => card.insertItem(index, item)
                 onObjectRemoved: (index, item) => card.removeItem(item)
             }
         }
     }
+    // Why the account cannot create a folder now, "" when it can.
+    function createOff(account) { return sidebar.accounts.find(a => a.id === account)?.createOff ?? "" }
+    function createItem(account, label, run) {
+        return { kind: "item", label, icon: "folder-plus", kbd: Keymap.hint("folders.create"), reason: createOff(account), later: true, run }
+    }
+    // The items for a line, with { kind: "line" } between two groups of them.
+    function itemsOf(id) {
+        const line = at(id)
+        const hidden = (open, run) => ({ kind: "item", label: qsTr("Show hidden folders"), icon: "eye", checked: open, run })
+        if (line?.key === "hidden") return [hidden(line.open, () => toggle(id))]
+        if (line?.kind === "label" || line?.key === "new") {
+            const entry = rows.account
+            if (!entry) return []
+            return grouped([
+                entry.creates ? [createItem(entry.id, qsTr("New folder…"), () => folderCommand(entry.id, null, { id: "create" }))] : [],
+                rows.hiddenOf(entry).length ? [hidden(rows.isOpen(entry.id, "hidden"), () => toggle("h:" + entry.id))] : []
+            ])
+        }
+        if (line?.kind !== "row") return []
+        const commands = FolderCommands.of(line.row).map(({ label, icon, command }) => {
+            const run = () => folderCommand(line.account, line.row, command)
+            return command.id === "create" ? createItem(line.account, label, run) : { kind: "item", label, icon, run }
+        })
+        return grouped([commands.filter(item => item.later), commands.filter(item => !item.later)])
+    }
+    function grouped(groups) {
+        return groups.filter(group => group.length).reduce((all, group) => all.length ? all.concat({ kind: "line" }, group) : group, [])
+    }
     // `point`: where the pointer is in the row, null for a key.
     function openMenu(id, point) {
-        const line = at(id)
-        if (line?.kind !== "row") return
-        const items = line.key === "hidden"
-            ? [{ label: qsTr("Show hidden folders"), icon: "eye", checked: line.open, run: () => toggle(id) }]
-            : FolderCommands.of(line.row).map(({ label, icon, command }) => ({ label, icon, run: () => folderCommand(line.account, line.row, command) }))
+        const items = itemsOf(id)
         if (!items.length) return
         menu.active = true
         menu.item.items = items
         menu.lineId = id
         menu.byKey = !point
-        menu.focuses = menu.byKey || inside
+        menu.focuses = (menu.byKey || inside) && stops(at(id))
         menuOpen = true
         const row = slots.get(id).face
         if (point) menu.item.popup(row, point.x, point.y)
         else menu.item.popupFromKeyboard(row)
     }
 
-    // ---- The line that a command changed answers once: its hover fill, which goes again.
+    // ---- The line that a command changed answers once: its hover fill, or the accent for a new
+    // folder, which goes again.
     property string flashed
+    property bool flashedNew: false
     property real glow: 0
     SequentialAnimation {
         id: answer
@@ -707,9 +761,10 @@ Item {
             easing.bezierCurve: Theme.easing.standard
         }
     }
-    function flash(id) {
+    function flash(id, made = false) {
         if (reduced || !order.has(id)) return
         flashed = id
+        flashedNew = made
         answer.restart()
     }
 
@@ -909,7 +964,7 @@ Item {
                 visible: tree.glow > 0 && slot.lineId === tree.flashed
                 anchors.fill: row
                 radius: Theme.radiusMd
-                color: tree.sidebar.island ? Theme.surfaceHover : Theme.navHover
+                color: tree.flashedNew ? Theme.accentSoft : tree.sidebar.island ? Theme.surfaceHover : Theme.navHover
                 opacity: tree.glow
             }
             SidebarItem {
@@ -928,7 +983,10 @@ Item {
                 text: line?.name ?? ""
                 leftPadding: slot.mixed(slot.was?.pad ?? 0, line?.pad ?? 10)
                 current: line !== null && tree.sidebar.isSelected(line.account, line.mailbox, line.folder)
-                quiet: line?.bare ?? false
+                quiet: line !== null && (line.bare || line.quiet)
+                health: line?.making ? "syncing" : ""
+                healthText: qsTr("Creating the folder…")
+                offReason: line?.key === "new" ? tree.createOff(line.account) : ""
                 unread: line?.strong ?? false
                 count: line?.count ?? 0
                 countUnread: line?.unread ?? false
@@ -947,7 +1005,8 @@ Item {
                 problem: line?.problem || (current ? tree.problem : "")
                 mark: slot.lineId === tree.found && tree.found !== "" ? tree.mark : []
                 spoken: line ? line.path.join(", ") : ""
-                tip: line && line.path.length > 1 ? line.path.join(" › ") : nameCut ? text : ""
+                tip: line && line.path.length > 1 ? line.path.join(" › ") : nameCut || line?.key === "new" ? text : ""
+                tipKbd: line?.key === "new" ? Keymap.hint("folders.create") : ""
                 tipBelow: tree.sidebar.fill
                 Accessible.role: Accessible.TreeItem
                 Accessible.expandable: branch
@@ -1015,6 +1074,9 @@ Item {
                 onMenuOpenChanged: tree.menuOpen = menuOpen
                 onFocusChanged: slot.focusMoved()
                 onActiveFocusChanged: tree.inside = activeFocus
+                creates: slot.account?.creates ?? false
+                createOff: slot.account?.createOff ?? ""
+                onCreateRequested: tree.folderCommand(line.account, null, { id: "create" })
                 hiddenFolders: line?.hidden ?? 0
                 hiddenOpen: line?.hiddenOpen ?? false
                 onSwitched: (open, all) => tree.toggleTo(slot.lineId, open, all)
@@ -1028,12 +1090,35 @@ Item {
         id: labelSlot
         // .hb-sidebar__label: padding 14px 10px 4px, 500 12px/16px, fg-subtle.
         Slot {
+            id: slot
             kind: "label"
+            face: label
+            readonly property bool commands: tree.sidebar.account?.creates ?? false
+            HoverHandler { id: over }
+            TapHandler {
+                acceptedButtons: Qt.RightButton
+                onTapped: eventPoint => tree.openMenu(slot.lineId, slot.mapToItem(label, eventPoint.position))
+            }
             Label {
+                id: label
                 anchors { left: parent.left; leftMargin: 10; top: parent.top; topMargin: 14 }
                 style: Theme.text.labelSm
                 color: Theme.fgSubtle
                 text: qsTr("Folders")
+            }
+            IconButton {
+                objectName: "folderActions"
+                visible: slot.commands
+                anchors { right: parent.right; rightMargin: 4; verticalCenter: label.verticalCenter }
+                size: "sm"
+                onNav: !tree.sidebar.island
+                // The tree is one Tab stop: the keys have the shortcut and the command palette.
+                focusPolicy: Qt.NoFocus
+                active: slot.lineId !== "" && slot.lineId === menu.lineId
+                opacity: over.hovered || active ? 1 : 0
+                icon.name: "more"
+                text: qsTr("Folder actions")
+                onClicked: tree.openMenu(slot.lineId, mapToItem(label, 0, height + Theme.space1))
             }
         }
     }
