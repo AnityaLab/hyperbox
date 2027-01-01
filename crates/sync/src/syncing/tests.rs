@@ -192,6 +192,7 @@ impl World {
         let target = Target {
             remote_id: id.into(),
             header: None,
+            change: None,
         };
         let conn = &self.s.queue.conn;
         crate::jobs::insert(

@@ -54,6 +54,9 @@ pub enum Trouble {
     Cut,
 }
 
+/// What another program does.
+type Change = Box<dyn FnOnce(&mut Mailbox) + Send>;
+
 #[derive(Default)]
 pub struct Mailbox {
     /// The labels of each Message.
@@ -70,6 +73,12 @@ pub struct Mailbox {
     pub fail_next_read: Option<u16>,
     /// The pages of `messages.list`.
     pub lists: ListPages<Mailbox>,
+    /// `(request, change)`: another program's change right before the next such request.
+    pub before: Option<(String, Change)>,
+    /// An older sign-in, which may not delete for good.
+    pub keeps_mail: bool,
+    /// `messages.list` still gives these Messages in the trash.
+    pub old_trash: BTreeSet<String>,
     /// Before each answer.
     pub delay: Duration,
     /// Method and path below `users/me/`.
@@ -109,7 +118,14 @@ impl Mailbox {
         if add.contains(&"TRASH") {
             labels.remove("INBOX");
         }
-        if *labels != before {
+        let (removed, added) = (
+            before.difference(labels).next().is_some(),
+            labels.difference(&before).next().is_some(),
+        );
+        if removed {
+            self.record("labelsRemoved", id);
+        }
+        if added {
             self.record("labelsAdded", id);
         }
     }
@@ -226,6 +242,24 @@ impl Mailbox {
                 };
                 (units, self.message(id, &format))
             }
+            ("DELETE", ["messages", _]) | ("POST", ["messages", "batchDelete"])
+                if self.keeps_mail =>
+            {
+                let refused = "Request had insufficient authentication scopes.";
+                (10, google_error(403, "insufficientPermissions", refused))
+            }
+            ("POST", ["messages", "batchDelete"]) => {
+                let ids = request.body["ids"].as_array().into_iter().flatten();
+                let ids: Vec<&str> = ids.filter_map(Value::as_str).collect();
+                self.batches.push(ids.len());
+                if ids.is_empty() || ids.len() > 1000 {
+                    (50, invalid("ids"))
+                } else {
+                    // Google: "Provides no guarantees that messages were not already deleted".
+                    ids.iter().for_each(|id| self.delete(id));
+                    (50, (204, Value::Null))
+                }
+            }
             ("DELETE", ["messages", id]) => {
                 let known = self.messages.contains_key(*id);
                 self.delete(id);
@@ -283,9 +317,28 @@ impl Mailbox {
         let since = number("startHistoryId").unwrap_or(1000).max(1000) - 1000;
         let from = number("pageToken").unwrap_or(since);
         let to = (from + HISTORY_PAGE).min(self.history.len());
+        let kinds: Vec<&String> = (request.query.iter())
+            .filter_map(|(key, value)| (key == "historyTypes").then_some(value))
+            .collect();
+        let of_kind = |record: &&Value| {
+            // `labelRemoved` gives `labelsRemoved`.
+            let listed = |kind: &&String| {
+                let key = match kind.as_str() {
+                    "messageAdded" => "messagesAdded",
+                    "messageDeleted" => "messagesDeleted",
+                    "labelAdded" => "labelsAdded",
+                    _ => "labelsRemoved",
+                };
+                record.get(key).is_some()
+            };
+            kinds.is_empty() || kinds.iter().any(listed)
+        };
+        let records: Vec<&Value> = (self.history.get(from..to).into_iter().flatten())
+            .filter(of_kind)
+            .collect();
         let mut page = json!({
             "historyId": self.history_id().to_string(),
-            "history": self.history.get(from..to),
+            "history": records,
         });
         if to < self.history.len() {
             page["nextPageToken"] = json!(to.to_string());
@@ -302,7 +355,8 @@ impl Mailbox {
             return invalid("Invalid label");
         }
         let shown = |labels: &BTreeSet<String>| wanted.iter().all(|label| labels.contains(*label));
-        let found = (self.messages.iter()).filter(|(_, labels)| shown(labels));
+        let old = |id: &String| wanted == ["TRASH"] && self.old_trash.contains(id);
+        let found = (self.messages.iter()).filter(|(id, labels)| shown(labels) || old(id));
         let ids: Vec<&String> = found.map(|(id, _)| id).collect();
         let from = number("pageToken").unwrap_or(0).min(ids.len());
         let to = (from + number("maxResults").unwrap_or(100)).min(ids.len());
@@ -440,6 +494,10 @@ fn serve(connection: TcpStream, mailbox: &Mutex<Mailbox>) -> std::io::Result<()>
         let (delay, retry_after, (status, body)) = {
             let mut mailbox = lock(mailbox);
             (mailbox.requests).push(format!("{} {}", request.method, request.path));
+            let sent = format!("{} {}", request.method, request.path);
+            if let Some((_, change)) = mailbox.before.take_if(|(before, _)| *before == sent) {
+                change(&mut mailbox);
+            }
             let mut trouble = None;
             if request.method == "GET" {
                 if request.path.starts_with("messages/") {

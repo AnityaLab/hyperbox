@@ -14,7 +14,8 @@
 //! - `sync_total`: Google's estimate for the window's query, or the profile's total.
 //! - `apply`: `messages.modify` for flag changes and moves, `messages.trash` for the trash. A
 //!   permanent delete looks at the labels first, then `messages.delete`. `apply_all` sends many
-//!   equal changes with `messages.batchModify` (module `many`).
+//!   equal changes with `messages.batchModify` (module `many`), and many permanent deletes with
+//!   `messages.batchDelete` (module `deletes`).
 //! - `send` ([`MailSubmission`]): `messages.send` with the raw message in base64url and the
 //!   thread id of a reply. Gmail keeps the Sent copy: [`SentCopy::ServerKept`] with its id.
 //! - `append`: `messages.insert` with the Folder label and the flag labels, dated by the Date
@@ -33,6 +34,9 @@
 
 pub mod calendar;
 mod cursor;
+mod deletes;
+#[cfg(test)]
+mod deletes_tests;
 mod drafts;
 mod error;
 mod http;
@@ -98,6 +102,8 @@ pub struct GmailSource {
     /// Days a full sync goes back; `None`: all mail.
     window: Option<u32>,
     trash_batch: Mutex<TrashBatch>,
+    /// Where the deletes start to read the history (module `deletes`).
+    history: Mutex<Option<String>>,
 }
 
 impl GmailSource {
@@ -109,6 +115,7 @@ impl GmailSource {
             api: Api::new(token, base_url)?,
             window: None,
             trash_batch: Mutex::default(),
+            history: Mutex::default(),
         })
     }
 
@@ -239,7 +246,10 @@ impl GmailSource {
                     page,
                 }),
                 window,
-            ) if saved == window => sync::history(&self.api, window, history_id, page, limit).await,
+            ) if saved == window => {
+                self.note_history(Some(history_id.clone()));
+                sync::history(&self.api, window, history_id, page, limit).await
+            }
             // Older windowed versions used a plain history cursor and excluded spam and trash.
             // Backfill in place, retaining the start of history so changes during the migration replay.
             (
@@ -330,11 +340,7 @@ impl GmailSource {
     async fn apply_action(&self, action: &Action) -> Result<Applied> {
         match LabelChange::of(action) {
             Ok((id, change)) => self.change_one(&change, id, Lane::Now).await,
-            Err(id) => match self.api.delete_message(id, labels::in_trash_or_spam).await {
-                Ok(true) | Err(Error::NotFound(_)) => Ok(Applied::Gone),
-                Ok(false) => Ok(Applied::Unchanged),
-                Err(e) => Err(e),
-            },
+            Err(id) => self.delete_one(id, Lane::Now).await,
         }
     }
 

@@ -57,8 +57,8 @@ struct Mailbox {
 }
 
 /// The ids of the folders that Hyperbox shows as Trash and Spam.
-pub(crate) async fn trash_and_spam(api: &Api) -> Result<Vec<String>> {
-    let folders = folders(api, Lane::Now).await?.into_iter();
+pub(crate) async fn trash_and_spam(api: &Api, lane: Lane) -> Result<Vec<String>> {
+    let folders = folders(api, lane).await?.into_iter();
     Ok(folders
         .filter(|f| matches!(f.role, Some(FolderRole::Trash | FolderRole::Spam)))
         .map(|f| f.remote_id)

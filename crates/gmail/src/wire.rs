@@ -205,6 +205,12 @@ pub struct BatchModify<'a> {
     pub modify: Modify,
 }
 
+/// The body of `users.messages.batchDelete`.
+#[derive(Debug, Serialize)]
+pub struct BatchDelete<'a> {
+    pub ids: Vec<&'a str>,
+}
+
 /// The body of `users.messages.insert`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

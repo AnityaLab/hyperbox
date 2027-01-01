@@ -10,6 +10,7 @@ use hyperbox_conformance::gmail::FakeToken;
 use hyperbox_conformance::graph_mail::{
     FakeFolder, FakeGraphMail, Fault, INBOX, JUNK, MailState, PROJECTS, SENT, TOKEN, TRASH,
 };
+use hyperbox_conformance::listing::Refusal;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::model::{
     Account, AccountId, CredentialRef, FlagChanges, Flags, GrantId, MailBackend, MailSemantics,
@@ -569,6 +570,192 @@ async fn a_delete_without_a_clear_answer_is_not_done() {
     writes(&fake);
     assert_eq!(mail.apply(&delete("t1")).await.unwrap(), Applied::Gone);
     assert!(writes(&fake).is_empty());
+}
+
+// Many at once.
+
+fn deletes(ids: std::ops::Range<usize>) -> Vec<Action> {
+    ids.map(|n| delete(&format!("m{n:03}"))).collect()
+}
+
+/// A mailbox with the messages 0 to `n` in Deleted Items, each tenth one in Junk Email.
+async fn bins(n: usize) -> FakeGraphMail {
+    let fake = FakeGraphMail::start().await;
+    for n in 0..n {
+        let folder = if n % 10 == 9 { JUNK } else { TRASH };
+        let received = format!("2026-11-20T{:02}:{:02}:00Z", n / 60, n % 60);
+        fake.deliver(folder, &format!("m{n:03}"), "Hello", &received);
+    }
+    fake
+}
+
+/// The requests that the fake saw, without the ones for the folders.
+fn sent(fake: &FakeGraphMail) -> (usize, usize, usize) {
+    let seen = fake.take_seen();
+    let count = |test: &dyn Fn(&str) -> bool| seen.iter().filter(|s| test(&s.path)).count();
+    (
+        count(&|path| path.ends_with("/messages")),
+        count(&|path| path.ends_with("/$batch")),
+        count(&|path| path.contains("/messages/")),
+    )
+}
+
+#[tokio::test]
+async fn many_deletes_go_in_batches() {
+    let fake = bins(80).await;
+    let mail = source(&fake);
+    let results = mail.apply_all(&deletes(0..60), Priority::Bulk).await;
+    assert_eq!(results, vec![Ok(Applied::Gone); 60]);
+    assert_eq!(kept(&fake).len(), 20);
+    // 54 in Deleted Items and 6 in Junk Email: a page right before each batch, none alone.
+    assert_eq!(sent(&fake), (4, 4, 0));
+}
+
+/// Each answer is the one that the message gets alone.
+#[tokio::test]
+async fn a_batch_deletes_only_what_is_in_deleted_items_or_junk_email() {
+    let fake = bins(30).await;
+    fake.move_to("m003", INBOX);
+    fake.move_to("m009", PROJECTS);
+    fake.delete("m004");
+    // Another device, right after the first page.
+    fake.state().lists.change_after(1, |state| {
+        state.move_to("m005", INBOX);
+        state.move_to("m006", JUNK);
+        state.delete("m007");
+    });
+    fake.deliver(TRASH, "new", "Hello", "2026-11-21T09:00:00Z");
+    let results = source(&fake)
+        .apply_all(&deletes(0..25), Priority::Bulk)
+        .await;
+    for (n, result) in results.iter().enumerate() {
+        let expected = match n {
+            3 | 5 | 9 => Applied::Unchanged,
+            _ => Applied::Gone,
+        };
+        assert_eq!(*result, Ok(expected), "{n}");
+    }
+    let stay = [
+        "m003", "m005", "m009", "m025", "m026", "m027", "m028", "m029", "new",
+    ];
+    assert_eq!(kept(&fake), stay);
+}
+
+#[tokio::test]
+async fn a_refused_part_of_a_batch_is_about_its_own_message() {
+    let fake = bins(12).await;
+    for (id, status, code) in [
+        ("m001", 503, "ServiceUnavailable"),
+        ("m002", 403, "ErrorAccessDenied"),
+    ] {
+        let fault = Fault {
+            status,
+            retry_after: None,
+            code: Some(code),
+        };
+        fake.state().part_faults.insert(id.into(), fault);
+    }
+    let results = source(&fake)
+        .apply_all(&deletes(0..12), Priority::Bulk)
+        .await;
+    for (n, result) in results.iter().enumerate() {
+        match n {
+            1 => assert!(matches!(result, Err(Error::Server { .. })), "{result:?}"),
+            // Graph refused it in the batch and took it alone.
+            _ => assert_eq!(*result, Ok(Applied::Gone), "{n}"),
+        }
+    }
+    assert_eq!(kept(&fake), ["m001"]);
+}
+
+/// The request that ends the connection, before or after Graph did it, and a throttled part: what
+/// is done has its answer, and the next try finds the rest.
+#[tokio::test]
+async fn an_error_between_two_batches_keeps_what_is_done() {
+    for name in [
+        "page cut",
+        "page 429",
+        "cut before",
+        "cut after",
+        "503",
+        "429 in a part",
+    ] {
+        let fake = bins(60).await;
+        for n in (9..60).step_by(10) {
+            fake.move_to(&format!("m{n:03}"), TRASH);
+        }
+        let mail = source(&fake);
+        {
+            let mut state = fake.state();
+            match name {
+                "page cut" => state.lists.refuse(2, Refusal::Cut),
+                "page 429" => state.lists.refuse(2, Refusal::Throttled),
+                "cut before" => state.batches.refuse(2, Refusal::Cut),
+                "503" => state.batches.refuse(2, Refusal::Broken),
+                "cut after" => {
+                    state
+                        .batches
+                        .change_after(1, |state| state.lost_batches = 2);
+                }
+                _ => {
+                    let fault = Fault {
+                        status: 429,
+                        retry_after: Some("2"),
+                        code: Some("ApplicationThrottled"),
+                    };
+                    state.part_faults.insert("m025".into(), fault);
+                }
+            }
+        }
+        let results = mail.apply_all(&deletes(0..50), Priority::Bulk).await;
+        let done = results.iter().filter(|r| **r == Ok(Applied::Gone)).count();
+        let most = if name == "429 in a part" { 39 } else { 20 };
+        assert_eq!(done, most, "{name}");
+        let error = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+        match name {
+            "429 in a part" => assert!(
+                matches!(
+                    error,
+                    Error::Server {
+                        retry_after: Some(2),
+                        ..
+                    }
+                ),
+                "{error:?}"
+            ),
+            _ => assert!(error.is_transient(), "{name}: {error:?}"),
+        }
+        {
+            let mut state = fake.state();
+            state.batches = Default::default();
+            state.lists = Default::default();
+            state.lost_batches = 0;
+            state.part_faults.clear();
+        }
+        let again: Vec<Action> = (deletes(0..50).into_iter().zip(&results))
+            .filter(|(_, result)| result.is_err())
+            .map(|(action, _)| action)
+            .collect();
+        let results = mail.apply_all(&again, Priority::Bulk).await;
+        assert_eq!(results, vec![Ok(Applied::Gone); again.len()], "{name}");
+        assert_eq!(kept(&fake).len(), 10, "{name}");
+    }
+}
+
+/// Graph does not take the batch at all: each message goes alone.
+#[tokio::test]
+async fn without_batches_each_message_goes_alone() {
+    let fake = bins(8).await;
+    fake.state().lists.change_after(1, |state| {
+        state.faults.push_back(Fault {
+            status: 400,
+            retry_after: None,
+            code: Some("BadRequest"),
+        });
+    });
+    let results = source(&fake).apply_all(&deletes(0..8), Priority::Now).await;
+    assert_eq!(results, vec![Ok(Applied::Gone); 8]);
+    assert!(kept(&fake).is_empty());
 }
 
 // The engine.
