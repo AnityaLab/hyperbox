@@ -125,7 +125,7 @@ Item {
                 check(test.offers().includes("Clients"), "the folders: " + test.offers())
                 test.pick("receipts")
             } },
-            { what: "it is in Receipts", until: () => test.said("Moved 1 thread to Receipts") && shell.threads.rowOf(test.mail) < 0, then: () => test.pressZ() },
+            { what: "it is in Receipts", until: () => test.said("Moved to Receipts") && shell.threads.rowOf(test.mail) < 0, then: () => test.pressZ() },
             { what: "Undo of the move", until: () => shell.threads.rowOf(test.mail) >= 0, then: () => { shell.toast.dismiss(); test.openFolder(test.proton, test.legal) } },
 
             // The list of a label.

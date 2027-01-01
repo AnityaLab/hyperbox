@@ -407,8 +407,10 @@ Item {
         const open = !windowed && (shell.folderId >= 0 ? shell.folderId === folder.id
             : !shell.threads.searching && folder.role !== "" && folder.role === shell.mailbox && (folder.role !== "archive" || shell.scope >= 0))
         if (open) shell.keepOpen(thread)
-        const path = folder.path.length > 3 ? [folder.path[0], "…", folder.path[folder.path.length - 1]] : folder.path
-        file([thread], shell.thread.account.id, folder.id, path.join(" › "), false, open)
+        // `name` is the own name, or the whole path when another folder has that name.
+        const last = folder.path[folder.path.length - 1]
+        const name = folder.name !== last && folder.path.length > 3 ? [folder.path[0], "…", last].join(" › ") : folder.name
+        file([thread], shell.thread.account.id, folder.id, name, false, open)
     }
     function file(threads, account, folder, name, added, leaves = false) {
         shell.threads.fileThreads(JSON.stringify({ threads, account, folder, name, added, leaves }))
