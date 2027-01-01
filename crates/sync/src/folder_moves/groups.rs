@@ -306,6 +306,11 @@ impl Worker {
             Found::Jobs => return Ok(Some(row.attempts)),
             Found::Left { folders, less } => (folders, less),
         };
+        let attempts = if less { 1 } else { row.attempts + 1 };
+        if attempts >= MAX_ATTEMPTS {
+            // It ends here, so no more emails go.
+            return Ok(Some(attempts));
+        }
         let account = self.account;
         for remote_id in folders {
             let id = self.db.call(move |s| {
@@ -328,7 +333,7 @@ impl Worker {
                     .await?;
             }
         }
-        Ok(Some(if less { 1 } else { row.attempts + 1 }))
+        Ok(Some(attempts))
     }
 
     /// Deletes each folder that the server has nothing in, from the inside out. No change and no
