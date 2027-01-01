@@ -201,6 +201,9 @@ impl Worker {
         let remote_id = self
             .db
             .call(move |s| {
+                if crate::folder_moves::is_half(s, account)? {
+                    return Err(crate::folder_moves::not_finished());
+                }
                 let folders = s.store.folders(account)?;
                 let found = folders.into_iter().find(|f| f.id == folder);
                 let found =
@@ -216,6 +219,7 @@ impl Worker {
                 self.db
                     .call(move |s| s.queue.end_folder_rename(account))
                     .await?;
+                self.signals.kick();
                 return Err(error);
             }
         };
@@ -238,7 +242,10 @@ impl Worker {
             })
             .await?;
         self.emit(Event::ThreadsChanged { account });
-        if !done {
+        if done {
+            // A move of a label waits for the end of a rename.
+            self.signals.kick();
+        } else {
             // The next sync finishes it.
             self.signals.wake.notify_one();
         }
@@ -301,6 +308,8 @@ impl Worker {
         }
         self.db
             .call(move |s| s.queue.end_folder_rename(account))
-            .await
+            .await?;
+        self.signals.kick();
+        Ok(())
     }
 }
