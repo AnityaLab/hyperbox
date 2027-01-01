@@ -164,8 +164,7 @@ async fn an_error_between_two_groups_keeps_what_is_done() {
         let results = delete(&gmail, &actions[1000..]).await;
         assert!(results.iter().all(|r| *r == Ok(Applied::Gone)));
         assert_eq!(left(&server), (3000..3010).map(id).collect());
-        let single = server.mailbox().count("GET messages/*");
-        println!("{trouble:?}: {single} looks");
+        assert_eq!(server.mailbox().count("GET messages/*"), 0, "{trouble:?}");
     }
 }
 

@@ -101,7 +101,7 @@ pub struct GmailSource {
     /// Days a full sync goes back; `None`: all mail.
     window: Option<u32>,
     trash_batch: Mutex<TrashBatch>,
-    /// Where the last sync started to read the history.
+    /// Where the last sync started to read the history (module `deletes`).
     synced: Mutex<Option<String>>,
 }
 

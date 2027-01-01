@@ -36,7 +36,7 @@ fn alone() -> usize {
 }
 
 impl GmailSource {
-    /// A sync reads the history from here.
+    /// A sync reads the history from here, or it is the first look of this run.
     pub(crate) fn note_sync(&self, history_id: &str) {
         let mut synced = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
         *synced = Some(history_id.to_owned());
@@ -67,7 +67,11 @@ impl GmailSource {
         if part.len() >= FEW {
             let since = match self.last_sync() {
                 Some(since) => since,
-                None => sync::history_id(&self.api, lane).await?,
+                None => {
+                    let now = sync::history_id(&self.api, lane).await?;
+                    self.note_sync(&now);
+                    now
+                }
             };
             self.delete_together(part, &since, lane, results).await?;
             let open = part.iter().filter(|(at, _)| results[*at].is_none());
