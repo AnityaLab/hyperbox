@@ -124,7 +124,9 @@ impl World {
         let meta = crate::local::by_remote_id(self.s.store.as_ref(), self.account, id);
         let id = meta.unwrap().unwrap().id;
         let State { store, queue } = &mut self.s;
-        let deleted = queue.delete_forever(store.as_mut(), &[id], &[]).unwrap();
+        let deleted = queue
+            .delete_forever(store.as_mut(), &[id], &[], None)
+            .unwrap();
         assert!(deleted.error.is_none());
     }
 
@@ -824,7 +826,7 @@ fn an_older_queue_file_keeps_its_changes_and_notes_the_next_ones() {
     hold(&mut w, "Archive");
     w.change(star("m2", true));
     let conn = &w.s.queue.conn;
-    conn.execute_batch("DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; PRAGMA user_version = 19;")
+    conn.execute_batch("DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; PRAGMA user_version = 19;")
         .unwrap();
     let old = "UPDATE actions SET job = replace(job, ',\"found\":false', '')";
     conn.execute(old, []).unwrap();
@@ -861,7 +863,7 @@ fn a_queue_file_without_the_hidden_folders_keeps_what_waits() {
     let before = jobs(&w);
     assert_eq!(before.len(), 2);
     let conn = &w.s.queue.conn;
-    conn.execute_batch("DROP TABLE hidden_changes; PRAGMA user_version = 21;")
+    conn.execute_batch("DROP INDEX actions_by_change; ALTER TABLE actions DROP COLUMN change; DROP TABLE hidden_changes; PRAGMA user_version = 21;")
         .unwrap();
     w.restart();
     assert_eq!(jobs(&w), before);

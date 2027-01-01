@@ -2,6 +2,7 @@
 
 mod deletes;
 mod model;
+mod progress;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use hyperbox_core::contract::source::{
     Change as Page, Changes, RemoteMessage, RemoteSummary, SyncCursor,
 };
 use hyperbox_sync::{
-    DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Event, FolderChange, FolderChanged,
+    DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Event, FolderChange, FolderChanged, LargeChange,
 };
 use tempfile::TempDir;
 
@@ -715,13 +716,13 @@ async fn nobody_can_undo_a_forgotten_change() {
     let changed = world.change("INBOX", FolderChange::Read).await;
     let undo = changed.undo.unwrap();
     world.engine.forget_folder_change(undo).await.unwrap();
-    assert_eq!(world.rows("folder_changes"), 0);
     assert_eq!(world.rows("folder_change_items"), 0);
     let answer = world.engine.undo_folder_change(undo).await;
     assert!(matches!(answer, Err(Error::NotFound(_))));
     world.settle().await;
     let want = all(1..=300, &["INBOX"], READ);
     world.assert_all(&want, "the change goes on").await;
+    assert_eq!(world.rows("folder_changes"), 0);
 }
 
 /// How an email that was not here comes.

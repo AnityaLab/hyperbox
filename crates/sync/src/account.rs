@@ -28,6 +28,7 @@ use crate::db::{Db, State};
 use crate::edits::{AfterMove, Resolution};
 use crate::jobs::{self, Job, Queued, Taken};
 use crate::pace::Pace;
+use crate::progress::Told;
 use crate::{AccountState, Event, Service, SyncPhase};
 
 /// The longest the loop sleeps without a look at the clock: monotonic time stops while the
@@ -199,6 +200,8 @@ pub struct Worker {
     pub(crate) refused: Mutex<Option<Error>>,
     /// How many equal changes go out together.
     pub(crate) pace: Mutex<Pace>,
+    /// What the app heard of the large changes (`progress.rs`).
+    pub(crate) told: Mutex<Told>,
     /// The Folders that the last sync could not open: only a change of it goes to the log.
     pub(crate) unopened: Mutex<Vec<FolderId>>,
 }
@@ -662,12 +665,17 @@ impl Worker {
             if let Some(error) = refused {
                 self.emit(Event::DeleteRefused { account, error });
             }
+            self.tell_progress(true).await;
         }
         sent
     }
 
     fn refused(&self) -> MutexGuard<'_, Option<Error>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn told(&self) -> MutexGuard<'_, Told> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pace(&self) -> MutexGuard<'_, Pace> {
@@ -705,6 +713,7 @@ impl Worker {
             let failed = results.iter().flatten().count() < size;
             let ended = self.end_group(batch, group, results, now).await;
             (self.pace()).learn(limit, size, failed, server, claimed.elapsed());
+            self.tell_progress(false).await;
             ended?;
         }
         Ok(true)

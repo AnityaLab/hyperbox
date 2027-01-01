@@ -17,6 +17,7 @@ use crate::delta::{self, Places};
 use crate::finished;
 use crate::jobs::{self, Job, Marker, Queued, Target};
 use crate::local::Mailbox;
+use crate::progress::Ended;
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -118,6 +119,9 @@ pub struct Intent {
 struct Submit {
     header: Option<String>,
     action: Action,
+    /// The large change that it belongs to ([`crate::progress`], which reads this name).
+    #[serde(default)]
+    change: Option<i64>,
     /// What the server has now. `None`: the store does not have the Message, and `folders` are the
     /// ones that Hyperbox knows of.
     flags: Option<Flags>,
@@ -172,6 +176,7 @@ impl Submit {
         let target = Target {
             remote_id,
             header: self.header,
+            change: self.change,
         };
         jobs::add_action(conn, account, &target, self.action)?;
         prune(conn, account, &target.remote_id)
@@ -208,6 +213,7 @@ impl Intent {
             submit: Some(Submit {
                 header: meta.message_id.clone(),
                 action,
+                change: None,
                 flags: Some(meta.flags),
                 folders: meta.folders.clone(),
             }),
@@ -227,6 +233,7 @@ impl Intent {
             submit: Some(Submit {
                 header,
                 action,
+                change: None,
                 flags: Some(state.0),
                 folders: state.1,
             }),
@@ -252,10 +259,19 @@ impl Intent {
             submit: Some(Submit {
                 header: None,
                 action,
+                change: None,
                 flags: None,
                 folders,
             }),
         }
+    }
+
+    /// It is a part of this large change.
+    pub fn of_change(mut self, change: i64) -> Self {
+        if let Some(submit) = &mut self.submit {
+            submit.change = Some(change);
+        }
+        self
     }
 
     pub fn after_send(mut self) -> Self {
@@ -733,10 +749,11 @@ impl Settling<'_> {
     /// a change for the store.
     fn settle(&mut self, job: &Queued, resolution: Resolution) -> Result<(bool, bool)> {
         let (tx, account) = (self.conn, self.account);
-        tx.prepare_cached("DELETE FROM actions WHERE id = ?")
-            .db()?
-            .execute([job.id])
-            .db()?;
+        let ended = match resolution {
+            Resolution::Accepted(_) => Ended::Done,
+            Resolution::Rejected => Ended::Refused,
+        };
+        jobs::end(tx, job.id, ended)?;
         let Job::Apply(action) = &job.job else {
             return Ok((false, false));
         };

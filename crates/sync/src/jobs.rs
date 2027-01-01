@@ -49,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::SMALL_GROUP;
 use crate::delta;
 use crate::edits::AfterMove;
+use crate::progress::{self, Ended};
 use crate::queue::{Db, Queue, json, parse};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +102,8 @@ pub struct Target {
     pub remote_id: String,
     /// The Message-ID header, to find the Message again after a move.
     pub header: Option<String>,
+    /// The large change that the job belongs to ([`crate::progress`]).
+    pub change: Option<i64>,
 }
 
 /// A hold: the moved Message's old `remote_id`, its Message-ID header and the move's
@@ -439,6 +442,17 @@ impl Queue {
         let failed = attempts >= MAX_ATTEMPTS;
         let next_at = now_ms + wait_after(attempts).as_millis() as i64;
         let (kind, text) = stored(error);
+        if failed {
+            // Only the person can try it again: the large change does not wait for it.
+            let change = tx
+                .query_row("SELECT change FROM actions WHERE id = ?", [id], |r| {
+                    r.get(0)
+                })
+                .db()?;
+            progress::count(&tx, change, Ended::Refused)?;
+            tx.execute("UPDATE actions SET change = NULL WHERE id = ?", [id])
+                .db()?;
+        }
         tx.execute(
             "UPDATE actions SET state = ?, next_at = ?, error_kind = ?, error = ? WHERE id = ?",
             params![
@@ -694,7 +708,7 @@ impl Queue {
             .db()?;
         let mut dropped = Vec::new();
         for (id, job) in rows(&tx, account, &marker.remote_id, &["held"])? {
-            tx.execute("DELETE FROM actions WHERE id = ?", [id]).db()?;
+            end(&tx, id, Ended::Done)?;
             if let Job::Apply(action) = job {
                 dropped.push(action);
             }
@@ -765,6 +779,30 @@ impl Queue {
     }
 }
 
+/// The server answered a job: it leaves the queue, and its large change counts it.
+pub(crate) fn end(conn: &Connection, id: i64, ended: Ended) -> Result<()> {
+    let change: Option<Option<i64>> = conn
+        .prepare_cached("DELETE FROM actions WHERE id = ? RETURNING change")
+        .db()?
+        .query_row([id], |r| r.get(0))
+        .optional()
+        .db()?;
+    progress::count(conn, change.flatten(), ended)
+}
+
+/// The server has no such Message any more: every job of it is done.
+pub(crate) fn end_all(conn: &Connection, account: AccountId, remote: &str) -> Result<()> {
+    let ids: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM actions WHERE account = ? AND remote_id = ?")
+        .db()?
+        .query_map(params![account.0, remote], |r| r.get(0))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    ids.into_iter()
+        .try_for_each(|id| end(conn, id, Ended::Done))
+}
+
 /// The Message-ID of a Message that the store did not have when its jobs were queued.
 pub(crate) fn name(
     conn: &Connection,
@@ -805,7 +843,9 @@ pub fn message_actions(
         .collect())
 }
 
-/// Adds the action for one Message, merged with the Message's unsent jobs (module doc).
+/// Adds the action for one Message, merged with the Message's unsent jobs (module doc). A job of a
+/// large change that merges with a small one still counts for the large one, and with another large
+/// one for the newer.
 pub fn add_action(
     conn: &Connection,
     account: AccountId,
@@ -876,7 +916,7 @@ pub fn add_action(
                     remote_id: remote_id.clone(),
                     changes: delta::merge_changes(*earlier, changes),
                 };
-                return update(conn, *id, &merged);
+                return update(conn, *id, &merged, target.change);
             }
             // Ahead of the first move or trash, which can give the Message a new remote_id:
             // the jobs from there on move one row later.
@@ -886,9 +926,14 @@ pub fn add_action(
             };
             let new_row = insert(conn, account, Some(target), &Job::Apply(last), &[], state)?;
             actions.insert(0, action);
-            let ids = unsent.iter().map(|(id, _)| *id).chain([new_row]);
-            for (id, action) in ids.zip(&actions) {
-                update(conn, id, action)?;
+            let ids: Vec<i64> = (unsent.iter().map(|(id, _)| *id))
+                .chain([new_row])
+                .collect();
+            let mut change = target.change;
+            for (id, action) in ids.into_iter().zip(&actions) {
+                let moved = set_change(conn, id, change)?;
+                update(conn, id, action, None)?;
+                change = moved;
             }
             Ok(())
         }
@@ -912,6 +957,7 @@ pub fn add_action(
                             add,
                             remove,
                         },
+                        target.change,
                     )
                 }
             }
@@ -976,6 +1022,7 @@ pub(crate) fn hold_jobs(
     let marker = Target {
         remote_id: remote_id.into(),
         header: header.map(str::to_string),
+        change: None,
     };
     insert(
         conn,
@@ -1042,8 +1089,8 @@ pub fn insert(
     state: &str,
 ) -> Result<i64> {
     conn.prepare_cached(
-        "INSERT INTO actions (account, remote_id, header, job, raw, state)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO actions (account, remote_id, header, job, raw, state, change)
+         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .db()?
     .query_row(
@@ -1053,7 +1100,8 @@ pub fn insert(
             target.and_then(|t| t.header.as_ref()),
             json(job)?,
             (!raw.is_empty()).then_some(raw),
-            state
+            state,
+            target.and_then(|t| t.change)
         ],
         |r| r.get(0),
     )
@@ -1078,12 +1126,27 @@ pub(crate) fn keep_in_full_sync(
     .map(drop)
 }
 
-fn update(conn: &Connection, id: i64, action: &Action) -> Result<()> {
-    conn.prepare_cached("UPDATE actions SET job = ? WHERE id = ?")
+/// `change`: the large change that the job belongs to now. `None`: the one from before.
+fn update(conn: &Connection, id: i64, action: &Action, change: Option<i64>) -> Result<()> {
+    conn.prepare_cached("UPDATE actions SET job = ?, change = coalesce(?, change) WHERE id = ?")
         .db()?
-        .execute(params![json(&Job::Apply(action.clone()))?, id])
+        .execute(params![json(&Job::Apply(action.clone()))?, change, id])
         .db()
         .map(drop)
+}
+
+/// Gives the row another large change, and returns the one from before.
+fn set_change(conn: &Connection, id: i64, change: Option<i64>) -> Result<Option<i64>> {
+    let before = conn
+        .prepare_cached("SELECT change FROM actions WHERE id = ?")
+        .db()?
+        .query_row([id], |r| r.get(0))
+        .db()?;
+    conn.prepare_cached("UPDATE actions SET change = ? WHERE id = ?")
+        .db()?
+        .execute(params![change, id])
+        .db()?;
+    Ok(before)
 }
 
 /// The Message's jobs in these states, in order.
@@ -1161,6 +1224,7 @@ mod tests {
         Target {
             remote_id: id.into(),
             header: Some(format!("{id}@example.com")),
+            change: None,
         }
     }
 

@@ -27,6 +27,7 @@ use crate::edits::{self, AfterMove, Intent, Journal, Resolution};
 use crate::finished;
 use crate::jobs::{self, Job, Marker, Queued, Target};
 use crate::local::Mailbox;
+use crate::progress::Ended;
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -376,12 +377,14 @@ impl Waiting {
 impl Queue {
     /// Deletes these Messages for good: the ones that are in the trash or Spam now, and `absent`
     /// ones that the store does not have. The whole list is saved before the first one leaves the
-    /// store. The jobs of `absent` are in the journal until [`Self::publish_edits`].
+    /// store. The jobs of `absent` are in the journal until [`Self::publish_edits`]. `change`: the
+    /// large change that the stored ones are a part of.
     pub fn delete_forever(
         &mut self,
         store: &mut dyn Store,
         messages: &[MessageId],
         absent: &[(AccountId, String, Intent)],
+        change: Option<i64>,
     ) -> Result<Deleted> {
         self.recover_edit(store)?;
         let mut known: HashMap<AccountId, Facts> = HashMap::new();
@@ -405,6 +408,7 @@ impl Queue {
             let target = Target {
                 remote_id: remote.clone(),
                 header: meta.message_id.clone(),
+                change,
             };
             tx.execute(
                 "INSERT OR IGNORE INTO action_bases VALUES (?, ?, ?, ?)",
@@ -791,8 +795,7 @@ fn end_delete(
                 && let Some(folder) = left.first()
             {
                 let folder = facts.places.name(*folder).map(str::to_owned);
-                tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
-                    .db()?;
+                jobs::end(tx, job.id, Ended::Done)?;
                 if !waits(tx, account, remote)? {
                     forget(tx, account, remote)?;
                 }
@@ -806,7 +809,8 @@ fn end_delete(
             if stored {
                 store.delete_message(account, remote)?;
             }
-            for table in ["actions", "action_reconcile", "action_bases", "deletes"] {
+            jobs::end_all(tx, account, remote)?;
+            for table in ["action_reconcile", "action_bases", "deletes"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE account = ? AND remote_id = ?"),
                     params![account.0, remote],
@@ -832,9 +836,11 @@ fn end_delete(
     };
 
     // The Message stays on the server: outside the trash and Spam, or refused.
-    let target = if accepted { left } else { folders };
-    tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
-        .db()?;
+    let (target, ended) = match accepted {
+        true => (left, Ended::Done),
+        false => (folders, Ended::Refused),
+    };
+    jobs::end(tx, job.id, ended)?;
     if accepted {
         tx.execute(
             "UPDATE action_bases SET folders = ? WHERE account = ? AND remote_id = ?",
@@ -905,7 +911,10 @@ mod tests {
         };
         let old = save(&mut store, "m1");
         assert_eq!(
-            queue.delete_forever(&mut store, &[old], &[]).unwrap().count,
+            queue
+                .delete_forever(&mut store, &[old], &[], None)
+                .unwrap()
+                .count,
             1
         );
         save(&mut store, "u1");
