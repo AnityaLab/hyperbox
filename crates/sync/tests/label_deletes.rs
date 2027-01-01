@@ -485,3 +485,29 @@ async fn a_delete_goes_out_after_a_restart() {
     assert_eq!(stored(&engine, account).await.len(), 2);
     engine.shutdown().await;
 }
+
+/// The list and the delete run at the same time, and the list and its page have the labels.
+#[tokio::test(start_paused = true)]
+async fn a_slow_list_and_a_delete_at_the_same_time() {
+    let fake = Fake::new(labels());
+    {
+        let mut script = fake.script();
+        (script.labels, script.ids) = (true, Ids::Stable);
+    }
+    fake.page(vec![mail(2, &["L_2026"])], "c1", false);
+    let t = setup(gmail_account(), fake).await;
+    t.start();
+    run_for(1).await;
+    t.fake
+        .page(vec![mail(3, &["INBOX", "L_2026"])], "c2", false);
+    t.fake.script().folders_delay = Some(Duration::from_secs(150));
+    t.engine.wake(t.account);
+    run_for(1).await;
+    let deleted = delete(&t, "L_work").await;
+    over(&t, &deleted).await;
+    assert!(!on_server(&t.fake, "L_work"));
+    run_for(160).await;
+    assert!(!has(&t, "L_work").await && !has(&t, "L_2026").await);
+    assert_eq!(labels_of(&t, 3).await, ["INBOX"]);
+    assert!(labels_of(&t, 2).await.is_empty());
+}

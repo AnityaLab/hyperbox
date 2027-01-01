@@ -128,6 +128,7 @@ pub async fn setup_on(account: Account, fake: Arc<Fake>, store: Box<dyn Store>) 
         .await
         .unwrap();
     let events = engine.events();
+    fake.script().imap = matches!(account.mail.backend, MailBackend::Imap(_));
     let account = engine.add_account(account).await.unwrap();
     Setup {
         engine,

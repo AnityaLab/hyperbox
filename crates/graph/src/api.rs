@@ -328,6 +328,8 @@ impl Api {
             .acquire_many(cost.slots)
             .await
             .expect("the semaphore stays open");
+        // The request that had the slot can have met the limit.
+        self.http.limiter().wait_for_hold().await;
         let answer = self.request(first, token).await?;
         if answer.is_success()
             && let Some(change) = next(&answer.body)?
@@ -405,6 +407,7 @@ impl Api {
             .acquire()
             .await
             .expect("the semaphore stays open");
+        self.http.limiter().wait_for_hold().await;
         let last = from + bytes.len() - 1;
         let req = self
             .http
@@ -767,6 +770,34 @@ mod tests {
 
         assert!(matches!(&err, Error::Invalid(_)), "{err:?}");
         assert!(listener.accept().is_err(), "a connection was made");
+    }
+
+    /// All slots are in use, and one of those requests meets the limit: the request that waits for
+    /// a slot waits for the end of the hold too.
+    #[tokio::test]
+    async fn a_hold_counts_for_a_request_that_waits_for_a_slot() {
+        use std::time::Duration;
+
+        use hyperbox_conformance::gmail::FakeToken;
+        use hyperbox_conformance::graph_mail::{FakeGraphMail, TOKEN};
+        use tokio::time::{Instant, sleep};
+
+        let fake = FakeGraphMail::start().await;
+        let limit = MailboxLimit::new();
+        let route = Some(Url::parse(&fake.uri()).unwrap());
+        let api = Api::new(FakeToken::new(TOKEN), route, &limit).unwrap();
+        let request = Request::get(api.url(&["me", "mailFolders"]), Asked::Read);
+        let used = limit.slots.acquire_many(IN_FLIGHT as u32).await.unwrap();
+        let busy = async {
+            sleep(Duration::from_millis(50)).await;
+            let end = Instant::now() + Duration::from_secs(1);
+            limit.limiter.throttle(end).await;
+            drop(used);
+            sleep(Duration::from_millis(500)).await;
+            assert!(fake.state().seen.is_empty());
+        };
+        let (answer, ()) = tokio::join!(api.send(&request), busy);
+        assert!(answer.unwrap().is_success());
     }
 
     #[tokio::test]

@@ -56,11 +56,15 @@ impl GraphMail {
             } => {
                 if let Some(target) = target(add, remove)? {
                     self.write(self.move_to(remote_id, target), false).await?;
+                    self.own_moves.note(remote_id, target);
                 }
             }
             Action::Trash { remote_id } => {
                 self.write(self.move_to(remote_id, DELETED_ITEMS), true)
-                    .await?
+                    .await?;
+                if let Some(trash) = self.known_trash() {
+                    self.own_moves.note(remote_id, &trash);
+                }
             }
             Action::Delete { remote_id } => {
                 return self.delete_forever(remote_id, Lane::Now).await;

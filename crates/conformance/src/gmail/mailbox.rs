@@ -84,6 +84,8 @@ pub struct Mailbox {
     pub old_trash: BTreeSet<String>,
     /// Before each answer.
     pub delay: Duration,
+    /// Fewer records in one page of `history.list`.
+    pub history_page: Option<usize>,
     /// Method and path below `users/me/`.
     pub requests: Vec<String>,
     pub units: u64,
@@ -236,7 +238,7 @@ impl Mailbox {
             ("POST", ["labels"]) => (5, self.create_label(&request.body)),
             ("PATCH", ["labels", id]) => (5, self.patch_label(id, &request.body)),
             ("DELETE", ["labels", id]) => (5, self.delete_label(id)),
-            ("GET", ["history"]) => (2, (200, self.history_page(request))),
+            ("GET", ["history"]) => (2, (200, self.read_history(request))),
             ("GET", ["messages"]) => (5, self.list(request)),
             ("GET", ["messages", id]) => {
                 let units = if format == "minimal" || format == "metadata" {
@@ -346,11 +348,11 @@ impl Mailbox {
         (204, Value::Null)
     }
 
-    fn history_page(&self, request: &Request) -> Value {
+    fn read_history(&self, request: &Request) -> Value {
         let number = |key| request.query(key).and_then(|n| n.parse::<usize>().ok());
         let since = number("startHistoryId").unwrap_or(1000).max(1000) - 1000;
         let from = number("pageToken").unwrap_or(since);
-        let to = (from + HISTORY_PAGE).min(self.history.len());
+        let to = (from + self.history_page.unwrap_or(HISTORY_PAGE)).min(self.history.len());
         let kinds: Vec<&String> = (request.query.iter())
             .filter_map(|(key, value)| (key == "historyTypes").then_some(value))
             .collect();

@@ -31,6 +31,7 @@
 mod account;
 mod bodies;
 pub mod calendar;
+mod change_lane;
 mod clock;
 mod codes;
 mod db;
@@ -727,6 +728,7 @@ impl Engine {
             refused: Default::default(),
             unopened: Default::default(),
             new_folders: Default::default(),
+            done_hides: Default::default(),
             renames: Default::default(),
             rename_turn: Default::default(),
             done_moves: Default::default(),
@@ -736,6 +738,7 @@ impl Engine {
         let task = self.inner.runtime.spawn(async move {
             tokio::join!(
                 Arc::clone(&running).run(),
+                running.run_changes(),
                 running.prefetch_during_sync(),
                 running.fetch_arrivals(),
                 running.watch_folders(),
@@ -1036,8 +1039,9 @@ impl Engine {
     pub fn wake(&self, account: AccountId) {
         if let Some(r) = self.loops().running.get(&account) {
             r.worker.source.refresh();
-            r.worker.forget_refused_send();
+            r.worker.forget_refused_sign_in();
             r.worker.signals.wake.notify_one();
+            r.worker.signals.kick_changes.notify_one();
             r.worker.signals.outbox.notify_one();
             r.worker.signals.calendar_wake.notify_one();
         }
@@ -1831,7 +1835,8 @@ impl Engine {
             stop(r.task).await;
             stop(r.outbox).await;
             r.calendar.stop().await;
-            drop(r.worker.signals.page_gate.lock().await);
+            drop(r.worker.signals.reads.lock().await);
+            drop(r.worker.changes_too().await);
         }
         self.inner
             .states

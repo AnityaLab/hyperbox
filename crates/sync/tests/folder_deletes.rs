@@ -165,7 +165,7 @@ async fn a_folder_goes_into_trash_at_once_and_undo_takes_it_out() {
         assert!(on_server(&t.fake, id).starts_with("Trash/"));
         sync_now(&t).await;
         assert!(shown(&t, id).await.starts_with("Trash/"));
-        assert_eq!(shown(&t, "2026").await.contains("2026"), true);
+        assert!(shown(&t, "2026").await.contains("2026"));
 
         undo(&t, &deleted).await.unwrap();
         assert_eq!(shown(&t, id).await, place);
@@ -634,4 +634,34 @@ async fn a_delete_made_offline_goes_out_after_a_restart() {
     run_for(1).await;
     assert_eq!(on_server(&fake, "Work"), "Work");
     engine.shutdown().await;
+}
+
+/// The list and the delete run at the same time, and the list has the old place.
+#[tokio::test(start_paused = true)]
+async fn a_slow_list_and_a_delete_at_the_same_time() {
+    let fake = Fake::new(folders());
+    fake.script().ids = Ids::Stable;
+    fake.page(vec![inbox(1)], "c1", false);
+    let mut t = setup(fastmail_account(), fake).await;
+    t.start();
+    run_for(1).await;
+    t.fake.script().folders_delay = Some(Duration::from_secs(150));
+    t.engine.wake(t.account);
+    run_for(1).await;
+    let deleted = delete(&t, "Work").await.unwrap();
+    run_for(1).await;
+    assert_eq!(on_server(&t.fake, "Work"), "Trash/Work");
+    run_for(160).await;
+    assert_eq!(shown(&t, "Work").await, "Trash/Work");
+
+    t.engine.wake(t.account);
+    run_for(1).await;
+    // Undo reads the list too. Its own one is not slow.
+    t.fake.script().folders_delay = None;
+    undo(&t, &deleted).await.unwrap();
+    run_for(1).await;
+    assert_eq!(on_server(&t.fake, "Work"), "Work");
+    run_for(160).await;
+    assert_eq!(shown(&t, "Work").await, "Work");
+    assert!(refusals(&t.events()).is_empty());
 }

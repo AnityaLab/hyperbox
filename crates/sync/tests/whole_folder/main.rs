@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyperbox_conformance::engine::*;
+use hyperbox_conformance::lanes::{Lane, Watched};
 use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::Error;
@@ -33,6 +34,8 @@ enum Kind {
     /// A new id for each move, which the server gives.
     Imap,
     Gmail,
+    /// Each Message is in one Folder and keeps its id.
+    Outlook,
     /// A Message can be in many Folders.
     Fastmail,
     /// `Labels/…` are the labels of an email beside its one Folder.
@@ -62,6 +65,8 @@ struct World {
     engine: Engine,
     account: AccountId,
     fake: Arc<Fake>,
+    /// What the app asked, in each lane.
+    asked: Arc<Watched>,
     /// The store and the queue file.
     dir: TempDir,
 }
@@ -145,6 +150,7 @@ impl World {
         let (account, mut folders) = match kind {
             Kind::Imap => (imap_account(), imap_folders()),
             Kind::Gmail => (gmail_account(), gmail_folders()),
+            Kind::Outlook => (outlook_account(), imap_folders()),
             Kind::Fastmail => (fastmail_account(), imap_folders()),
             Kind::Proton => {
                 let profile = ProfileId::Proton;
@@ -169,6 +175,7 @@ impl World {
             s.trash_keeps_labels = s.labels;
             if matches!(kind, Kind::Imap | Kind::Proton) {
                 s.ids = Ids::Copyuid;
+                s.imap = true;
             }
         }
         fake.page(here, "c1", false);
@@ -179,6 +186,7 @@ impl World {
         let world = Self {
             engine,
             account,
+            asked: Watched::new(fake.clone()),
             fake,
             dir,
         };
@@ -188,7 +196,10 @@ impl World {
     }
 
     fn start(&self) {
-        let session = Session::single(self.fake.clone());
+        let session = Session {
+            mail: self.asked.clone(),
+            ..Session::single(self.fake.clone())
+        };
         self.engine
             .start(self.account, session, DEFAULT_POLL)
             .unwrap();
@@ -288,6 +299,14 @@ impl World {
         let queue = rusqlite::Connection::open(self.dir.path().join("queue.sqlite3")).unwrap();
         let count = format!("SELECT count(*) FROM {table}");
         queue.query_row(&count, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The emails (`m<n>`) with a change that is not done.
+    fn waiting(&self) -> BTreeSet<u32> {
+        let queue = rusqlite::Connection::open(self.dir.path().join("queue.sqlite3")).unwrap();
+        let mut rows = queue.prepare("SELECT remote_id FROM actions").unwrap();
+        let ids = rows.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        ids.map(|id| id.unwrap()[1..].parse().unwrap()).collect()
     }
 
     /// Until every change is on the server.
