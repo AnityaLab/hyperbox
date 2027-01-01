@@ -81,22 +81,22 @@ Item {
             { what: "the move", until: () => !picker.visible && shell.threads.threadCount === from - 1 && row("Zeta") !== null, then: () => {
                 check(inFolders("Zeta"), "it is in Folders")
                 const can = name => row(name).menu.some(c => c.id === "move")
-                check(can("Zeta"), "a folder moves")
+                check(can("Receipts"), "a folder moves")
                 check(!can("Legal"), "a label does not")
                 check(!can("Folders"), "nor the folder of the server")
-                shell.folderMoving.choose(proton.id, row("Zeta"))
+                shell.folderMoving.choose(proton.id, row("Receipts"))
             } },
             { what: "Move folder…", until: () => places?.opened && places.items.length > 0, then: () => {
                 const offered = places.items.map(item => item.label)
                 is(offered[0], "Folders", "its top level")
                 is(offered.filter(label => label.startsWith("Top level")).length, 0, "no other top level")
                 check(places.items[0].current, "the folder is there")
-                check(offered.includes("Receipts"), "a folder")
+                check(offered.includes("Clients"), "a folder")
                 check(!offered.includes("Legal"), "no label")
-                type("receipts")
+                type("clients")
                 key(Qt.Key_Return)
             } },
-            { what: "the new place", until: () => !places.visible && row("Zeta")?.parent === String(row("Receipts").id), then: () => {} }
+            { what: "the new place", until: () => !places.visible && row("Receipts")?.parent === String(row("Clients").id), then: () => {} }
         ]
     }
 }
