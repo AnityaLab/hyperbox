@@ -101,8 +101,8 @@ pub struct GmailSource {
     /// Days a full sync goes back; `None`: all mail.
     window: Option<u32>,
     trash_batch: Mutex<TrashBatch>,
-    /// Where the last sync started to read the history (module `deletes`).
-    synced: Mutex<Option<String>>,
+    /// Where the deletes start to read the history (module `deletes`).
+    history: Mutex<Option<String>>,
 }
 
 impl GmailSource {
@@ -114,7 +114,7 @@ impl GmailSource {
             api: Api::new(token, base_url)?,
             window: None,
             trash_batch: Mutex::default(),
-            synced: Mutex::default(),
+            history: Mutex::default(),
         })
     }
 
@@ -211,7 +211,7 @@ impl GmailSource {
                 }),
                 window,
             ) if saved == window => {
-                self.note_sync(&history_id);
+                self.note_history(Some(history_id.clone()));
                 sync::history(&self.api, window, history_id, page, limit).await
             }
             // Older windowed versions used a plain history cursor and excluded spam and trash.

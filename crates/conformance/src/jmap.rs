@@ -549,6 +549,9 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
             if let Some(updated) = response[1]["updated"].as_object_mut() {
                 updated.remove(id);
             }
+            if let Some(destroyed) = response[1]["destroyed"].as_array_mut() {
+                destroyed.retain(|one| one != id);
+            }
         }
     }
     let session_state = state.session["state"].clone();

@@ -2460,6 +2460,7 @@ name = "hyperbox-graph"
 version = "0.0.0-dev"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "hyperbox-auth",
  "hyperbox-conformance",
  "hyperbox-core",

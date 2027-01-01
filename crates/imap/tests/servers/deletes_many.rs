@@ -269,9 +269,15 @@ async fn what_other_apps_do_meanwhile_stays() {
                 _ => assert_eq!(*result, Ok(Applied::Gone), "{step} {uid}"),
             }
         }
+        // The mark is on the email already: a copy that another app makes now has it too, as after
+        // a single delete.
+        let moved = match step {
+            "UID EXPUNGE" => "INBOX:1 marked",
+            _ => "INBOX:1",
+        };
         assert_eq!(
             left(&world.imap.lock()),
-            ["INBOX:1", &format!("Trash:{}", count + 1)],
+            [moved, &format!("Trash:{}", count + 1)],
             "{step}"
         );
     }

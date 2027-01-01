@@ -4,8 +4,8 @@
 //! names none. A look at the labels of each Message costs more than its delete. So the lists of the
 //! trash and of Spam name the Messages that may go, and the history right before the delete names
 //! the ones that left these two since ([`Api::delete_listed`](crate::http::Api::delete_listed)).
-//! The history starts before the lists, at the start of the last sync when there is one, so a
-//! list that is a little old does no harm.
+//! The history starts before the lists, at the start of the last sync or at the look of the delete
+//! before, so a list that is a little old does no harm.
 //!
 //! A Message that is in no list, or that left, goes alone, with a look at its labels.
 
@@ -36,15 +36,15 @@ fn alone() -> usize {
 }
 
 impl GmailSource {
-    /// A sync reads the history from here, or it is the first look of this run.
-    pub(crate) fn note_sync(&self, history_id: &str) {
-        let mut synced = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
-        *synced = Some(history_id.to_owned());
+    /// A history id that is older than every list from now on. `None`: Gmail does not have the
+    /// history of the last one any more.
+    pub(crate) fn note_history(&self, id: Option<String>) {
+        *self.history.lock().unwrap_or_else(PoisonError::into_inner) = id;
     }
 
-    fn last_sync(&self) -> Option<String> {
-        let synced = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
-        synced.clone()
+    fn noted_history(&self) -> Option<String> {
+        let noted = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+        noted.clone()
     }
 
     /// Deletes one Message for good while it is in the trash or in Spam.
@@ -65,11 +65,11 @@ impl GmailSource {
         results: &mut Results,
     ) -> Result<()> {
         if part.len() >= FEW {
-            let since = match self.last_sync() {
+            let since = match self.noted_history() {
                 Some(since) => since,
                 None => {
                     let now = sync::history_id(&self.api, lane).await?;
-                    self.note_sync(&now);
+                    self.note_history(Some(now.clone()));
                     now
                 }
             };
@@ -117,15 +117,22 @@ impl GmailSource {
         }
         let ids: Vec<&str> = listed.iter().map(|(_, id)| *id).collect();
         match self.api.delete_listed(&ids, since, lane).await {
-            Ok(Some(left)) => {
+            Ok(Some(look)) => {
                 for (at, id) in listed {
-                    if !left.contains(id) {
+                    if !look.left.contains(id) {
                         results[at] = Some(Ok(Applied::Gone));
                     }
                 }
+                // The next lists are newer than this look, and the history is long after it.
+                if let Some(now) = look.now {
+                    self.note_history(Some(now));
+                }
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                self.note_history(None);
+                Ok(())
+            }
             Err(error) if stops_account(&error) || matches!(error, Error::Server { .. }) => {
                 Err(error)
             }

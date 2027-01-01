@@ -12,6 +12,7 @@
 
 mod apply;
 mod body;
+mod deletes;
 mod drafts;
 mod folder_changes;
 mod folders;
@@ -261,6 +262,18 @@ impl MailSource for GraphMail {
                 .await
                 .map_err(|e| self.contract(e))
         })
+    }
+
+    fn apply_all<'a>(
+        &'a self,
+        actions: &'a [Action],
+        priority: Priority,
+    ) -> BoxFuture<'a, Vec<contract::Result<Applied>>> {
+        let lane = match priority {
+            Priority::Bulk => Lane::Bulk,
+            _ => Lane::Now,
+        };
+        Box::pin(self.apply_actions(actions, lane))
     }
 
     fn mirror_draft<'a>(
