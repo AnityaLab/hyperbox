@@ -115,9 +115,15 @@ async fn a_cut_between_the_groups_deletes_only_the_chosen_ones() {
                     world.fake.script().apply_answers.push_back(Err(error));
                 }
             }
+            // After a stop, the ids of a group that the server did name nothing any more.
+            let mut events = world.engine.events();
             world.settle().await;
             world.assert_all(&want, &what).await;
             assert_eq!(world.rows("deletes"), 0, "{what}");
+            while let Ok(event) = events.try_recv() {
+                let told = matches!(event, Event::DeleteRefused { .. }) || action_failed(&[event]);
+                assert!(!told, "{what}: every chosen email is gone");
+            }
         }
     }
 }

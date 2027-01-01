@@ -1585,12 +1585,8 @@ fn decide_held(
                 released = true;
                 continue;
             }
-            let jobs = s.queue.drop_held(account, marker)?;
             let gone = found.is_some_and(|found| found.is_empty());
-            let after = jobs.iter().rev();
-            dropped += after
-                .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
-                .count();
+            dropped += not_done(&s.queue.drop_held(account, marker)?, gone);
             continue;
         }
         let matches: HashSet<&str> = found
@@ -1602,9 +1598,11 @@ fn decide_held(
             })
             .map(|f| f.remote_id.as_str())
             .collect();
+        // Here the permanent deletes are those of Messages that the store never had.
+        let gone = matches.is_empty();
         let mut matches = matches.into_iter();
         let (Some(one), None) = (matches.next(), matches.next()) else {
-            dropped += s.queue.drop_held(account, marker)?.len();
+            dropped += not_done(&s.queue.drop_held(account, marker)?, gone);
             continue;
         };
         // Not the state of the page that named it: the person can have changed the Message since.
@@ -1632,6 +1630,15 @@ fn decide_held(
     released |= !sure_ones.is_empty();
     s.queue.release_found(account, &sure_ones)?;
     Ok((released, dropped))
+}
+
+/// How many of the dropped `jobs` of one Message to report. When the Message is `gone`, its
+/// permanent delete is done, and so are the changes before it.
+fn not_done(jobs: &[Action], gone: bool) -> usize {
+    let after = jobs.iter().rev();
+    after
+        .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
+        .count()
 }
 
 /// Drops the held jobs of a Message that has its new id. The store shows them, so it goes back to
