@@ -701,14 +701,21 @@ impl Queue {
         Ok(())
     }
 
-    /// The moved Message was not found for sure: its held jobs are dropped and returned.
-    pub fn drop_held(&mut self, account: AccountId, marker: &Marker) -> Result<Vec<Action>> {
+    /// The moved Message was not found for sure: its held jobs are dropped and returned. `gone`: the
+    /// server has no such Message any more.
+    pub fn drop_held(
+        &mut self,
+        account: AccountId,
+        marker: &Marker,
+        gone: bool,
+    ) -> Result<Vec<Action>> {
+        let ended = if gone { Ended::Done } else { Ended::Refused };
         let tx = self.conn.transaction().db()?;
         tx.execute("DELETE FROM actions WHERE id = ?", [marker.id])
             .db()?;
         let mut dropped = Vec::new();
         for (id, job) in rows(&tx, account, &marker.remote_id, &["held"])? {
-            end(&tx, id, Ended::Done)?;
+            end(&tx, id, ended)?;
             if let Job::Apply(action) = job {
                 dropped.push(action);
             }
@@ -1772,7 +1779,7 @@ mod tests {
         push(&mut q, "m1", seen("m1"));
         let marker = q.markers(A).unwrap().remove(0);
         assert_eq!(
-            q.drop_held(A, &marker).unwrap(),
+            q.drop_held(A, &marker, true).unwrap(),
             vec![flags("m1", Some(true), Some(true))]
         );
         assert!(drain(&mut q).is_empty());

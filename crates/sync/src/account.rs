@@ -426,6 +426,8 @@ impl Worker {
             }
         };
         self.set_phase(None);
+        // A sync also says which emails are gone.
+        self.tell_progress(true).await;
         if synced.is_ok() {
             // Also when an action failed: the store has what the server had.
             self.synced.set(self.account, started);
@@ -966,8 +968,7 @@ impl Worker {
         }
         let mut reconcile = false;
         let mut result = Ok(());
-        let jobs: Vec<Queued> = refused.into_iter().map(|(queued, _)| queued).collect();
-        for part in jobs.chunks(SAVED_TOGETHER) {
+        for part in refused.chunks(SAVED_TOGETHER) {
             let part = part.to_vec();
             match self.db.call(move |s| refuse_jobs(s, account, &part)).await {
                 Ok(ask) => reconcile |= ask,
@@ -1073,7 +1074,7 @@ fn refuse_stuck_deletes(s: &mut State, account: AccountId) -> Result<Option<Erro
         return Ok(None);
     }
     let ended = (stuck.iter())
-        .map(|(job, _)| (job, Resolution::Rejected))
+        .map(|(job, _)| (job, Resolution::Rejected { gone: false }))
         .collect();
     (s.queue).settle_deletes(s.store.as_mut(), account, ended)?;
     Ok(stuck.into_iter().next().map(|(_, error)| error))
@@ -1085,10 +1086,16 @@ fn after_server_error(now: i64) -> i64 {
 
 /// The Messages of jobs with one change go back to what the server has. Returns whether a sync has
 /// to ask the server for one.
-fn refuse_jobs(s: &mut State, account: AccountId, jobs: &[Queued]) -> Result<bool> {
+fn refuse_jobs(s: &mut State, account: AccountId, jobs: &[(Queued, Error)]) -> Result<bool> {
     let (queue, store) = (&mut s.queue, s.store.as_mut());
-    let ended = jobs.iter().map(|job| (job, Resolution::Rejected)).collect();
-    if jobs.iter().any(|queued| is_delete(&queued.job)) {
+    let ended = jobs
+        .iter()
+        .map(|(job, error)| {
+            let gone = matches!(error, Error::NotFound(_));
+            (job, Resolution::Rejected { gone })
+        })
+        .collect();
+    if jobs.iter().any(|(queued, _)| is_delete(&queued.job)) {
         return Ok(queue.settle_deletes(store, account, ended)?.0);
     }
     queue.settle_actions(store, account, ended)

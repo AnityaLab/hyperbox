@@ -74,7 +74,21 @@ pub enum AfterMove {
 
 pub enum Resolution {
     Accepted(Option<AfterMove>),
-    Rejected,
+    /// The local change goes back. `gone`: the server refused it because it has no such Message any
+    /// more.
+    Rejected {
+        gone: bool,
+    },
+}
+
+impl Resolution {
+    /// What the large change of the job counts.
+    pub(crate) fn ended(&self) -> Ended {
+        match self {
+            Self::Accepted(_) | Self::Rejected { gone: true } => Ended::Done,
+            Self::Rejected { gone: false } => Ended::Refused,
+        }
+    }
 }
 
 /// A server answer that gave the Message a new identity, in the store.
@@ -749,11 +763,7 @@ impl Settling<'_> {
     /// a change for the store.
     fn settle(&mut self, job: &Queued, resolution: Resolution) -> Result<(bool, bool)> {
         let (tx, account) = (self.conn, self.account);
-        let ended = match resolution {
-            Resolution::Accepted(_) => Ended::Done,
-            Resolution::Rejected => Ended::Refused,
-        };
-        jobs::end(tx, job.id, ended)?;
+        jobs::end(tx, job.id, resolution.ended())?;
         let Job::Apply(action) = &job.job else {
             return Ok((false, false));
         };

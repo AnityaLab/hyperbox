@@ -784,6 +784,7 @@ fn end_delete(
     }
     let left = facts.places.outside_bins(folders.clone());
 
+    let ended = resolution.ended();
     let accepted = match resolution {
         Resolution::Accepted(Some(AfterMove::Gone)) => {
             let stored = store.message_state(account, remote)?.is_some();
@@ -832,14 +833,11 @@ fn end_delete(
             });
         }
         Resolution::Accepted(None) => true,
-        Resolution::Rejected => false,
+        Resolution::Rejected { .. } => false,
     };
 
     // The Message stays on the server: outside the trash and Spam, or refused.
-    let (target, ended) = match accepted {
-        true => (left, Ended::Done),
-        false => (folders, Ended::Refused),
-    };
+    let target = if accepted { left } else { folders };
     jobs::end(tx, job.id, ended)?;
     if accepted {
         tx.execute(
@@ -1018,7 +1016,7 @@ mod tests {
                         queue.release(account, marker, one).unwrap();
                         released += 1;
                     }
-                    _ => drop(queue.drop_held(account, marker).unwrap()),
+                    _ => drop(queue.drop_held(account, marker, true).unwrap()),
                 }
             }
         }

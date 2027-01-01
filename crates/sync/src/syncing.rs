@@ -1586,7 +1586,7 @@ fn decide_held(
                 continue;
             }
             let gone = found.is_some_and(|found| found.is_empty());
-            dropped += not_done(&s.queue.drop_held(account, marker)?, gone);
+            dropped += not_done(&s.queue.drop_held(account, marker, gone)?, gone);
             continue;
         }
         let matches: HashSet<&str> = found
@@ -1602,7 +1602,7 @@ fn decide_held(
         let gone = matches.is_empty();
         let mut matches = matches.into_iter();
         let (Some(one), None) = (matches.next(), matches.next()) else {
-            dropped += not_done(&s.queue.drop_held(account, marker)?, gone);
+            dropped += not_done(&s.queue.drop_held(account, marker, gone)?, gone);
             continue;
         };
         // Not the state of the page that named it: the person can have changed the Message since.
@@ -1647,7 +1647,7 @@ fn drop_found(s: &mut State, account: AccountId, marker: &Marker) -> Result<usiz
     let remote = &marker.remote_id;
     let flags = s.queue.base_flags(account, remote)?;
     let folders = s.queue.base_folders(account, remote)?;
-    let dropped = s.queue.drop_held(account, marker)?.len();
+    let dropped = s.queue.drop_held(account, marker, false)?.len();
     if dropped == 0 {
         return Ok(0);
     }

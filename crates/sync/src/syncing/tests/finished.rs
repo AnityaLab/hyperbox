@@ -338,7 +338,7 @@ fn a_refused_change_leaves_nothing_and_keeps_the_finished_one_before_it() {
     let job = w.claim().unwrap();
     // The old answer comes while the star is on its way.
     w.save_asked(vec![inbox(1)], asked);
-    w.settle(&job, Resolution::Rejected);
+    w.settle(&job, Resolution::Rejected { gone: false });
     assert_eq!(w.shown("m1"), Some((false, vec!["Archive"])));
     assert_eq!(w.kept(), 1);
 }
@@ -1367,7 +1367,7 @@ impl Model {
             self.job = Some((job, Some(applied)));
         } else {
             self.wanted.clear();
-            self.w.settle(&job, Resolution::Rejected);
+            self.w.settle(&job, Resolution::Rejected { gone: false });
         }
     }
 

@@ -1700,7 +1700,12 @@ mod tests {
         let mut store = SqliteStore::in_memory().unwrap();
         assert!(
             queue
-                .settle_action(&mut store, account, &pending, Resolution::Rejected)
+                .settle_action(
+                    &mut store,
+                    account,
+                    &pending,
+                    Resolution::Rejected { gone: false }
+                )
                 .unwrap()
         );
         drop(queue);

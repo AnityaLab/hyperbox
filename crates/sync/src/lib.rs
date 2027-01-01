@@ -1823,7 +1823,7 @@ impl Engine {
                     s.store.as_mut(),
                     account,
                     &job,
-                    edits::Resolution::Rejected,
+                    edits::Resolution::Rejected { gone: false },
                 )?;
                 Ok((account, reconcile))
             })
