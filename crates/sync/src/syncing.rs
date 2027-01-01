@@ -74,19 +74,22 @@ impl Worker {
     /// the pages answer for most of them.
     pub(crate) async fn sync(&self, batch: &mut Batch) -> Result<()> {
         let account = self.account;
-        let setup = self.signals.page_gate.lock().await;
-        if self
+        let setup = self.signals.reads.lock().await;
+        let reconcile = self
             .db
             .call(move |s| s.queue.needs_reconciliation(account))
-            .await?
-        {
+            .await?;
+        if reconcile {
             // No page has named a closed Folder yet.
             self.recheck(&[]).await?;
         }
         let (stored, resumed, markers, known, began) = self
             .db
             .call(move |s| {
-                s.queue.start_reconciliation(account)?;
+                // A change that the server refused meanwhile is for the next sync, which asks first.
+                if reconcile {
+                    s.queue.start_reconciliation(account)?;
+                }
                 // The holds made before this run: it saw the server after their moves.
                 let markers = s.queue.markers(account)?;
                 // Only to tell new Messages from known ones, and only when a hold waits.
@@ -136,12 +139,17 @@ impl Worker {
         let mut restarted = false;
         let mut deferred = None;
         loop {
-            let guard = self.signals.page_gate.lock().await;
+            let guard = self.signals.reads.lock().await;
             // A foreground IMAP page may have learned new UID aliases between background pages.
-            let (cursor, mut asked) = self
+            // The end of a change can have started a full sync (again).
+            let (cursor, mut asked, in_full) = self
                 .db
-                .call(move |s| Ok((current_cursor(s, account)?, s.queue.asked()?)))
+                .call(move |s| {
+                    let full = s.queue.full_sync(account)?.is_some();
+                    Ok((current_cursor(s, account)?, s.queue.asked()?, full))
+                })
                 .await?;
+            full = in_full;
             // An explicit open can interrupt a slow read. The checkpoint has not advanced.
             let page = tokio::select! {
                 biased;
@@ -159,7 +167,7 @@ impl Worker {
                     self.db
                         .call(move |s| s.queue.begin_full_sync(account))
                         .await?;
-                    (full, restarted) = (true, true);
+                    restarted = true;
                     self.set_phase(Some(crate::SyncPhase::Headers));
                     continue;
                 }
@@ -191,9 +199,17 @@ impl Worker {
             steps.unopened = unopened.clone();
             let next = page.cursor.clone();
             asked.more = page.more;
-            let mut saved = self
+            let (mut saved, current) = self
                 .db
-                .call(move |s| save(s, account, steps, asked, Some(&next), full, collect))
+                .call(move |s| {
+                    // A full sync that started while the server answered begins at its first page.
+                    // With the cursor of this page, its sweep would remove all mail before it.
+                    let current = current_cursor(s, account)? == cursor
+                        && s.queue.full_sync(account)?.is_some() == full;
+                    let next = current.then_some(&next);
+                    let saved = save(s, account, steps, asked, next, full && current, collect)?;
+                    Ok((saved, current))
+                })
                 .await?;
             found.extend(
                 std::mem::take(&mut saved.found)
@@ -215,7 +231,7 @@ impl Worker {
                     total,
                 });
             }
-            if !page.more {
+            if !page.more && current {
                 self.note_unopened(&unopened);
                 self.decide(markers, found, &unopened).await?;
                 if full {
@@ -478,7 +494,7 @@ impl Worker {
         if opening.as_ref().is_none_or(|(name, _)| name != folder) {
             return Ok(None);
         }
-        let acquire = self.signals.page_gate.clone().lock_owned();
+        let acquire = self.signals.reads.clone().lock_owned();
         tokio::pin!(acquire);
         // Join the fair lock queue before asking the background read to yield.
         let guard = tokio::select! {
@@ -608,7 +624,7 @@ impl Worker {
     /// One page of older mail into the store. `None` while a full sync runs; else whether more
     /// older mail is on the server.
     async fn older_page(&self) -> Result<Option<bool>> {
-        let _guard = self.signals.page_gate.lock().await;
+        let _guard = self.signals.reads.lock().await;
         let account = self.account;
         let (syncing, from, asked) = self
             .db
@@ -776,6 +792,8 @@ impl Worker {
     /// The server's Folders into the store; returns remote id → local id.
     async fn refresh_folders(&self) -> Result<HashMap<String, FolderId>> {
         let account = self.account;
+        let done = self.done_hides.clone();
+        done.forget();
         let mut remote = self.source.folders().await?;
         let (now, new) = (tokio::time::Instant::now(), self.new_folders.clone());
         let (saved, changed) = self
@@ -784,7 +802,8 @@ impl Worker {
                 new.complete(now, &mut remote);
                 let before = s.store.folders(account)?;
                 departed::note(s, account, &before, &remote)?;
-                s.queue.keep_hidden_changes(account, &before, &mut remote)?;
+                s.queue
+                    .keep_hidden_changes(account, done.list(), &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;
                 let mut by_id = saved.clone();
                 by_id.sort_by_key(|f| f.id.0);

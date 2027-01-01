@@ -159,12 +159,7 @@ impl Limiter {
                         tokio::time::sleep(wait).await;
                         // The units are paid. A response from another request may have
                         // installed or extended a hold while this reservation slept.
-                        loop {
-                            let bucket = self.bucket.lock().await;
-                            let Some(wait) = held(&bucket) else { return };
-                            drop(bucket);
-                            tokio::time::sleep(wait).await;
-                        }
+                        return self.wait_for_hold().await;
                     }
                     None => match self.spend_if_there(&mut bucket, cost, lane) {
                         None => return,
@@ -220,6 +215,17 @@ impl Limiter {
         bucket.rate = (bucket.rate / 2.0).max(self.budget.min_rate);
         bucket.units = bucket.units.min(0.0);
         bucket.changed = Instant::now();
+    }
+
+    /// Waits for the end of a hold. For a request that has its units and waited for something else
+    /// since: a hold that came meanwhile counts for it too.
+    pub async fn wait_for_hold(&self) {
+        while let Some(wait) = {
+            let bucket = self.bucket.lock().await;
+            held(&bucket)
+        } {
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// Holds every lane until `until`. A hold that ends later already stays.

@@ -14,7 +14,7 @@
 //! What a finished change covers can also be a newer change of another device. So the Message is
 //! asked for at the end of the next sync ([`Queue::rechecks`]).
 //!
-//! The reads of one Account run one after another (`Signals::page_gate`), so no answer from before
+//! The reads of one Account run one after another (`Signals::reads`), so no answer from before
 //! a change is still on its way when a sync that began after the change ends.
 
 use std::collections::{HashMap, HashSet};
@@ -75,6 +75,12 @@ pub(crate) struct Finished {
 impl Finished {
     fn of(&self, remote: &str) -> &[Change] {
         self.changes.get(remote).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds the changes of other Messages for the same answer.
+    pub fn extend(&mut self, others: Self) {
+        self.changes.extend(others.changes);
+        (self.after, self.one_folder) = (others.after, others.one_folder);
     }
 
     pub fn has(&self, remote: &str) -> bool {

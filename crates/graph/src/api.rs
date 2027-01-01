@@ -328,6 +328,8 @@ impl Api {
             .acquire_many(cost.slots)
             .await
             .expect("the semaphore stays open");
+        // The request that had the slot can have met the limit.
+        self.http.limiter().wait_for_hold().await;
         let answer = self.request(first, token).await?;
         if answer.is_success()
             && let Some(change) = next(&answer.body)?
@@ -405,6 +407,7 @@ impl Api {
             .acquire()
             .await
             .expect("the semaphore stays open");
+        self.http.limiter().wait_for_hold().await;
         let last = from + bytes.len() - 1;
         let req = self
             .http
