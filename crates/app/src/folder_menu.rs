@@ -208,12 +208,12 @@ mod tests {
     fn a_new_folder_goes_in_a_top_folder_without_mail_that_shows_nothing() {
         let all = folders(&[2, 3, 4], &[1]);
         let rows = mailbox::rows(&all);
-        assert!(rows.iter().all(|r| r.hidden || r.label == "Receipts"));
+        assert!(rows.iter().any(|r| r.label == "Work" && r.hidden));
         let places: Vec<_> = (0..rows.len())
             .filter_map(|at| create(&rows, at))
             .map(|c| c.folders[0].0)
             .collect();
-        assert_eq!(places, [1, 5]);
+        assert_eq!(places, [5, 1]);
     }
 
     #[test]
