@@ -169,7 +169,9 @@ T.Popup {
                 // .hb-palette__prefix: padding 2px 8px, radius-sm.
                 T.Control {
                     visible: control.prefix !== ""
-                    implicitWidth: Math.round(Math.max(implicitBackgroundWidth + leftInset + rightInset, implicitContentWidth + leftPadding + rightPadding))
+                    // A prefix can hold a long name: the field keeps its room.
+                    Layout.maximumWidth: Math.round(control.width / 2)
+                    implicitWidth: Math.ceil(Math.max(implicitBackgroundWidth + leftInset + rightInset, implicitContentWidth + leftPadding + rightPadding))
                     implicitHeight: Math.round(Math.max(implicitBackgroundHeight + topInset + bottomInset, implicitContentHeight + topPadding + bottomPadding))
                     leftPadding: 8
                     rightPadding: 8
@@ -182,6 +184,7 @@ T.Popup {
                     contentItem: Label {
                         style: Theme.text.labelSm
                         color: Theme.fgMuted
+                        elide: Text.ElideMiddle
                         text: control.prefix
                     }
                 }

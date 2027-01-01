@@ -443,6 +443,28 @@ What each source does:
 
 The call waits for the server and never goes in the action queue. But a rename that began must end, also after a kill. So `Engine::rename_folder` writes one row in the table `folder_renames` (`crates/sync/src/renames.rs`, queue version 24) before the call, and removes it after the end or an error. Each sync tries to finish the row of its account before it asks for the folders. `NotFound`, `Rejected` and `Invalid` end the row. After a `Server` error, or an answer with the old name, the row stays and the sync goes on, so new mail comes. The next round tries again, but not before the `retry_after` of the server. While the row stands, the folder and the folders inside keep the names and places of the store, so the store never gets half of a rename. A rename of another device in that tree shows only after the end. `Offline`, `Auth` and the other errors stop the sync as always. A list that the server wrote before the rename can come after it: for two minutes the old name in a list becomes the new one. One limit stays: when another device makes a label with one of the new paths while the app is closed in the middle, that label inside keeps its old path. No mail is lost.
 
+## Contract v31 (2026-12-31, owner-approved)
+The person can move a folder to another place, with all its mail and the folders inside.
+- **`MailSource::move_folder(folder, parent)`** puts one folder inside `parent`, or at the top level with `None`, and returns it as the next list gives it. The default is `Rejected`. The right `rename` of the folder and the right `add_folder` of the new parent say where it is possible. The top level needs only the first.
+- A folder that is already there is a success, without a request.
+
+All sources use `hyperbox_core::new_folder::move_once`. It reads the list first. It refuses a place inside the folder itself, a place with a folder of the same name (also with other capitals), and a place without the right. After an error without a clear refusal it reads the list again, because the server can have done it. So a lost answer never moves a folder two times.
+
+What each source does:
+- **Microsoft Graph: `POST mailFolders/{id}/move`.** The top level is `msgfolderroot`. The id comes from the answer.
+- **JMAP: `Mailbox/set update`** with the new `parentId`.
+- **Gmail API, IMAP and Proton Bridge** do not have it yet.
+
+**The id stays.** RFC 8621 says it for JMAP. Microsoft says that the ids of containers such as `mailFolder` are constant ([immutable ids](https://learn.microsoft.com/en-us/graph/outlook-immutable-id): "Container types (mailFolder, calendar, etc.) don't support immutable ID, but their regular IDs were already constant"). So the contract has no way to give a stored folder a new id. When a server does it all the same, the move is done, the waiting changes of the queue get the new id, the log has one line without the id or the name, and the next sync reads the folder again as a new one. Its mail downloads again, and nothing is lost.
+
+A move shows at once and works offline. `Engine::move_folder` checks the place on this device, writes one row in the table `folder_moves` (`crates/sync/src/folder_moves.rs`, queue version 25), and then changes the store.
+- There is one row for each folder. A second move before the request replaces the first, and a move back removes the row. After the request went out, the row stays with the later place, and that is a second request.
+- While the row stands, each list of the folders keeps the new place. For two minutes after the end, the old place in a list becomes the new one, because the server can have written that list before the move. Another place ends this: it is a move of another device.
+- A move goes out when the tree of the server permits it. When a folder takes the place that another one leaves, it waits for that one.
+- `Server` makes the row wait, as long as `wait_after` and the `retry_after` of the server say, and the sync goes on, so new mail comes. After 10 tries it is a refusal. `Offline`, `Auth`, `Blocked` and `Storage` keep the row and stop the round as always. `NotFound` ends the row, because the folder is gone. Each other error is a refusal: the folder goes back to its old place, and the app gets one `Event::FolderMoveRefused`.
+- **A rename waits for the moves.** The server compares a name with the folders beside it, so the folder must have its new place there first. `Engine::rename_folder` sends the waiting moves. When one of them must still wait, the rename gives that error and changes nothing.
+- The changes of emails and of `hidden` name the folder by its id, so their order with a move does not matter.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.

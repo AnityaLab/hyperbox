@@ -106,7 +106,7 @@ QtObject {
         saved[markKey(entry)] = Object.keys(now)
         branches.open = JSON.stringify(saved)
     }
-    // The folder that the person hides, shows, creates or renames, for the panel (`Sidebar.asked`).
+    // The folder that the person hides, shows, creates, renames or moves, for the panel (`Sidebar.asked`).
     property var asked: null
     // Opens what this folder is in, so its row shows: a hidden one is in the block of the hidden ones.
     function reveal(account, folder) {
@@ -118,15 +118,17 @@ QtObject {
     function openGroup(account) {
         if (!openAccounts[account]) openAccounts = Object.assign({}, openAccounts, { [account]: true })
     }
-    // Opens the account's group and each folder around this one.
+    // Opens the account's group and each folder around this one. Gives the keys of the ones that it opened.
     function openAround(account, folder) {
         const rows = new Map((nav.accounts.find(a => a.id === account)?.rows ?? []).map(row => [rowKey(row), row]))
-        if (!rows.has(String(folder))) return
+        if (!rows.has(String(folder))) return []
         openGroup(account)
         const around = []
         for (let key = rows.get(String(folder)).parent; key && !around.includes(key); key = rows.get(key)?.parent)
             around.push(key)
-        setBranches(account, around.filter(key => !openFolders[account]?.[key]), true)
+        const closed = around.filter(key => !openFolders[account]?.[key])
+        setBranches(account, closed, true)
+        return closed
     }
     // Drops the folders and the accounts that are gone. The rows of an account
     // whose folder list is not known are only its mailboxes, so it keeps every key.

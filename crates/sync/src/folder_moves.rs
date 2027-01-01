@@ -1,0 +1,521 @@
+//! Moves of a folder to another place. The store has the new place at once, and the move waits
+//! here until the server has it.
+//!
+//! What each part does:
+//! - A move writes a row ([`start`]), one for each folder: the next move of the same folder changes
+//!   the row. A move back before the row went out removes it, so the server hears nothing.
+//! - A row goes out as `sent`. When it is still here later (no connection, a restart), nobody knows
+//!   what the server did. It goes out again: the source looks at the list before it asks.
+//! - The list of a sync does not undo a move that waits, nor one that ended while the server wrote
+//!   the list ([`keep_places`]).
+//! - A server that fails does not stop the sync: the row waits and the rest goes on.
+//!
+//! The order of the moves is the order that the tree of the server allows: a folder can need the
+//! place that another one leaves.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use hyperbox_core::contract::model::{AccountId, Folder, FolderId};
+use hyperbox_core::contract::source::RemoteFolder;
+use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::new_folder::{is_inside, movable};
+use rusqlite::{Row, params};
+use tokio::time::Instant;
+
+use crate::Event;
+use crate::account::Worker;
+use crate::db::State;
+use crate::jobs::{MAX_ATTEMPTS, wait_after};
+use crate::new_folders::as_remote;
+use crate::queue::{Db as _, Queue, json};
+
+/// `old_parent`: the place on the server. A parent is a `remote_id`, and NULL is the top level.
+pub(crate) const SCHEMA: &str = "CREATE TABLE folder_moves (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account INTEGER NOT NULL,
+    remote_id TEXT NOT NULL,
+    old_parent TEXT,
+    parent TEXT,
+    sent INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account, remote_id)
+);";
+
+/// A list with the old place after this time is a new move of another device.
+const SETTLED: Duration = Duration::from_secs(2 * 60);
+
+#[derive(Clone, Debug)]
+struct FolderMove {
+    id: i64,
+    remote_id: String,
+    old_parent: Option<String>,
+    parent: Option<String>,
+    sent: bool,
+    attempts: u32,
+    next_at: i64,
+}
+
+impl FolderMove {
+    fn of(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            remote_id: row.get(1)?,
+            old_parent: row.get(2)?,
+            parent: row.get(3)?,
+            sent: row.get(4)?,
+            attempts: row.get(5)?,
+            next_at: row.get(6)?,
+        })
+    }
+}
+
+struct Done {
+    remote_id: String,
+    /// The places that an old list can still have.
+    old: Vec<Option<String>>,
+    parent: Option<String>,
+    at: Instant,
+}
+
+/// The moves that the server did and that the next lists can contradict.
+#[derive(Default, Clone)]
+pub(crate) struct DoneMoves(Arc<Mutex<Vec<Done>>>);
+
+impl DoneMoves {
+    fn lock(&self) -> MutexGuard<'_, Vec<Done>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, at: Instant, done: &FolderMove) {
+        let mut all = self.lock();
+        let before = all.iter().position(|d| d.remote_id == done.remote_id);
+        let mut old = before.map_or_else(Vec::new, |at| all.remove(at).old);
+        old.push(done.old_parent.clone());
+        old.retain(|place| *place != done.parent);
+        all.push(Done {
+            remote_id: done.remote_id.clone(),
+            old,
+            parent: done.parent.clone(),
+            at,
+        });
+    }
+
+    /// A folder with a third place ends this: another device moved it since.
+    fn apply(&self, now: Instant, list: &mut [RemoteFolder]) {
+        self.lock().retain(|done| {
+            if now.duration_since(done.at) >= SETTLED {
+                return false;
+            }
+            let Some(at) = list.iter().position(|f| f.remote_id == done.remote_id) else {
+                return true;
+            };
+            let late = done.old.contains(&list[at].parent);
+            if late && fits(list, &done.remote_id, done.parent.as_deref()) {
+                list[at].parent.clone_from(&done.parent);
+            }
+            late
+        });
+    }
+}
+
+/// `parent` is in the list and not inside the folder.
+fn fits(list: &[RemoteFolder], folder: &str, parent: Option<&str>) -> bool {
+    parent.is_none_or(|parent| {
+        list.iter().any(|f| f.remote_id == parent) && !is_inside(list, parent, folder)
+    })
+}
+
+impl Queue {
+    fn folder_moves(&self, account: AccountId) -> Result<Vec<FolderMove>> {
+        self.conn
+            .prepare_cached(
+                "SELECT id, remote_id, old_parent, parent, sent, attempts, next_at
+                 FROM folder_moves WHERE account = ? ORDER BY id",
+            )
+            .db()?
+            .query_map([account.0], FolderMove::of)
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()
+    }
+
+    fn save_folder_move(&self, account: AccountId, row: &FolderMove) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE folder_moves SET old_parent = ?, parent = ?, sent = ?, attempts = ?, next_at = ?
+                 WHERE id = ? AND account = ?",
+                params![
+                    row.old_parent,
+                    row.parent,
+                    row.sent,
+                    row.attempts,
+                    row.next_at,
+                    row.id,
+                    account.0
+                ],
+            )
+            .db()
+            .map(drop)
+    }
+
+    fn end_folder_move(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM folder_moves WHERE id = ?", [id])
+            .db()
+            .map(drop)
+    }
+
+    /// The server gave a folder a new id with its move. What waits for the folder goes to it, and
+    /// the next list brings it into the store.
+    fn folder_has_new_id(&mut self, account: AccountId, old: &str, new: &str) -> Result<()> {
+        let tx = self.conn.transaction().db()?;
+        tx.execute(
+            "UPDATE actions SET job = replace(job, ?, ?) WHERE account = ?",
+            params![json(&old)?, json(&new)?, account.0],
+        )
+        .db()?;
+        for (table, column) in [
+            ("deletes", "place"),
+            ("hidden_changes", "remote_id"),
+            ("folder_renames", "remote_id"),
+            ("folder_moves", "remote_id"),
+            ("folder_moves", "old_parent"),
+            ("folder_moves", "parent"),
+        ] {
+            tx.execute(
+                &format!("UPDATE {table} SET {column} = ? WHERE account = ? AND {column} = ?"),
+                params![new, account.0, old],
+            )
+            .db()?;
+        }
+        tx.commit().db()
+    }
+}
+
+/// Moves a folder in the store and lets it wait for the server. Gives its parent from before.
+pub(crate) fn start(
+    s: &mut State,
+    account: AccountId,
+    folder: FolderId,
+    parent: Option<FolderId>,
+) -> Result<Option<FolderId>> {
+    let folders = s.store.folders(account)?;
+    let find = |id: FolderId| {
+        let found = folders.iter().find(|f| f.id == id);
+        found.ok_or_else(|| Error::NotFound("The folder is not there any more.".into()))
+    };
+    let now = find(folder)?;
+    let place = parent.map(find).transpose()?.map(|f| f.remote_id.clone());
+    let mut list = as_remote(&folders);
+    movable(&list, &now.remote_id, place.as_deref())?;
+    if now.parent == parent {
+        return Ok(parent);
+    }
+    let row = list.iter_mut().find(|f| f.remote_id == now.remote_id);
+    let row = row.expect("`movable` found it");
+    let old = std::mem::replace(&mut row.parent, place.clone());
+
+    // The queue first: after a stop between the two, the next sync puts the move in the store.
+    let waiting = s.queue.folder_moves(account)?;
+    match waiting.into_iter().find(|m| m.remote_id == now.remote_id) {
+        Some(row) if !row.sent && row.old_parent == place => s.queue.end_folder_move(row.id)?,
+        Some(row) => s.queue.save_folder_move(
+            account,
+            &FolderMove {
+                parent: place,
+                attempts: 0,
+                ..row
+            },
+        )?,
+        None => s
+            .queue
+            .conn
+            .execute(
+                "INSERT INTO folder_moves (account, remote_id, old_parent, parent) VALUES (?, ?, ?, ?)",
+                params![account.0, now.remote_id, old, place],
+            )
+            .db()
+            .map(drop)?,
+    }
+    s.store.set_folders(account, &list)?;
+    Ok(now.parent)
+}
+
+/// Puts the moves on top of a folder list of the server.
+pub(crate) fn keep_places(
+    s: &State,
+    account: AccountId,
+    done: &DoneMoves,
+    now: Instant,
+    list: &mut [RemoteFolder],
+) -> Result<()> {
+    done.apply(now, list);
+    let mut waiting = Vec::new();
+    for mut row in s.queue.folder_moves(account)? {
+        let Some(folder) = list.iter().find(|f| f.remote_id == row.remote_id) else {
+            continue;
+        };
+        if folder.parent == row.parent {
+            if !row.sent {
+                // Another device did the same.
+                s.queue.end_folder_move(row.id)?;
+            }
+            continue;
+        }
+        if folder.parent != row.old_parent {
+            row.old_parent.clone_from(&folder.parent);
+            s.queue.save_folder_move(account, &row)?;
+        }
+        waiting.push(row);
+    }
+    // One move can make the room for another: again until nothing fits.
+    loop {
+        let before = waiting.len();
+        waiting.retain(|row| {
+            let fits = fits(list, &row.remote_id, row.parent.as_deref());
+            if fits && let Some(f) = list.iter_mut().find(|f| f.remote_id == row.remote_id) {
+                f.parent.clone_from(&row.parent);
+            }
+            !fits
+        });
+        if waiting.len() == before {
+            return Ok(());
+        }
+    }
+}
+
+/// The moves that the tree of the server allows now, the oldest first. When there is none, the
+/// oldest one: only the server can say what is wrong.
+fn possible(folders: &[Folder], waiting: Vec<FolderMove>) -> Vec<FolderMove> {
+    let mut server = as_remote(folders);
+    for row in &waiting {
+        if let Some(f) = server.iter_mut().find(|f| f.remote_id == row.remote_id) {
+            f.parent.clone_from(&row.old_parent);
+        }
+    }
+    let can = |row: &&FolderMove| movable(&server, &row.remote_id, row.parent.as_deref()).is_ok();
+    let now: Vec<FolderMove> = waiting.iter().filter(can).cloned().collect();
+    if now.is_empty() {
+        waiting.into_iter().take(1).collect()
+    } else {
+        now
+    }
+}
+
+fn next(s: &State, account: AccountId) -> Result<Option<FolderMove>> {
+    let waiting = s.queue.folder_moves(account)?;
+    if waiting.is_empty() {
+        return Ok(None);
+    }
+    let possible = possible(&s.store.folders(account)?, waiting);
+    Ok(possible.into_iter().min_by_key(|m| m.next_at))
+}
+
+/// When the next move may go out.
+pub(crate) fn next_due(s: &State, account: AccountId) -> Result<Option<i64>> {
+    Ok(next(s, account)?.map(|m| m.next_at))
+}
+
+/// The next move that may go out at `now`, marked as sent. `None` for `now` asks all of them.
+fn claim(s: &State, account: AccountId, now: Option<i64>) -> Result<Option<FolderMove>> {
+    let due = |m: &FolderMove| now.is_none_or(|now| m.next_at <= now);
+    let Some(mut row) = next(s, account)?.filter(due) else {
+        return Ok(None);
+    };
+    row.sent = true;
+    s.queue.save_folder_move(account, &row)?;
+    Ok(Some(row))
+}
+
+/// What the person wants now: the row can have a later place than `sent`, which went out.
+fn current(s: &State, account: AccountId, sent: &FolderMove) -> Result<Option<FolderMove>> {
+    let rows = s.queue.folder_moves(account)?;
+    Ok(rows.into_iter().find(|m| m.id == sent.id))
+}
+
+/// The server has the folder in the place that `sent` asked for, perhaps under a new id.
+fn finish(
+    s: &mut State,
+    account: AccountId,
+    sent: &FolderMove,
+    new_id: &str,
+    (done, at): (&DoneMoves, Instant),
+) -> Result<()> {
+    if let Some(row) = current(s, account, sent)? {
+        if row.parent == sent.parent {
+            s.queue.end_folder_move(row.id)?;
+        } else {
+            let old_parent = sent.parent.clone();
+            s.queue.save_folder_move(account, &again(row, old_parent))?;
+        }
+    }
+    if new_id == sent.remote_id {
+        // In the same call as the row: the next list finds one of the two.
+        done.add(at, sent);
+        return Ok(());
+    }
+    s.queue.folder_has_new_id(account, &sent.remote_id, new_id)
+}
+
+/// The later place of `row` is a new move from `old_parent`.
+fn again(row: FolderMove, old_parent: Option<String>) -> FolderMove {
+    FolderMove {
+        old_parent,
+        sent: false,
+        attempts: 0,
+        next_at: 0,
+        ..row
+    }
+}
+
+/// The server refused `sent` for good: the folder goes back. Gives it when the person has to hear
+/// of it: not when a later move already took it from that place.
+fn refuse(s: &mut State, account: AccountId, sent: &FolderMove) -> Result<Option<Folder>> {
+    let Some(row) = current(s, account, sent)? else {
+        return Ok(None);
+    };
+    if row.parent == row.old_parent {
+        s.queue.end_folder_move(row.id)?;
+        return Ok(None);
+    }
+    if row.parent != sent.parent {
+        let old_parent = row.old_parent.clone();
+        s.queue.save_folder_move(account, &again(row, old_parent))?;
+        return Ok(None);
+    }
+    let folders = s.store.folders(account)?;
+    let mut list = as_remote(&folders);
+    // Until the next list says where the server has it.
+    let old = row.old_parent.clone();
+    let old = old.filter(|old| fits(&list, &row.remote_id, Some(old)));
+    if let Some(f) = list.iter_mut().find(|f| f.remote_id == row.remote_id) {
+        f.parent = old;
+    }
+    s.store.set_folders(account, &list)?;
+    s.queue.end_folder_move(row.id)?;
+    Ok(folders.into_iter().find(|f| f.remote_id == row.remote_id))
+}
+
+impl Worker {
+    /// Sends the moves that may go. A server that fails makes them wait, and is no error of the
+    /// account: the mail goes on.
+    pub(crate) async fn send_folder_moves(&self) -> Result<()> {
+        self.send_moves(Some(self.clock.now_ms())).await.map(drop)
+    }
+
+    /// Before a change that needs the folders in their places on the server too.
+    pub(crate) async fn finish_folder_moves(&self) -> Result<()> {
+        match self.send_moves(None).await? {
+            Some(waits) => Err(waits),
+            None => Ok(()),
+        }
+    }
+
+    /// `now`: only the ones that are due. Gives the error of a move that has to wait.
+    async fn send_moves(&self, now: Option<i64>) -> Result<Option<Error>> {
+        let account = self.account;
+        let _turn = self.move_turn.lock().await;
+        loop {
+            let claimed = self.db.call(move |s| claim(s, account, now)).await?;
+            let Some(sent) = claimed else {
+                return Ok(None);
+            };
+            let parent = sent.parent.as_deref();
+            let error = match self.source.move_folder(&sent.remote_id, parent).await {
+                Ok(folder) => {
+                    self.finish_folder_move(sent, folder.remote_id).await?;
+                    continue;
+                }
+                Err(error) => error,
+            };
+            match error {
+                Error::NotFound(_) => {
+                    // The next list takes the folder out of the store.
+                    let id = sent.id;
+                    self.db.call(move |s| s.queue.end_folder_move(id)).await?;
+                }
+                Error::Server { retry_after, .. } => {
+                    // While the server fails as a whole, no try counts.
+                    let counts = self.sync_works.load(Ordering::SeqCst);
+                    let attempts = sent.attempts + u32::from(counts);
+                    if attempts >= MAX_ATTEMPTS {
+                        self.refuse_folder_move(sent, error).await?;
+                        continue;
+                    }
+                    log::warn!("account {}: the move of a folder waits: {error}", account.0);
+                    let asked = Duration::from_secs(retry_after.unwrap_or(0));
+                    let wait = wait_after(attempts.max(1)).max(asked).as_millis();
+                    let wait = i64::try_from(wait).unwrap_or(i64::MAX);
+                    let next_at = self.clock.now_ms().saturating_add(wait);
+                    self.db
+                        .call(move |s| {
+                            let Some(row) = current(s, account, &sent)? else {
+                                return Ok(());
+                            };
+                            let row = FolderMove {
+                                attempts,
+                                next_at,
+                                ..row
+                            };
+                            s.queue.save_folder_move(account, &row)
+                        })
+                        .await?;
+                    return Ok(Some(error));
+                }
+                Error::Storage(_) => {
+                    self.jobs_wait_for_keyring.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
+                Error::Offline(_) | Error::Auth(_) | Error::Blocked { .. } => return Err(error),
+                error => self.refuse_folder_move(sent, error).await?,
+            }
+        }
+    }
+
+    async fn finish_folder_move(&self, sent: FolderMove, new_id: String) -> Result<()> {
+        let (account, done, at) = (self.account, self.done_moves.clone(), Instant::now());
+        let renamed = new_id != sent.remote_id;
+        self.db
+            .call(move |s| finish(s, account, &sent, &new_id, (&done, at)))
+            .await?;
+        if renamed {
+            log::warn!("account {}: a moved folder has a new id", account.0);
+            self.signals.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn refuse_folder_move(&self, sent: FolderMove, error: Error) -> Result<()> {
+        let account = self.account;
+        log::warn!(
+            "account {}: the server refused to move a folder: {error}",
+            account.0
+        );
+        let told = self
+            .db
+            .call(move |s| {
+                let Some(folder) = refuse(s, account, &sent)? else {
+                    return Ok(None);
+                };
+                let folders = s.store.folders(account)?;
+                let to = folders
+                    .iter()
+                    .find(|f| Some(&f.remote_id) == sent.parent.as_ref());
+                Ok(Some((folder, to.map(|f| f.id))))
+            })
+            .await?;
+        self.emit(Event::ThreadsChanged { account });
+        if let Some((folder, parent)) = told {
+            self.emit(Event::FolderMoveRefused {
+                account,
+                folder: folder.id,
+                name: folder.name,
+                parent,
+            });
+        }
+        Ok(())
+    }
+}

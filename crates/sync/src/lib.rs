@@ -45,6 +45,7 @@ pub use drafts::{DiscardedEditor, DraftLocation, EditorDraft};
 mod edits;
 mod files;
 mod finished;
+mod folder_moves;
 mod hidden_changes;
 mod invitations;
 pub use files::{FileOptions, QUIET, private_dir, safe_name};
@@ -352,6 +353,14 @@ pub enum Event {
         folder: FolderId,
         name: String,
         hidden: bool,
+    },
+    /// The server refused for good to move the Folder with this `name` into `parent` (`None`: the
+    /// top level): it is back in its old place. One event for one [`Engine::move_folder`].
+    FolderMoveRefused {
+        account: AccountId,
+        folder: FolderId,
+        name: String,
+        parent: Option<FolderId>,
     },
     /// A service of the Account is blocked (contract v14d): it waits for
     /// [`Engine::retry_service`]. The other services go on. `help` is the provider's page for
@@ -691,6 +700,8 @@ impl Engine {
             new_folders: Default::default(),
             renames: Default::default(),
             rename_turn: Default::default(),
+            done_moves: Default::default(),
+            move_turn: Default::default(),
         });
         let running = Arc::clone(&worker);
         let task = self.inner.runtime.spawn(async move {
@@ -1892,6 +1903,26 @@ impl Engine {
         name: &str,
     ) -> Result<Folder> {
         self.worker(account)?.rename_folder(folder, name).await
+    }
+
+    /// Moves a Folder with all that is inside into `parent` (`None`: the top level): at once in
+    /// the store, then on the server. Gives the parent from before, for an undo. An error says
+    /// that this place cannot have it, and nothing changed.
+    pub async fn move_folder(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+        parent: Option<FolderId>,
+    ) -> Result<Option<FolderId>> {
+        let old = self
+            .inner
+            .db
+            .call(move |s| folder_moves::start(s, account, folder, parent))
+            .await?;
+        if old != parent {
+            self.changed(account);
+        }
+        Ok(old)
     }
 
     /// A local change: the lists reload, and the Account's loop sends it.

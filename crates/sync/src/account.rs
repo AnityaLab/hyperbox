@@ -26,6 +26,7 @@ use crate::bodies::InFlight;
 use crate::clock::{Backoff, Clock};
 use crate::db::{Db, State};
 use crate::edits::{AfterMove, Resolution};
+use crate::folder_moves::DoneMoves;
 use crate::jobs::{self, Job, Queued, Taken};
 use crate::new_folders::NewFolders;
 use crate::pace::Pace;
@@ -210,6 +211,9 @@ pub struct Worker {
     pub(crate) renames: Renames,
     /// Held while a rename of a Folder runs.
     pub(crate) rename_turn: tokio::sync::Mutex<()>,
+    pub(crate) done_moves: DoneMoves,
+    /// Held while the moves of the Folders go out.
+    pub(crate) move_turn: tokio::sync::Mutex<()>,
 }
 
 impl Worker {
@@ -502,6 +506,7 @@ impl Worker {
         let _guard = self.signals.page_gate.lock().await;
         self.retire_drafts().await?;
         self.send_hidden_changes().await?;
+        self.send_folder_moves().await?;
         let more = self.flush_queue(batch).await?;
         if more && batch.draft_failed {
             return Ok(more);
@@ -577,12 +582,13 @@ impl Worker {
             .call(move |s| {
                 let jobs = s.queue.next_job_due(account)?;
                 let folders = s.queue.next_hidden_change_due(account)?;
+                let places = crate::folder_moves::next_due(s, account)?;
                 let drafts = if drafts {
                     s.queue.next_draft_due(account)?
                 } else {
                     None
                 };
-                Ok([jobs, folders, drafts].into_iter().flatten().min())
+                Ok([jobs, folders, places, drafts].into_iter().flatten().min())
             })
             .await
     }

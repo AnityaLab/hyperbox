@@ -150,6 +150,14 @@ impl MailSource for GraphMail {
         Box::pin(self.rename(folder, name))
     }
 
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, contract::Result<RemoteFolder>> {
+        Box::pin(self.put_into(folder, parent))
+    }
+
     fn sync<'a>(
         &'a self,
         since: Option<&'a SyncCursor>,

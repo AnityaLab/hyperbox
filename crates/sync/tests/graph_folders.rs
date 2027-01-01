@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use hyperbox_conformance::engine::*;
 use hyperbox_conformance::gmail::FakeToken;
+use hyperbox_conformance::graph::{Fault, Seen};
 use hyperbox_conformance::graph_mail::{FakeFolder, FakeGraphMail, INBOX, TOKEN, personal_folders};
 use hyperbox_conformance::mail::Fake;
 use hyperbox_core::contract::model::{
-    Account, CredentialRef, Folder, GrantId, MailBackend, ProfileId, ServiceConfig, SubmitBackend,
+    Account, CredentialRef, FlagChanges, Folder, GrantId, MailBackend, ProfileId, ServiceConfig,
+    SubmitBackend,
 };
-use hyperbox_core::contract::query::{FolderRef, Query, Term};
+use hyperbox_core::contract::query::{FolderRef, Query, State, Term};
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::folder_path::Paths;
 use hyperbox_graph::{GraphMail, MailboxLimit};
@@ -162,4 +164,148 @@ async fn a_folder_that_is_deleted_goes_with_its_mail_but_not_what_moved_away() {
         mail_in(&t, "INBOX/Travel/2026").await == ["Mail stays"]
     })
     .await;
+}
+
+async fn move_folder(t: &Setup, id: &str, parent: Option<&str>) {
+    let all = folders(t).await;
+    let of = |id: &str| all.iter().find(|f| f.remote_id == id).unwrap().id;
+    let parent = parent.map(of);
+    let moved = t.engine.move_folder(t.account, of(id), parent).await;
+    moved.unwrap();
+}
+
+/// The requests that moved a folder.
+fn moves(seen: &[Seen]) -> usize {
+    let is_move = |s: &&Seen| s.method == "POST" && s.path.contains("/mailFolders/");
+    seen.iter().filter(is_move).count()
+}
+
+#[tokio::test]
+async fn a_moved_folder_downloads_no_mail_again() {
+    let (t, server) = synced().await;
+    let received = jiff::Timestamp::now().to_string();
+    for n in 0..3 {
+        let inside = FakeFolder::new(&format!("f-in-{n}"), &format!("In {n}"), Some("f-travel"));
+        server.state().folders.push(inside.of_class("IPF.Note"));
+    }
+    let tree = ["f-travel", "f-in-0", "f-in-1", "f-in-2"];
+    for n in 0..5_000 {
+        server.deliver(
+            tree[n % 4],
+            &format!("m{n}"),
+            &format!("Old {n}"),
+            &received,
+        );
+    }
+    t.engine.wake(t.account);
+    until(&t, "the mail", async || {
+        stored(&t.engine, t.account).await.len() == 5_003
+    })
+    .await;
+    sync_ended(&t, &server).await;
+    let before = (folders(&t).await, stored(&t.engine, t.account).await);
+    server.take_seen();
+
+    move_folder(&t, "f-travel", Some("f-work")).await;
+    assert!(paths(&t).await.contains(&"Work/Travel/In 2".to_string()));
+    until(&t, "the move", async || {
+        let state = server.state();
+        let travel = state.folders.iter().find(|f| f.id == "f-travel");
+        travel.unwrap().parent.as_deref() == Some("f-work")
+    })
+    .await;
+    sync_ended(&t, &server).await;
+    let seen = server.take_seen();
+    assert_eq!(moves(&seen), 1);
+    let fresh = |s: &&Seen| s.path.contains("/messages") && !s.query.contains("deltatoken");
+    let fresh: Vec<&Seen> = seen.iter().filter(fresh).collect();
+    assert!(fresh.is_empty(), "{fresh:?}");
+    assert!(seen.len() < 60, "{} requests", seen.len());
+
+    let after = folders(&t).await;
+    for (old, new) in before.0.iter().zip(&after) {
+        assert_eq!((old.id, &old.remote_id), (new.id, &new.remote_id));
+    }
+    assert!(stored(&t.engine, t.account).await == before.1);
+}
+
+/// Lets two whole rounds go by, so a list from before is saved too.
+async fn sync_ended(t: &Setup, server: &FakeGraphMail) {
+    for _ in 0..2 {
+        let lists = || {
+            let state = server.state();
+            let list = |s: &&Seen| s.path.contains("/mailFolders/delta");
+            state.seen.iter().filter(list).count()
+        };
+        let before = lists();
+        t.engine.wake(t.account);
+        until(t, "a round", async || lists() > before).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Microsoft says that the id of a folder is constant. When a server gives a new one, the move is
+/// done, and the next sync reads the folder again.
+#[tokio::test]
+async fn a_move_that_gives_a_new_id_loses_nothing() {
+    let (mut t, server) = synced().await;
+    t.events();
+    let unread = Query::default().and(Term::Is(State::Unread));
+    let (inbox, _) = t.find_remote("in").await;
+    let (_, travel) = t.find_remote("travel").await;
+    let wait = Fault {
+        status: 503,
+        retry_after: None,
+        code: None,
+    };
+    for id in ["in", "travel"] {
+        let mut state = server.state();
+        state.part_faults.insert(id.into(), wait.clone());
+    }
+    let to = folders(&t).await;
+    let to = to.iter().find(|f| f.remote_id == "f-travel-2026").unwrap();
+    // One goes into the folder, and one of the folder becomes read. Both wait.
+    t.engine.move_thread(inbox, to.id, None).await.unwrap();
+    let read = FlagChanges {
+        seen: Some(true),
+        ..FlagChanges::default()
+    };
+    t.engine.set_flags(travel.id, read).await.unwrap();
+
+    server.state().new_ids_for_moves = true;
+    server.take_seen();
+    move_folder(&t, "f-travel-2026", Some("f-work-2026")).await;
+    let new_id = || {
+        let state = server.state();
+        let found = state
+            .folders
+            .iter()
+            .find(|f| f.name == "2026" && f.parent.as_deref() == Some("f-work-2026"));
+        found.map(|f| f.id.clone())
+    };
+    until(&t, "the move", async || new_id().is_some()).await;
+    let new_id = new_id().unwrap();
+    assert_ne!(new_id, "f-travel-2026");
+    server.state().part_faults.clear();
+
+    until(&t, "the two emails", async || {
+        let both = mail_in(&t, "Work/2026/2026").await.len() == 2;
+        let state = server.state();
+        both && state.messages["in"].folder == new_id
+            && state.messages["travel"].json["isRead"] == true
+    })
+    .await;
+    sync_ended(&t, &server).await;
+    assert_eq!(moves(&server.take_seen()), 1);
+    assert_eq!(mail_in(&t, "Work/2026/2026").await.len(), 2);
+    assert!(!paths(&t).await.contains(&"INBOX/Travel/2026".to_string()));
+    assert_eq!(t.threads(Query::default()).await.len(), 3);
+    assert_eq!(t.threads(unread).await.len(), 2);
+    let bad = |e: &Event| {
+        matches!(
+            e,
+            Event::FolderMoveRefused { .. } | Event::ActionFailed { .. }
+        )
+    };
+    assert!(!t.events().iter().any(bad));
 }
