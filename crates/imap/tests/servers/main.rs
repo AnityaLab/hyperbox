@@ -3,6 +3,7 @@
 
 mod connect;
 mod delete_forever;
+mod deletes_many;
 mod hardening;
 mod imap;
 mod kept;

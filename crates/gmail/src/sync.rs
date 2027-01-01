@@ -19,7 +19,7 @@ use crate::{decode, labels};
 /// `messages.get` calls in flight at once. Gmail allows about 50 per second per user.
 const CONCURRENT_GETS: usize = 8;
 /// The largest `maxResults` that `messages.list` and `history.list` take.
-const MAX_PAGE: usize = 500;
+pub(crate) const MAX_PAGE: usize = 500;
 /// Messages on the first page of a first sync. A Message without its body costs 20 quota units
 /// and the limiter spends 80 a second, so the first rows show after about 4 s.
 const FIRST_PAGE: usize = 20;
@@ -226,7 +226,7 @@ async fn history_start(api: &Api) -> Result<String> {
 }
 
 /// The number of the last change of the mailbox.
-async fn history_id(api: &Api, lane: Lane) -> Result<String> {
+pub(crate) async fn history_id(api: &Api, lane: Lane) -> Result<String> {
     let profile: Profile = api.get_in(lane, &["profile"], &[]).await?;
     Ok(profile.history_id)
 }
@@ -536,7 +536,7 @@ pub async fn search(
 }
 
 /// One newest-first page. Gmail omits spam and trash by default, including on a label query.
-async fn list(
+pub(crate) async fn list(
     api: &Api,
     lane: Lane,
     q: Option<&str>,

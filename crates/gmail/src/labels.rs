@@ -20,6 +20,7 @@ pub const UNREAD: &str = "UNREAD";
 pub const STARRED: &str = "STARRED";
 pub const DRAFT: &str = "DRAFT";
 pub const TRASH: &str = "TRASH";
+pub const SPAM: &str = "SPAM";
 
 /// Gmail makes its own labels: nobody can change them.
 const SYSTEM_RIGHTS: FolderRights = FolderRights {
