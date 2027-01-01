@@ -3,18 +3,20 @@
 //! and again after the engine changes the store (at most a few times a second during a sync).
 //!
 //! `json`: `{ unified, drafts, outbox: { count, failed, scheduled }, accounts: [{ id, name, tone,
-//! address, provider, unread, new, unified, listed, rows: [{ key, id, folder, remoteId, label, icon,
-//! depth, count, parent, path, holdsMail, unopened, category }] }] }`. The top `unified` is the Unified Inbox's
-//! unread count, `drafts` its local and distinct server drafts, both without the Accounts that are
-//! out of the unified mailboxes (an Account's `unified` is false). `provider` is the name of who
-//! answers for the mail: the provider's, or the Account's for a server without one. `unread` is an Account's Inbox
-//! unread count, and `listed` says that the store has its list of Folders. A row of a Folder has
-//! its `id`, its name (`folder`) and the server's own ID for it (`remoteId`, the same on every
-//! computer); a mailbox has a `key`, and its `id` is -1. `parent` is the row that a row is inside
-//! of: the `key` of a mailbox or the `id` of a Folder, "" at the top level. `path` has the names
-//! from the top level to the row. A Folder that only has Folders inside has no `holdsMail`, one
-//! that the last sync could not open is `unopened` (also on its mailbox), and a `category` is one
-//! of Gmail's. A row's `count` is -1 when the row shows no count
+//! address, provider, unread, new, unified, listed, rows: [{ key, id, folder, remoteId, label,
+//! icon, depth, count, parent, path, holdsMail, hidden, menu, unopened, category }] }] }`. The top
+//! `unified` is the Unified Inbox's unread count, `drafts` its local and distinct server drafts,
+//! both without the Accounts that are out of the unified mailboxes (an Account's `unified` is
+//! false). `provider` is the name of who answers for the mail: the provider's, or the Account's for
+//! a server without one. `unread` is an Account's Inbox unread count, and `listed` says that the
+//! store has its list of Folders. A row of a Folder has its `id`, its name (`folder`) and the
+//! server's own ID for it (`remoteId`, the same on every computer); a mailbox has a `key`, and its
+//! `id` is -1. `parent` is the row that a row is inside of: the `key` of a mailbox or the `id` of a
+//! Folder, "" at the top level. `path` has the names from the top level to the row. A `hidden`
+//! Folder is not in the list of its provider: the row stays here, and the sidebar puts it behind a
+//! line. `menu` is what `folder_menu` gives for the row. A Folder that only has Folders inside has
+//! no `holdsMail`, one that the last sync could not open is `unopened` (also on its mailbox), and a
+//! `category` is one of Gmail's. A row's `count` is -1 when the row shows no count
 //! (`mailbox::Counted::None`).
 //!
 //! `new` is the sidebar's count (notifications.md "Counts", C1 and C3): Inbox threads with an
@@ -60,6 +62,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
+use crate::folder_menu;
 use crate::mailbox::{self, Counted, Mailbox};
 use crate::service::{Service, service};
 
@@ -119,6 +122,8 @@ fn read(
     mut drafts: HashMap<AccountId, u32>,
     copies: &[(AccountId, String, String)],
     unopened: &HashSet<FolderId>,
+    // The Accounts whose provider can hide a Folder.
+    hides: &HashSet<AccountId>,
 ) -> Result<Value> {
     for (account, count) in store.draft_counts(copies)? {
         *drafts.entry(account).or_default() += count;
@@ -132,8 +137,9 @@ fn read(
         let paths = Paths::new(&folders);
         let mut rows = Vec::new();
         let mut inbox = 0;
-        for row in mailbox::rows(&folders) {
-            let q = mailbox::row_query(&row, account, &folders);
+        let shown = mailbox::rows(&folders);
+        for (at, row) in shown.iter().enumerate() {
+            let q = mailbox::row_query(row, account, &folders);
             let count = match row.counted {
                 Counted::Unread => i64::from(unread(&q)?),
                 Counted::Total if row.key == "drafts" => {
@@ -156,7 +162,9 @@ fn read(
                 "parent": row.parent.map_or_else(String::new, mailbox::Parent::row),
                 "path": row.path,
                 "holdsMail": row.folder.is_none_or(|f| f.holds_mail),
-                "unopened": mailbox::folder_of(&row, &folders).is_some_and(|f| unopened.contains(&f.id)),
+                "hidden": row.hidden,
+                "menu": folder_menu::commands(&shown, at, hides.contains(&account.id)),
+                "unopened": mailbox::folder_of(row, &folders).is_some_and(|f| unopened.contains(&f.id)),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
             }));
@@ -269,7 +277,9 @@ async fn load(s: &'static Service, marks: Marks) -> String {
             })
             .collect();
         let unopened = s.engine.unopened();
-        s.read(move |store| read(store, &accounts, &marks, local, &copies, &unopened))
+        let ids = accounts.iter().map(|a| a.id);
+        let hides = ids.filter(|&id| s.engine.hides_folders(id)).collect();
+        s.read(move |store| read(store, &accounts, &marks, local, &copies, &unopened, &hides))
             .await
     }
     .await
@@ -419,6 +429,7 @@ mod tests {
             HashMap::new(),
             &[],
             &HashSet::new(),
+            &HashSet::new(),
         )
         .unwrap();
         let rows = read["accounts"][0]["rows"].as_array().unwrap();
@@ -474,6 +485,7 @@ mod tests {
             HashMap::new(),
             &[],
             &HashSet::new(),
+            &HashSet::new(),
         )
         .unwrap();
         let mut shown = Vec::new();
@@ -513,12 +525,70 @@ mod tests {
         let closed = saved.iter().filter(|f| f.name != "Legal").map(|f| f.id);
         let accounts = store.accounts().unwrap();
         let (marks, closed) = (Marks::new(), closed.collect());
-        let read = read(&store, &accounts, &marks, HashMap::new(), &[], &closed).unwrap();
+        let read = read(
+            &store,
+            &accounts,
+            &marks,
+            HashMap::new(),
+            &[],
+            &closed,
+            &HashSet::new(),
+        )
+        .unwrap();
         let entry = &read["accounts"][0];
         assert_eq!(entry["provider"], "Gmail");
         let rows = entry["rows"].as_array().unwrap();
         let unopened: Vec<_> = rows.iter().filter(|r| r["unopened"] == true).collect();
         let labels: Vec<_> = unopened.iter().map(|r| &r["label"]).collect();
         assert_eq!(labels, ["Sent", "Travel"]);
+    }
+
+    #[test]
+    fn only_an_account_that_hides_folders_has_commands_for_them() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        for n in 1..=2 {
+            let address = format!("me{n}@example.com");
+            let account = crate::service::google_account(address, "Work".into(), n);
+            let account = store.add_account(&account).unwrap();
+            let mut old = RemoteFolder::new("Old", "Old", None);
+            old.hidden = true;
+            let remote = [
+                RemoteFolder::new("Sent", "Sent", Some(FolderRole::Sent)),
+                RemoteFolder::new("Travel", "Travel", None),
+                old,
+            ];
+            store.set_folders(account, &remote).unwrap();
+        }
+        let accounts = store.accounts().unwrap();
+        let read = read(
+            &store,
+            &accounts,
+            &Marks::new(),
+            HashMap::new(),
+            &[],
+            &HashSet::new(),
+            &HashSet::from([accounts[0].id]),
+        )
+        .unwrap();
+        let rows = |account: usize| {
+            let rows = read["accounts"][account]["rows"].as_array().unwrap();
+            let row = |label: &str| rows.iter().find(|r| r["label"] == label).unwrap().clone();
+            ["Sent", "Travel", "Old"].map(row)
+        };
+        let [sent, travel, old] = rows(0);
+        assert_eq!(sent["menu"], json!([]));
+        assert_eq!(
+            travel["menu"],
+            json!([{ "id": "hide", "folders": [travel["id"]] }])
+        );
+        assert_eq!(
+            old["menu"],
+            json!([{ "id": "show", "folders": [old["id"]] }])
+        );
+        assert_eq!(
+            (&travel["hidden"], &old["hidden"]),
+            (&json!(false), &json!(true))
+        );
+        assert!(rows(1).iter().all(|row| row["menu"] == json!([])));
     }
 }

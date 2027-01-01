@@ -51,6 +51,17 @@ pub mod qobject {
         #[cxx_name = "filingRefused"]
         fn filing_refused(self: Pin<&mut MailService>, filing: QString);
 
+        /// The Folder is as it was before `hideFolders`: JSON `{ account, folder, name, hidden,
+        /// provider }`, where `hidden` is what the provider did not do.
+        #[qsignal]
+        #[cxx_name = "folderRefused"]
+        fn folder_refused(self: Pin<&mut MailService>, folder: QString);
+        /// Hides Folders of an Account from the folder list, or shows them again. `folders`: their
+        /// ids as JSON. The list has the change before the server knows it.
+        #[qinvokable]
+        #[cxx_name = "hideFolders"]
+        fn hide_folders(self: &MailService, account: f64, folders: &QString, hidden: bool);
+
         /// Syncs every Account that is synced, offline or failed now, without the wait ("Check for
         /// new mail"): a person's refresh, with the IMAP full check (contract v14c).
         #[qinvokable]
@@ -427,7 +438,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use hyperbox_core::contract::model::{Account, AccountId, FlagChanges, MessageId, ThreadId};
+use hyperbox_core::contract::model::{
+    Account, AccountId, FlagChanges, FolderId, MessageId, ThreadId,
+};
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_sync::{AccountState, Event, OutboxState};
@@ -568,6 +581,23 @@ impl cxx_qt::Initialize for qobject::MailService {
                     Some(Event::DeleteRefused { error, .. }) => {
                         let text = delete_refused(&error);
                         qt.queue(move |service| service.notice(QString::from(text.as_str())))
+                    }
+                    Some(Event::FolderRefused {
+                        account,
+                        folder,
+                        name,
+                        hidden,
+                    }) => {
+                        let provider = s.account(account);
+                        let provider = provider.as_ref().map_or("", menu_actions::provider);
+                        let text = json!({
+                            "account": account, "folder": folder, "name": name, "hidden": hidden,
+                            "provider": provider,
+                        })
+                        .to_string();
+                        qt.queue(move |service| {
+                            service.folder_refused(QString::from(text.as_str()))
+                        })
                     }
                     // Refresh on changes to either the configured accounts or their sync states.
                     // A sent Message can have switched its Account to Graph (no event says so).
@@ -760,6 +790,16 @@ impl qobject::MailService {
     fn mark(&self, thread: f64, mark: ThreadMark) {
         self.run(thread, move |s, id| async move {
             commands::mark_thread(&s.engine, id, mark).await.map(drop)
+        });
+    }
+
+    fn hide_folders(&self, account: f64, folders: &QString, hidden: bool) {
+        let (account, folders) = (AccountId(account as i64), folders.to_string());
+        self.change(async move {
+            let folders: Vec<FolderId> = serde_json::from_str(&folders)
+                .map_err(|e| Error::Invalid(format!("folders: {e}")))?;
+            let engine = &service().engine;
+            engine.set_hidden(account, folders, hidden).await.map(drop)
         });
     }
 

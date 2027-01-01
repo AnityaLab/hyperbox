@@ -174,6 +174,9 @@ pub struct Row<'a> {
     pub parent: Option<Parent>,
     /// The names from the top level to this row (a name can have a "/").
     pub path: Vec<String>,
+    /// The row is not in the list: the provider hides its Folder. A Folder without mail has no
+    /// state of its own: it is hidden when it holds others and none of them shows.
+    pub hidden: bool,
 }
 
 /// The row that a Folder is inside of.
@@ -252,10 +255,10 @@ pub fn rows(folders: &[Folder]) -> Vec<Row<'_>> {
         let key = mailbox_of(f.role?)?;
         Some((f.id, Parent::Mailbox(key)))
     }));
-    let mut inside: HashMap<Option<Parent>, Vec<&Folder>> = HashMap::new();
+    let mut children: HashMap<Option<Parent>, Vec<&Folder>> = HashMap::new();
     for f in own {
         let parent = f.parent.and_then(|id| parents.get(&id).copied());
-        inside.entry(parent).or_default().push(f);
+        children.entry(parent).or_default().push(f);
     }
 
     let mut rows = Vec::new();
@@ -269,18 +272,38 @@ pub fn rows(folders: &[Folder]) -> Vec<Row<'_>> {
             counted,
             parent: None,
             path: vec![label.into()],
+            hidden: false,
         };
         let path = row.path.clone();
         rows.push(row);
-        add_inside(&mut rows, &mut inside, Some(Parent::Mailbox(key)), &path);
+        add_inside(&mut rows, &mut children, Some(Parent::Mailbox(key)), &path);
     }
     for id in CATEGORIES {
         if let Some(f) = folders.iter().find(|f| f.remote_id == id) {
             rows.push(folder_row(f, Counted::None, None, &[]));
         }
     }
-    add_inside(&mut rows, &mut inside, None, &[]);
+    add_inside(&mut rows, &mut children, None, &[]);
+    // From the end: the rows inside a row are after it.
+    for i in (0..rows.len()).rev() {
+        let Some(f) = rows[i].folder.filter(|f| !is_category(f)) else {
+            continue;
+        };
+        let within = inside(&rows, i);
+        rows[i].hidden = if f.holds_mail {
+            f.hidden
+        } else {
+            !within.is_empty() && within.iter().all(|r| r.hidden)
+        };
+    }
     rows
+}
+
+/// The rows inside the row at `at`, at every level.
+pub fn inside<'r, 'a>(rows: &'r [Row<'a>], at: usize) -> &'r [Row<'a>] {
+    let after = &rows[at + 1..];
+    let end = after.iter().position(|r| r.depth <= rows[at].depth);
+    &after[..end.unwrap_or(after.len())]
 }
 
 /// Adds the Folders inside `parent`, each one with those inside it right after it.
@@ -351,6 +374,7 @@ fn folder_row<'a>(
         counted,
         parent,
         path: [above, std::slice::from_ref(&f.name)].concat(),
+        hidden: false,
     }
 }
 
@@ -394,6 +418,32 @@ mod tests {
             parent: Some(FolderId(parent)),
             ..folder
         }
+    }
+
+    #[test]
+    fn a_folder_without_mail_is_hidden_when_nothing_inside_it_shows() {
+        let hidden = |f: Folder| Folder { hidden: true, ..f };
+        let without_mail = |f: Folder| Folder {
+            holds_mail: false,
+            ..f
+        };
+        let folders = [
+            hidden(folder(1, "INBOX", "INBOX", Some(FolderRole::Inbox))),
+            without_mail(folder(2, "Lists", "Lists", None)),
+            without_mail(inside(2, folder(3, "Lists/Old", "Old", None))),
+            hidden(inside(3, folder(4, "Lists/Old/One", "One", None))),
+            hidden(folder(5, "Mixed", "Mixed", None)),
+            inside(5, folder(6, "Mixed/Shown", "Shown", None)),
+            without_mail(folder(7, "Shared", "Shared", None)),
+            hidden(inside(7, folder(8, "Shared/One", "One", None))),
+            inside(7, folder(9, "Shared/Two", "Two", None)),
+            without_mail(folder(10, "Alone", "Alone", None)),
+        ];
+        let rows = rows(&folders);
+        let hidden: Vec<_> = rows.iter().filter(|r| r.hidden).collect();
+        let paths: Vec<_> = hidden.iter().map(|r| r.path.join("/")).collect();
+        let expected = ["Lists", "Lists/Old", "Lists/Old/One", "Mixed", "Shared/One"];
+        assert_eq!(paths, expected);
     }
 
     /// The label and the depth of each own Folder.

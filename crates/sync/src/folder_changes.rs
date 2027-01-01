@@ -300,10 +300,10 @@ fn later<'a>(changes: &'a [FolderChange], change: &FolderChange) -> Option<&'a F
         .find(|c| c.id > change.id && c.remote_id == change.remote_id)
 }
 
-/// The server refuses a change for good: the folder goes back. Gives its name when the person has
+/// The server refuses a change for good: the folder goes back. Gives it when the person has
 /// to hear of it: not for the second one of the same click, and not when a later click already
 /// asked for the old state.
-fn refuse(s: &mut State, account: AccountId, change: &FolderChange) -> Result<Option<String>> {
+fn refuse(s: &mut State, account: AccountId, change: &FolderChange) -> Result<Option<Folder>> {
     let changes = s.queue.folder_changes(account)?;
     if let Some(later) = later(&changes, change) {
         s.queue.end_folder_change(later.id)?;
@@ -323,10 +323,8 @@ fn refuse(s: &mut State, account: AccountId, change: &FolderChange) -> Result<Op
         return Ok(None);
     }
     s.queue.click_was_told(account, change.click)?;
-    let folder = folders
-        .into_iter()
-        .find(|f| f.remote_id == change.remote_id);
-    Ok(folder.map(|f| f.name))
+    let mut folders = folders.into_iter();
+    Ok(folders.find(|f| f.remote_id == change.remote_id))
 }
 
 /// The `click` of the changes whose click had a refusal: the person heard of it.
@@ -418,10 +416,11 @@ impl Worker {
         let hidden = change.hidden;
         let told = self.db.call(move |s| refuse(s, account, &change)).await?;
         self.emit(Event::ThreadsChanged { account });
-        if let Some(name) = told {
+        if let Some(folder) = told {
             self.emit(Event::FolderRefused {
                 account,
-                name,
+                folder: folder.id,
+                name: folder.name,
                 hidden,
             });
         }

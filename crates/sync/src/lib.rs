@@ -335,10 +335,11 @@ pub enum Event {
         account: AccountId,
         error: Error,
     },
-    /// The server refused for good to hide the Folder `name` (or to show it, `hidden: false`):
+    /// The server refused for good to hide the Folder with this `name` (or to show it, `hidden: false`):
     /// it is back as before. One event for one [`Engine::set_hidden`].
     FolderRefused {
         account: AccountId,
+        folder: FolderId,
         name: String,
         hidden: bool,
     },
@@ -578,6 +579,15 @@ impl Engine {
             closed.unwrap_or_else(PoisonError::into_inner).clone()
         });
         closed.collect()
+    }
+
+    /// Whether [`Engine::set_hidden`] can do something for this Account. Yes also before its
+    /// source answered for the first time: the change waits for it.
+    pub fn hides_folders(&self, account: AccountId) -> bool {
+        self.loops().running.get(&account).is_some_and(|r| {
+            let known = r.worker.capabilities.borrow();
+            known.as_ref().is_none_or(|c| c.hide_folder)
+        })
     }
 
     /// Saves a new Account in the store (`account.id` is ignored) and returns its id. Start
