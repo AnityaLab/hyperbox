@@ -14,13 +14,14 @@ use hyperbox_core::contract::model::AccountId;
 use hyperbox_core::contract::source::RemoteFolder;
 use hyperbox_core::folder_path::{nest, path_in};
 
-use super::{FolderMove, Kind, current};
+use super::by_path::has_paths;
+use super::{FolderMove, Kind, current, in_steps};
 use crate::db::State;
 use crate::label_deletes::{has_labels, labels_of_deletes, with_name};
 use crate::queue::Queue;
 
 impl FolderMove {
-    /// This row for a label that goes to `place` now.
+    /// This row for a label, or a folder whose id is its path, that goes to `place` now.
     pub(super) fn to(self, place: Option<String>) -> Self {
         let asked = self.clone().request().parent;
         let (kind, parent, back) = if self.sent && asked != place {
@@ -33,12 +34,6 @@ impl FolderMove {
             parent,
             back,
             attempts: 0,
-            // A delete in groups waited for its undo.
-            next_at: if self.kind == Kind::Groups {
-                0
-            } else {
-                self.next_at
-            },
             ..self
         }
     }
@@ -89,7 +84,7 @@ pub(super) fn ready(
     account: AccountId,
     mut waiting: Vec<FolderMove>,
 ) -> Result<Vec<FolderMove>> {
-    if !has_labels(s, account)? {
+    if !in_steps(s, account)? {
         return Ok(waiting);
     }
     if s.queue.folder_rename(account)?.is_some() {
@@ -120,20 +115,23 @@ pub(super) fn ready(
     Ok(ready)
 }
 
-/// The source gave an error to the first request of `sent`, so no label has the new place.
+/// The source gave an error to the first request of `sent`, so nothing has the new place.
 pub(super) fn nothing_began(s: &State, account: AccountId, sent: &FolderMove) -> Result<()> {
-    let Some(row) = current(s, account, sent)? else {
+    let Some(row) = current(&s.queue, account, sent)? else {
         return Ok(());
     };
     if row.parent == row.old_parent {
         return s.queue.end_folder_move(row.id);
     }
-    let row = FolderMove {
-        sent: false,
-        kind: Kind::Move,
-        back: None,
-        ..row
+    let row = match row.kind {
+        Kind::Detour => FolderMove {
+            kind: Kind::Move,
+            back: None,
+            ..row
+        },
+        _ => row,
     };
+    let row = FolderMove { sent: false, ..row };
     s.queue.save_folder_move(account, &row)
 }
 
@@ -143,7 +141,8 @@ pub(super) fn deletes_after(s: &State, account: AccountId, sent: &FolderMove) ->
     if !has_labels(s, account)? {
         return Ok(Vec::new());
     }
-    let Some(row) = current(s, account, sent)?.filter(|row| row.parent == sent.parent) else {
+    let Some(row) = current(&s.queue, account, sent)?.filter(|row| row.parent == sent.parent)
+    else {
         return Ok(Vec::new());
     };
     let deletes = labels_of_deletes(s, account)?.into_iter();
@@ -154,7 +153,8 @@ pub(super) fn deletes_after(s: &State, account: AccountId, sent: &FolderMove) ->
 /// Puts the labels that are in the new place already back with the others, so that a list shows
 /// them together. The source does this too, but not for a move from before a restart.
 pub(super) fn gather(s: &State, account: AccountId, list: &mut [RemoteFolder]) -> Result<()> {
-    if !is_half(s, account)? {
+    // Where the ids are paths, `renames::keep_places` does it.
+    if !is_half(s, account)? || has_paths(s, account)? {
         return Ok(());
     }
     let moves = s.queue.folder_moves(account)?.into_iter();
