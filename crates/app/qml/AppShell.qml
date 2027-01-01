@@ -510,7 +510,7 @@ AppFrame {
         if (!offered || !undos.includes(offered.undo)) return
         const act = offered.act
         offered = null
-        if (compose.waitingToast?.action === act) compose.waitingToast = null
+        if (compose.waitingToast?.action === act) compose.dropWaiting(compose)
         if (compose.undoAction === act) compose.toast.close()
     }
     // The person emptied the folder on screen: no thread of it is open or checked any more.
@@ -1079,6 +1079,13 @@ AppFrame {
         creation: folderCreation
         toasts: folderToasts
     }
+    readonly property alias folderDeleting: folderDeleting
+    FolderDeleting {
+        id: folderDeleting
+        shell: root
+        sidebarState: sidebarState
+        toasts: folderToasts
+    }
     // The panel with the folders that is on screen now, or null.
     readonly property Item folderPanel: overlay.visible ? sidebarOver.item
         : docked && sidebarExpanded || compact && page === 0 ? sidebar : null
@@ -1355,6 +1362,10 @@ AppFrame {
                 return { label: qsTr("Rename %1").arg(row.label), icon, command, kbd: Keymap.hint("folders.rename"), off: tip !== "", tip, run }
             }
             if (command.id === "move") return { label: qsTr("Move %1…").arg(row.label), icon, command, run }
+            if (command.id === "delete") {
+                const tip = command.folders.length ? "" : FolderCommands.readOnlyText
+                return { label: qsTr("Delete %1").arg(row.label), icon, command, kbd: Keymap.hint("folders.delete"), off: tip !== "", tip, run }
+            }
             if (command.id !== "create") return { label, icon, command, kbd: Keymap.hint("folders.hide"), run }
             const tip = sidebarState.offline(scope) ? sidebarState.offlineText : ""
             return { label: qsTr("New folder inside %1…").arg(row.label), icon, command, off: tip !== "", tip, run }
@@ -1388,6 +1399,7 @@ AppFrame {
         if (command.id === "create") return folderCreation.open(account, row)
         if (command.id === "rename") return folderRenaming.start(account, row)
         if (command.id === "move") return folderMoving.choose(account, row)
+        if (command.id === "delete") return folderDeleting.start(account, row.id)
         const hidden = command.id === "hide"
         hideFolders(account, row, command.folders, hidden)
         folderToasts.hidden(account, row, command.folders, hidden)
@@ -2033,6 +2045,8 @@ AppFrame {
                 onNameSaved: left => folderRenaming.save(left)
                 onNameDropped: folderRenaming.close()
                 onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
+                undoOffered: compose.undoOffered
+                onUndoAsked: compose.undoByKey()
                 onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
             }
@@ -2214,6 +2228,8 @@ AppFrame {
                 onNameSaved: left => folderRenaming.save(left)
                 onNameDropped: folderRenaming.close()
                 onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
+                undoOffered: compose.undoOffered
+                onUndoAsked: compose.undoByKey()
                 startAt: overlay.scrolled
                 Component.onDestruction: overlay.scrolled = scrolled
                 onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)

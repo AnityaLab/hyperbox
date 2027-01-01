@@ -100,6 +100,7 @@ fn main() {
                     "qml/FolderEmptying.qml",
                     "qml/EmptyFolderBar.qml",
                     "qml/FolderRenaming.qml",
+                    "qml/FolderDeleting.qml",
                     "qml/FolderMoving.qml",
                     "qml/FolderPlaces.qml",
                     "qml/NewFolderDialog.qml",

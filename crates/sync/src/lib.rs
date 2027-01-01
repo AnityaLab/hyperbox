@@ -244,7 +244,7 @@ pub enum CalendarOutcome {
 }
 
 /// What [`Engine::restore_folder`] needs to undo an [`Engine::delete_folder`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeletedFolder {
     pub folder: FolderId,
     pub name: String,
