@@ -399,6 +399,36 @@ async fn without_the_list_nothing_changes() {
     }
 }
 
+/// The disk takes half of the list, then the process ends or the disk is full.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_is_saved_in_part_changes_nothing() {
+    for kind in KINDS {
+        let mut world = large(kind, 300).await;
+        let file = rusqlite::Connection::open(world.dir.path().join("queue.sqlite3")).unwrap();
+        file.execute_batch(
+            "CREATE TRIGGER full AFTER INSERT ON action_edits
+             WHEN (SELECT count(*) FROM action_edits) = 290
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+        let error = world.try_change("INBOX", FolderChange::Read).await;
+        assert!(matches!(error, Err(Error::Storage(_))), "{error:?}");
+        for table in [
+            "action_edits",
+            "actions",
+            "folder_changes",
+            "folder_change_items",
+        ] {
+            assert_eq!(world.rows(table), 0, "{table}");
+        }
+        file.execute_batch("DROP TRIGGER full").unwrap();
+        world.restart().await;
+        world.settle().await;
+        let want = all(1..=300, &["INBOX"], UNREAD);
+        world.assert_all(&want, &format!("{kind:?}")).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_the_unread_ones_change() {
     let here = vec![mail(1, &["INBOX"], UNREAD), mail(2, &["INBOX"], READ)];
