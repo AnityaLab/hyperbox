@@ -204,6 +204,46 @@ async fn a_stop_after_the_request_keeps_every_row() {
     }
 }
 
+/// A parent without mail goes folder after folder, and the app stopped after the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_half_of_a_delete_keeps_every_row() {
+    let tls = localhost();
+    let imap = server(&tls, 2).await;
+    {
+        let mut s = imap.lock();
+        s.fixed_parents = true;
+        let parent = s.mailbox("Clients");
+        parent.attributes = vec!["\\Noselect".into()];
+        parent.messages.clear();
+    }
+    let account = account(&imap, &tls);
+    let mut app = App::synced(imap, account).await;
+    let rows = app.rows().await;
+    let root = app.folders().await;
+    let root = root.iter().find(|f| !f.holds_mail).unwrap().id;
+    app.reopen(Box::new(app.store())).await;
+    let deleted = app.engine.delete_folder(app.id, root).await;
+    deleted.unwrap();
+    let sql = "UPDATE folder_moves SET sent = 1";
+    assert_eq!(app.queue().execute(sql, []).unwrap(), 1);
+    for mailbox in &mut app.imap.lock().mailboxes {
+        if let Some(rest) = mailbox.path.strip_prefix("Clients/Acme") {
+            mailbox.path = format!("{THERE}/Acme{rest}");
+        }
+    }
+    let from = app.log();
+    app.start().await;
+    app.quiet().await;
+    app.settled().await;
+    let now = app.rows().await;
+    assert_eq!(known(&now), known(&rows));
+    for row in now.iter().filter(|r| r.subject.starts_with("Clients/")) {
+        assert!(row.folders[0].starts_with("Trash/"), "{row:?}");
+    }
+    app.same_as_the_server().await;
+    assert_eq!(downloads(&app.imap.lock(), from), [] as [&str; 0]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_answer_deletes_it_once() {
     for lists in [0, 3] {
