@@ -11,6 +11,7 @@ use hyperbox_core::contract::model::{
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::folder_path::Paths;
+use hyperbox_providers::Labels;
 use serde_json::{Value, json};
 
 use crate::{compose, mailbox, view};
@@ -53,12 +54,15 @@ struct Choice {
     hidden: bool,
     /// Why no mail can move to it: `never` for Sent and Drafts, `readOnly`, `unopened`; else empty.
     off: &'static str,
+    /// A label: mail gets it and stays in its folder.
+    label: bool,
 }
 
 /// The folders that the picker can name: the ones with a role, then the others in the order of
 /// the sidebar.
 fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) -> Vec<Choice> {
     let paths = Paths::new(folders);
+    let labels = Labels::of(account);
     let with_role = DESTINATIONS
         .iter()
         .flat_map(|(role, _)| folders.iter().filter(|f| f.role == Some(*role)));
@@ -93,6 +97,7 @@ fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) 
                 role,
                 hidden: row.is_some_and(|r| r.hidden),
                 off,
+                label: labels.has(f),
             })
         })
         .collect()
@@ -189,7 +194,12 @@ impl AccountFacts {
 
     /// The list of Folders for QML.
     fn choices(&self) -> Value {
-        let choice = |c: &Choice| json!({ "id": c.id, "path": c.path, "role": c.role, "hidden": c.hidden, "off": c.off });
+        let choice = |c: &Choice| {
+            json!({
+                "id": c.id, "path": c.path, "role": c.role, "hidden": c.hidden, "off": c.off,
+                "label": c.label,
+            })
+        };
         self.choices.iter().map(choice).collect()
     }
 
@@ -235,7 +245,7 @@ impl ThreadFacts {
             .collect();
         let labels = of.account.semantics.no_folder;
         let mut mail: Vec<Value> = Vec::new();
-        for m in hyperbox_sync::movable(metas(), &of.folders, labels) {
+        for m in hyperbox_sync::movable(metas(), &of.folders, &of.account) {
             let place = json!({ "first": m.first, "in": m.folders });
             if !mail.contains(&place) {
                 mail.push(place);
@@ -252,9 +262,7 @@ impl ThreadFacts {
             bins,
             only_in_bins,
             mail,
-            filed: (of.account.semantics.many_folders)
-                .then(|| hyperbox_sync::filed(metas(), &of.folders))
-                .flatten(),
+            filed: hyperbox_sync::filed(metas(), &of.folders, &of.account),
         }
     }
 }
@@ -452,7 +460,7 @@ impl Selection {
                 .iter()
                 .filter(|c| one.is_some() || !c.role.is_empty());
             named
-                .map(|c| json!({ "id": c.id, "role": c.role }))
+                .map(|c| json!({ "id": c.id, "role": c.role, "label": c.label }))
                 .collect()
         };
         let accounts: serde_json::Map<String, Value> = self
@@ -971,12 +979,12 @@ mod tests {
         assert_eq!(
             menu["folders"],
             json!([
-                {"id": inbox, "path": ["Inbox"], "role": "inbox", "hidden": false, "off": ""},
-                {"id": id("Sent"), "path": ["Sent"], "role": "sent", "hidden": false, "off": "never"},
-                {"id": id("Drafts"), "path": ["Drafts"], "role": "drafts", "hidden": false, "off": "never"},
-                {"id": id("Bills"), "path": ["Bills"], "role": "", "hidden": false, "off": ""},
-                {"id": travel, "path": ["Travel"], "role": "", "hidden": false, "off": ""},
-                {"id": id("2026"), "path": ["Travel", "2026"], "role": "", "hidden": false, "off": ""}
+                {"id": inbox, "path": ["Inbox"], "role": "inbox", "hidden": false, "off": "", "label": false},
+                {"id": id("Sent"), "path": ["Sent"], "role": "sent", "hidden": false, "off": "never", "label": false},
+                {"id": id("Drafts"), "path": ["Drafts"], "role": "drafts", "hidden": false, "off": "never", "label": false},
+                {"id": id("Bills"), "path": ["Bills"], "role": "", "hidden": false, "off": "", "label": false},
+                {"id": travel, "path": ["Travel"], "role": "", "hidden": false, "off": "", "label": false},
+                {"id": id("2026"), "path": ["Travel", "2026"], "role": "", "hidden": false, "off": "", "label": false}
             ])
         );
         assert_eq!(unread_targets(&before, first).unwrap(), [last]);
@@ -1009,6 +1017,7 @@ mod tests {
                 remote("Trash", Some(FolderRole::Trash)),
                 remote("Spam", Some(FolderRole::Spam)),
                 remote("Travel", None),
+                remote("Labels/Blue", None),
             ];
             let (mut accounts, mut folders) = (Vec::new(), Vec::new());
             for address in ["me@example.com", "work@example.com"] {
@@ -1052,6 +1061,50 @@ mod tests {
                 selection.add(&self.store, id).unwrap();
             }
             selection.finish()
+        }
+    }
+
+    #[test]
+    fn only_a_label_can_come_to_mail_of_proton() {
+        let labeled = (0, &["INBOX", "Labels/Blue"][..], true, true);
+        let plain = (0, &["Travel"][..], true, true);
+        let trash = (0, &["Trash"][..], true, true);
+        for (profile, mail, can_add, filed) in [
+            (
+                ProfileId::Proton,
+                vec![labeled],
+                true,
+                vec!["INBOX", "Labels/Blue"],
+            ),
+            (ProfileId::Proton, vec![labeled, plain], true, vec![]),
+            (ProfileId::Proton, vec![labeled, trash], false, vec![]),
+            // A folder with this name in any other account.
+            (ProfileId::Generic, vec![labeled], false, vec![]),
+        ] {
+            let mut world = World::new(&mail);
+            for account in &mut world.accounts {
+                account.profile = profile;
+            }
+            let ids: Vec<_> = filed.iter().map(|name| world.folder(0, name)).collect();
+            let (facts, _) = world.selection();
+            assert_eq!(facts["canAdd"], can_add, "{profile:?} {mail:?}");
+            if can_add {
+                assert_eq!(facts["filed"], json!(ids), "{profile:?} {mail:?}");
+            }
+            let labels: Vec<&Value> = facts["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["label"] == true)
+                .map(|f| &f["id"])
+                .collect();
+            let blue = json!(world.folder(0, "Labels/Blue"));
+            let wanted = if profile == ProfileId::Proton {
+                vec![&blue]
+            } else {
+                vec![]
+            };
+            assert_eq!(labels, wanted, "{profile:?} {mail:?}");
         }
     }
 
@@ -1167,7 +1220,7 @@ mod tests {
         assert_eq!(facts["accountId"], world.accounts[0].id.0);
         assert_eq!(facts["accountAddresses"], json!(["me@example.com"]));
         let folders = facts["folders"].as_array().unwrap();
-        assert_eq!(folders.len(), 5);
+        assert_eq!(folders.len(), 6);
         let inside: Vec<_> = more["rows"]
             .as_array()
             .unwrap()

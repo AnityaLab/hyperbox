@@ -45,7 +45,7 @@ async fn inbox(capabilities: &[&str], count: u32) -> World {
 }
 
 /// The Message-ID in a mail.
-fn name(raw: &[u8]) -> String {
+pub(crate) fn name(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let line = text
         .lines()
@@ -112,7 +112,7 @@ fn stopped(result: &Result<Applied>) -> bool {
 }
 
 /// Applies the actions as the engine does: those that stopped go again.
-async fn finish(source: &ImapSource, actions: &[Action]) -> Vec<Result<Applied>> {
+pub(crate) async fn finish(source: &ImapSource, actions: &[Action]) -> Vec<Result<Applied>> {
     let mut results = bulk(source, actions).await;
     for _ in 0..TRIES {
         let left: Vec<usize> = (0..actions.len())

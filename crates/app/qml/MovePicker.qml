@@ -9,7 +9,7 @@ CommandPalette {
     id: picker
 
     // The threads, and what is true of all of them: `folders` ({ id, path, role, hidden,
-    // off }, in the order of the panel) and `accountName`.
+    // off, label }, in the order of the panel) and `accountName`.
     property var rows: []
     property var facts: null
     // The rows are the selection's.
@@ -81,8 +81,11 @@ CommandPalette {
     }
 
     readonly property var icons: ({ inbox: "inbox", archive: "archive", sent: "send", drafts: "file", spam: "spam", trash: "trash" })
-    // Trash, Spam and Archive take a thread out of its other folders.
-    readonly property var offered: (facts?.folders ?? []).filter(f => !adding || !["spam", "trash", "archive"].includes(f.role))
+    // In an account with labels, mail is in one folder and can get any label. In the others, Trash,
+    // Spam and Archive take a thread out of its other folders.
+    readonly property bool labels: (facts?.folders ?? []).some(f => f.label)
+    readonly property var offered: (facts?.folders ?? []).filter(f => labels ? f.label === adding
+        : !adding || !["spam", "trash", "archive"].includes(f.role))
     // The folders as FolderFind reads them.
     readonly property var folders: offered.map(f => Object.assign({ parts: f.path.map(part => FolderFind.fold(part)) }, f))
     function isBin(folder) { return folder.role === "spam" || folder.role === "trash" }

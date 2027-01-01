@@ -21,6 +21,7 @@
 //! | `fix-outlook`, `fix-fastmail`, `fix-consent`, `fix-bridge` | one Account needs the person (see [`Fix`]); the others sync as the demo |
 //! | `fix-smtp` | the Work Account is Microsoft 365 on IMAP and SMTP, and sends through Graph: its tenant turned SMTP AUTH off. Every Account syncs |
 //! | `fastmail` | as the demo; the second Account is a Fastmail one on JMAP, signed in in the browser |
+//! | `proton` | as the demo; the third Account is a Proton one through Bridge, with folders and labels |
 //! | `send-slow` | as the demo; the server takes each send after [`SLOW_SEND`] |
 //! | `send-reject`, `send-signin`, `send-blocked` | as the demo; every send is refused for good (a recipient the server does not know), needs a new sign-in, or meets a submission that waits for an admin's approval (the mail still syncs) |
 //! | `send-offline` | as the demo; every send fails with no network, until a person refreshes (`MailService.retry()`) after the first such failure |
@@ -35,7 +36,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use hyperbox_core::contract::model::{
-    Account, AccountId, CredentialRef, Flags, GrantId, ProfileId,
+    Account, AccountId, CredentialRef, Flags, GrantId, MailSemantics, ProfileId,
 };
 use hyperbox_core::contract::source::{
     Action, Applied, Change, Changes, MailCapabilities, MailSource, MailSubmission, Priority,
@@ -84,6 +85,8 @@ pub enum Stage {
     Fix(Fix),
     /// The Account of [`Fix::Fastmail`] is a Fastmail one on JMAP.
     Fastmail,
+    /// The Account of [`Fix::Bridge`] is a Proton one that syncs.
+    Proton,
     Send(SendEnd),
     Copy(ServerCopy),
 }
@@ -349,6 +352,7 @@ impl Stage {
             "fix-bridge" => Some(Stage::Fix(Fix::Bridge)),
             "fix-smtp" => Some(Stage::Fix(Fix::Smtp)),
             "fastmail" => Some(Stage::Fastmail),
+            "proton" => Some(Stage::Proton),
             "send-slow" => Some(Stage::Send(SendEnd::Slow)),
             "send-reject" => Some(Stage::Send(SendEnd::Reject)),
             "send-signin" => Some(Stage::Send(SendEnd::SignIn)),
@@ -363,7 +367,8 @@ impl Stage {
     }
 
     /// The demo Account `demo` as this stage has it: in a `fix-` stage the Account it names is
-    /// the provider's, in `fastmail` the second one is Fastmail's with its Archive folder, and in
+    /// the provider's, in `fastmail` the second one is Fastmail's with its Archive folder, in `proton` the third one is
+    /// Proton's with folders and labels, and in
     /// `send-copy-graph` every Account is a Microsoft one that sends
     /// through Graph. The demo's mail rules and settings stay.
     pub fn account(self, demo: Account) -> Account {
@@ -378,6 +383,10 @@ impl Stage {
                     serde_json::Value::Null,
                     None,
                 )
+            },
+            Stage::Proton if demo.tone == Fix::Bridge.tone() => Account {
+                semantics: MailSemantics::folders(),
+                ..Fix::Bridge.account(demo)
             },
             Stage::Copy(ServerCopy::Graph) => Account {
                 calendar: demo.calendar,
@@ -429,6 +438,7 @@ impl Staged {
             Stage::Paged => DemoSource::repeated(tone, 10),
             Stage::Folders | Stage::Search => DemoSource::repeated(tone, 2),
             Stage::Older(_) => DemoSource::repeated(tone, 8),
+            Stage::Proton if tone == Fix::Bridge.tone() => DemoSource::bridge(),
             _ => DemoSource::new(tone),
         };
         Self {
@@ -600,6 +610,7 @@ impl MailSource for Staged {
                 | Stage::FolderClosed
                 | Stage::Fix(_)
                 | Stage::Fastmail
+                | Stage::Proton
                 | Stage::Send(_)
                 | Stage::Copy(_) => {}
             }
@@ -973,6 +984,7 @@ mod tests {
         assert_eq!(Stage::parse(""), None);
         for (value, stage) in [
             ("fastmail", Stage::Fastmail),
+            ("proton", Stage::Proton),
             ("folder-closed", Stage::FolderClosed),
             ("send-slow", Stage::Send(SendEnd::Slow)),
             ("send-reject", Stage::Send(SendEnd::Reject)),
