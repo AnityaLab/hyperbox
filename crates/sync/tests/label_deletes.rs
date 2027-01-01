@@ -201,19 +201,28 @@ async fn undo_brings_the_labels_back() {
     assert!(labels_of(&t, 5).await.is_empty());
 }
 
-/// A page that the server made before the undo comes after it.
+/// The list or the page that the server made before the undo comes after it.
 #[tokio::test(start_paused = true)]
 async fn a_sync_that_runs_over_the_undo() {
-    let t = synced().await;
-    let deleted = delete(&t, "L_work").await;
-    t.fake.page(vec![mail(6, &["L_2026"])], "c2", false);
-    t.fake.script().folders_delay = Some(Duration::from_secs(5));
-    t.engine.wake(t.account);
-    run_for(1).await;
-    undo(&t, &deleted).await.unwrap();
-    run_for(20).await;
-    assert_eq!(labels_of(&t, 6).await, ["L_2026"]);
-    assert_eq!(labels_of(&t, 1).await, ["INBOX", "L_2026", "L_work"]);
+    for slow_list in [true, false] {
+        let t = synced().await;
+        let deleted = delete(&t, "L_work").await;
+        t.fake.page(vec![mail(6, &["L_2026"])], "c2", false);
+        {
+            let mut script = t.fake.script();
+            let delay = Some(Duration::from_secs(5));
+            match slow_list {
+                true => script.folders_delay = delay,
+                false => script.sync_delay = delay,
+            }
+        }
+        t.engine.wake(t.account);
+        run_for(1).await;
+        undo(&t, &deleted).await.unwrap();
+        run_for(20).await;
+        assert_eq!(labels_of(&t, 6).await, ["L_2026"], "{slow_list}");
+        assert_eq!(labels_of(&t, 1).await, ["INBOX", "L_2026", "L_work"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -348,8 +357,10 @@ async fn changes_of_the_emails_go_out_first() {
     over(&t, &deleted).await;
     assert_eq!(waiting(&t.dir).0, 1);
     offline(false);
+    t.fake.script().apply_delay = Some(Duration::from_secs(5));
     sync_now(&t).await;
-    run_for(5).await;
+    assert!(t.fake.calls("trash_folder").is_empty());
+    run_for(30).await;
     assert_eq!(asked(&t.fake), ["L_work"]);
     let sent = t.fake.script().applied.len();
     assert_eq!(sent, 2);
@@ -376,6 +387,25 @@ async fn undo_keeps_the_changes_of_the_emails() {
         run_for(5).await;
     }
     assert!(asked(&t.fake).is_empty());
+}
+
+/// The server refuses a change from the time of the toast: the email gets back what it had there.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_the_server_refuses_after_the_undo() {
+    let t = synced().await;
+    let deleted = delete(&t, "L_work").await;
+    t.fake.script().down = Some(Error::Offline("no network".into()));
+    let (thread, _) = t.find(1).await;
+    t.engine.archive(thread).await.unwrap();
+    undo(&t, &deleted).await.unwrap();
+    assert_eq!(labels_of(&t, 1).await, ["L_2026", "L_work"]);
+    {
+        let mut script = t.fake.script();
+        (script.down, script.apply_answers) = (None, [no()].into());
+    }
+    sync_now(&t).await;
+    run_for(5).await;
+    assert_eq!(labels_of(&t, 1).await, ["INBOX", "L_2026", "L_work"]);
 }
 
 /// Another device puts a label into the deleted one: it goes along, and comes back with it.

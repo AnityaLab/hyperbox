@@ -234,9 +234,15 @@ async fn a_name_that_trash_has_changes_and_comes_back() {
     change_on_server(&t.fake, "Work", |f| f.name = "Work 2".into());
     sync_now(&t).await;
 
+    // The undo waits, and a list has the place and the name in Trash.
+    t.fake.script().move_answers = [broken(Some(30))].into();
     undo(&t, &deleted).await.unwrap();
-    assert_eq!(shown(&t, "Work").await, "Work");
-    run_for(1).await;
+    for _ in 0..2 {
+        assert_eq!(shown(&t, "Work").await, "Work");
+        sync_now(&t).await;
+        assert_eq!(on_server(&t.fake, "Work"), "Trash/Work 2");
+    }
+    run_for(30).await;
     assert_eq!(on_server(&t.fake, "Work"), "Work");
     for (place, name) in [(Some("Trash"), "Work 2"), (None, "Work 2"), (None, "Work")] {
         change_on_server(&t.fake, "Work", |f| {
@@ -246,7 +252,8 @@ async fn a_name_that_trash_has_changes_and_comes_back() {
         sync_now(&t).await;
         assert_eq!(shown(&t, "Work").await, "Work", "{place:?} {name}");
     }
-    assert_eq!(asked(&t.fake), ["Work", "Work > top", "Work = Work"]);
+    let twice = ["Work", "Work > top", "Work > top", "Work = Work"];
+    assert_eq!(asked(&t.fake), twice);
 }
 
 #[tokio::test(start_paused = true)]
@@ -347,7 +354,9 @@ async fn the_parent_goes_after_the_child() {
 
 #[tokio::test(start_paused = true)]
 async fn undo_does_not_take_a_name_that_is_there_again() {
-    let mut t = synced().await;
+    let mut list = folders();
+    list.push(inside("old", "Travel", "Trash"));
+    let mut t = synced_with(list).await;
     let deleted = delete(&t, "Work").await.unwrap();
     run_for(1).await;
     let made = t.engine.create_folder(t.account, None, "Work").await;
@@ -362,8 +371,9 @@ async fn undo_does_not_take_a_name_that_is_there_again() {
     (t.fake.script().folders).push(folder("other", "travel", None));
     undo(&t, &travel).await.unwrap();
     run_for(1).await;
-    assert_eq!(on_server(&t.fake, "Travel"), "Trash/Travel");
-    assert_eq!(shown(&t, "Travel").await, "Trash/Travel");
+    assert_eq!(on_server(&t.fake, "Travel"), "Trash/Travel 2");
+    sync_now(&t).await;
+    assert_eq!(shown(&t, "Travel").await, "Trash/Travel 2");
     assert_eq!(refusals(&t.events()), ["undo Travel true"]);
     assert_eq!(waiting(&t.dir), 0);
 }
@@ -494,6 +504,51 @@ async fn a_move_that_the_server_refuses_after_the_delete() {
     assert_eq!(on_server(&t.fake, "2026"), "Work/2026");
     assert_eq!(refusals(&t.events()), ["delete 2026"]);
     assert_eq!(waiting(&t.dir), 0);
+}
+
+/// The folder never was in Trash: a refusal of the move is one of a move.
+#[tokio::test(start_paused = true)]
+async fn a_move_takes_the_place_of_a_delete() {
+    for refused in [false, true] {
+        let mut t = synced().await;
+        // The delete waits for the server, or the server works on it and refuses it.
+        if refused {
+            t.fake.script().trash_answers = [no()].into();
+            t.fake.script().apply_delay = Some(Duration::from_secs(5));
+        } else {
+            offline(&t, true);
+        }
+        delete(&t, "2026").await.unwrap();
+        if refused {
+            run_for(1).await;
+        }
+        t.fake.script().move_answers = [no()].into();
+        let (from, to) = (t.folder_id("2026").await, t.folder_id("Clients").await);
+        (t.engine.move_folder(t.account, from, Some(to)).await).unwrap();
+        offline(&t, false);
+        sync_now(&t).await;
+        run_for(60).await;
+        assert_eq!(shown(&t, "2026").await, "Work/2026", "{refused}");
+        assert_eq!(on_server(&t.fake, "2026"), "Work/2026");
+        assert_eq!(refusals(&t.events()), ["move 2026"], "{refused}");
+        assert_eq!(waiting(&t.dir), 0);
+    }
+}
+
+/// Trash has the name already, and that is no reason to wait for another change.
+#[tokio::test(start_paused = true)]
+async fn a_move_that_waits_does_not_hold_the_delete() {
+    let mut list = folders();
+    list.push(inside("old", "Work", "Trash"));
+    let t = synced_with(list).await;
+    t.fake.script().move_answers = [broken(Some(600))].into();
+    let (from, to) = (t.folder_id("Travel").await, t.folder_id("Clients").await);
+    (t.engine.move_folder(t.account, from, Some(to)).await).unwrap();
+    run_for(1).await;
+    delete(&t, "Work").await.unwrap();
+    run_for(5).await;
+    assert_eq!(on_server(&t.fake, "Work"), "Trash/Work 2");
+    assert_eq!(on_server(&t.fake, "Travel"), "Travel");
 }
 
 /// Out of Trash by hand while the server works on the delete.
