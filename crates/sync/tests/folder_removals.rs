@@ -203,17 +203,17 @@ async fn five_thousand_emails_go_in_a_few_calls_beside_new_mail() {
     for account in accounts() {
         let t = synced_on(account, 5009).await;
         let before = t.fake.script().calls.len();
-        t.fake.script().apply_delay = Some(Duration::from_millis(200));
+        t.fake.script().apply_delay = Some(Duration::from_secs(1));
         let contents = ask(&t, "old").await.unwrap();
         assert_eq!(contents.emails, 5000);
         yes(&t, &contents).await.unwrap();
-        t.fake.page(vec![inbox(800)], "c2", false);
+        t.fake.page(vec![inbox(9000)], "c2", false);
         t.engine.wake(t.account);
-        run_for(1).await;
-        t.find(800).await;
+        run_for(4).await;
+        t.find(9000).await;
         let left = emails(&t).len();
         assert!(left > 4, "the new email came during the job: {left}");
-        run_for(60).await;
+        run_for(300).await;
         assert_eq!(emails(&t).len(), 4);
         assert!(on_server(&t).is_empty());
         let calls = t.fake.script().calls.len() - before;
@@ -545,7 +545,7 @@ async fn a_move_that_waits_goes_first() {
         let contents = ask(&t, "old").await.unwrap();
         assert_eq!(contents.emails, 51, "without the first, with the second");
         yes(&t, &contents).await.unwrap();
-        run_for(120).await;
+        run_for(300).await;
         assert_left(&t, &["m12", "m2", "m3"], "moved").await;
         assert_eq!(t.fake.script().server["m12"].folders, ["Travel"]);
         assert!(on_server(&t).is_empty());

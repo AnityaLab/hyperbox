@@ -663,12 +663,11 @@ impl Worker {
 
 impl Mail {
     fn is_in(&mut self, folders: &[FolderId]) {
-        for known in [Some(&mut self.meta.folders), self.on_server.as_mut()] {
-            for list in known {
-                let new = folders.iter().filter(|f| !list.contains(f));
-                let new: Vec<FolderId> = new.copied().collect();
-                list.extend(new);
-            }
+        let lists = std::iter::once(&mut self.meta.folders).chain(&mut self.on_server);
+        for list in lists {
+            let new = folders.iter().filter(|f| !list.contains(f));
+            let new: Vec<FolderId> = new.copied().collect();
+            list.extend(new);
         }
     }
 
