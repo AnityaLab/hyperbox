@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::Event;
 use crate::db::State;
 use crate::jobs::Job;
+use crate::label_deletes::Label;
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json, parse};
 
@@ -192,7 +193,7 @@ pub(crate) fn plan(
 }
 
 /// The columns with the id of a Message, and whether two rows can have the same one.
-const MESSAGES: [(&str, &str, bool); 14] = [
+const MESSAGES: [(&str, &str, bool); 15] = [
     ("actions", "remote_id", false),
     ("finished", "remote_id", false),
     // Its trigger writes `draft_locations`, so it comes first.
@@ -208,16 +209,18 @@ const MESSAGES: [(&str, &str, bool); 14] = [
     ("departed", "remote_id", true),
     ("gmail_copies", "copy", true),
     ("move_plan", "old", true),
+    ("label_delete_emails", "remote_id", true),
 ];
 
 /// The columns with the id of a Folder.
-const FOLDERS: [(&str, &str, bool); 6] = [
+const FOLDERS: [(&str, &str, bool); 7] = [
     ("deletes", "place", false),
     ("hidden_changes", "remote_id", false),
     ("folder_moves", "remote_id", true),
     ("folder_moves", "old_parent", false),
     ("folder_moves", "parent", false),
     ("folder_moves", "back", false),
+    ("label_delete_emails", "label", true),
 ];
 
 /// The plan of a rename goes into its row, and the one of a move makes the row.
@@ -421,7 +424,14 @@ fn rename_in_json(
         |kept: &mut (MessageMeta, MessageBody)| message(&mut kept.0.remote_id),
     )?;
     let list = |list: &mut Vec<String>| list.iter_mut().for_each(folder);
-    edit(tx, account, "move_plan", "old", "folders", list)
+    edit(tx, account, "move_plan", "old", "folders", list)?;
+    let labels = |labels: &mut Vec<Label>| {
+        for Label { folder: label, .. } in labels {
+            folder(&mut label.remote_id);
+            label.parent.iter_mut().for_each(folder);
+        }
+    };
+    edit(tx, account, "label_deletes", "id", "labels", labels)
 }
 
 fn replace(id: &mut String, new: &HashMap<String, String>) {
