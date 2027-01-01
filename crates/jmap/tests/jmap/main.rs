@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use hyperbox_conformance::gmail::FakeToken;
 use hyperbox_conformance::jmap::{
@@ -601,6 +602,29 @@ async fn http_failures_map_to_the_contract_kinds() {
         let err = client(&fake).connect().await.unwrap_err();
         assert!(want(&err), "{status}: {err:?}");
     }
+}
+
+/// The server asks for a wait while another request waits for its turn: that one waits too.
+#[tokio::test]
+async fn a_request_that_waited_for_its_turn_keeps_the_wait_of_the_server() {
+    let fake = FakeJmap::start().await;
+    fake.set_limit("maxConcurrentRequests", json!(1));
+    let jmap = client(&fake);
+    jmap.connect().await.unwrap();
+    fake.state().faults.push_back(Fault {
+        status: 429,
+        retry_after: Some(1),
+        body: json!({}),
+    });
+    let answered = fake.state().requests.len();
+    let both = async { tokio::join!(jmap.folders(), jmap.folders()) };
+    tokio::pin!(both);
+    let early = tokio::time::timeout(Duration::from_millis(500), both.as_mut()).await;
+    assert!(early.is_err());
+    assert_eq!(fake.state().requests.len(), answered);
+    let (busy, good) = both.await;
+    assert!(matches!(busy, Err(Error::Server { .. })), "{busy:?}");
+    good.unwrap();
 }
 
 /// Stalwart's answer past `maxConcurrentRequests`: other clients of the account (another

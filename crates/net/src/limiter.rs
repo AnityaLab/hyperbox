@@ -327,6 +327,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_hold_that_grows_is_waited_for_to_its_end() {
+        let limiter = limiter();
+        let start = Instant::now();
+        limiter.wait_for_hold().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        limiter.throttle(start + Duration::from_secs(10)).await;
+        let longer = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            limiter.throttle(start + Duration::from_secs(30)).await;
+        };
+        tokio::join!(limiter.wait_for_hold(), longer);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_first_sync_never_spends_more_than_the_rate() {
         let limiter = limiter();
         let start = Instant::now();
