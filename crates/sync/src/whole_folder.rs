@@ -9,14 +9,6 @@
 //! in the store. For one that the store does not have ("absent"), its state is what the server's
 //! lists say ([`Facts`]) with the changes that wait on top.
 //!
-//! The list is a read, so the jobs of the queue go on while the server writes it
-//! (`Worker::two_lanes`), and none runs from then until the new jobs are saved. A job that ended
-//! meanwhile is not in the queue any more, and the list can be from before or after it. So the
-//! Messages that wait are read before the list, and what ended since goes on top of it
-//! (`crate::finished`), under the jobs that still wait. Only a change of a whole Folder makes a job
-//! of an absent Message, and two of them never run together. An Undo stops the jobs from its start:
-//! most of them are the ones it takes back.
-//!
 //! What the Undo needs is in `folder_changes` and `folder_change_items`: for each Message, what it
 //! left and got. The caller says when nobody can undo any more ([`Queue::forget_folder_change`]),
 //! and a restart says it too. The jobs do not need these rows. The row of `folder_changes` also says
@@ -45,7 +37,6 @@ use crate::account::Worker;
 use crate::db::State;
 use crate::delta::{self, Places};
 use crate::edits::Intent;
-use crate::finished::{Asked, Finished};
 use crate::local::{self, Mailbox, Step};
 use crate::progress;
 use crate::queue::{Db, Queue, json, parse};
@@ -377,8 +368,6 @@ struct Facts {
     starred: Option<HashSet<String>>,
     /// The flags and all Folders of each Message of the Folder.
     states: Option<HashMap<String, (Flags, Vec<FolderId>)>>,
-    /// The changes that ended since the lists were asked for.
-    ended: Finished,
 }
 
 impl Facts {
@@ -480,8 +469,9 @@ impl Worker {
         change: FolderChange,
     ) -> Result<(FolderChanged, Vec<ThreadId>)> {
         let account = self.account;
-        // Until the jobs are in the queue: no page comes between the list and them.
+        // Until the jobs are in the queue: no page and no job comes between the list and them.
         let _reads = self.foreground_gate().await;
+        let _changes = self.changes_too().await;
         let rules = self
             .db
             .read(move |s| Rules::new(Mailbox::of(s, account)?, folder, unread_only, change))
@@ -492,10 +482,9 @@ impl Worker {
             return Ok(Default::default());
         }
         let only_unread = unread_only || to_read == Some(true);
-        let rules = Arc::new(rules);
-        let asked = self.db.call(move |s| s.queue.asked()).await?;
-        let mut waiting = self.waiting(&rules, only_unread).await?;
         let mut ids = self.list(&rules.from, only_unread).await?;
+        let rules = Arc::new(rules);
+        let mut waiting = self.waiting(&rules, only_unread).await?;
         for id in &ids {
             waiting.remove(id);
         }
@@ -511,13 +500,6 @@ impl Worker {
                 waiting.retain(|id, _| absent.contains(id));
                 self.facts(&rules, waiting, unread).await?
             }
-        };
-        // From the last answer of the server on, no job ends.
-        let _changes = self.changes_too().await;
-        let one_folder = matches!(rules.mailbox.account.mail.backend, MailBackend::Graph);
-        let facts = Facts {
-            ended: self.ended(&others, asked, one_folder).await?,
-            ..facts
         };
 
         if matches!(rules.act, Act::Delete) {
@@ -762,12 +744,7 @@ impl Worker {
                 let remotes: Vec<&str> = part.iter().map(String::as_str).collect();
                 let pending = s.queue.pending_actions(account, &remotes)?;
                 let made = part.iter().filter_map(|id| {
-                    let (mut flags, mut on_server) = facts.state(rules, id)?;
-                    if facts.ended.deleted(id) {
-                        return None;
-                    }
-                    flags = facts.ended.flags(id, flags);
-                    on_server = facts.ended.folders(id, on_server, places);
+                    let (mut flags, on_server) = facts.state(rules, id)?;
                     let mut folders = on_server.clone();
                     if let Some(jobs) = pending.get(id) {
                         if deletes(jobs) {
@@ -783,21 +760,6 @@ impl Worker {
             made.extend(self.db.call(read).await?);
         }
         Ok(made)
-    }
-
-    /// The changes of these Messages that ended since `asked`.
-    async fn ended(&self, ids: &[String], asked: Asked, one_folder: bool) -> Result<Finished> {
-        let account = self.account;
-        let mut ended = Finished::default();
-        for part in ids.chunks(IDS) {
-            let part = part.to_vec();
-            let read = move |s: &mut State| {
-                let ids: Vec<&str> = part.iter().map(String::as_str).collect();
-                s.queue.finished(account, &ids, asked, one_folder)
-            };
-            ended.extend(self.db.call(read).await?);
-        }
-        Ok(ended)
     }
 
     /// The Messages that a waiting change puts into the Folder, or makes unread there: the list

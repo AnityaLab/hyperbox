@@ -77,12 +77,6 @@ impl Finished {
         self.changes.get(remote).map_or(&[], Vec::as_slice)
     }
 
-    /// Adds the changes of other Messages for the same answer.
-    pub fn extend(&mut self, others: Self) {
-        self.changes.extend(others.changes);
-        (self.after, self.one_folder) = (others.after, others.one_folder);
-    }
-
     pub fn has(&self, remote: &str) -> bool {
         self.changes.contains_key(remote)
     }

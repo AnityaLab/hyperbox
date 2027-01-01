@@ -362,12 +362,16 @@ async fn a_failure_shows_once_and_ends_with_the_first_answer() {
             t.fake.script().down = None;
             // The back-off after three tries is 40 s at most.
             run_for(45).await;
-            let works = match two_lanes(&account) {
-                false => AccountState::Syncing,
+            let states_now = states(&t.events());
+            if two_lanes(&account) {
                 // The sync does not wait for the changes, so it has ended too.
-                true => AccountState::Idle,
-            };
-            assert_eq!(states(&t.events()), [works], "{error}");
+                assert_eq!(states_now.last(), Some(&AccountState::Idle), "{error}");
+                let works =
+                    |s: &AccountState| matches!(s, AccountState::Syncing | AccountState::Idle);
+                assert!(states_now.iter().all(works), "{states_now:?}");
+            } else {
+                assert_eq!(states_now, [AccountState::Syncing], "{error}");
+            }
             run_for(1200).await;
             let after = states(&t.events());
             let failed = |s: &&AccountState| matches!(s, AccountState::Offline(_));

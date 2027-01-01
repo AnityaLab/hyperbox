@@ -560,6 +560,14 @@ impl GraphMail {
             .collect())
     }
 
+    /// The id of Deleted Items, if a request has read it.
+    pub(super) fn known_trash(&self) -> Option<String> {
+        let known = self.well_known.lock().unwrap();
+        let mut roles = known.as_ref()?.roles.iter();
+        let trash = roles.find(|(_, role)| **role == FolderRole::Trash)?;
+        Some(trash.0.clone())
+    }
+
     async fn well_known(&self, lane: Lane) -> Result<WellKnown> {
         if let Some(known) = self.well_known.lock().unwrap().clone() {
             return Ok(known);

@@ -343,7 +343,9 @@ impl History {
         Duration::from_millis(self.rng.u64(self.way.clone()))
     }
 
-    fn note(&mut self, server: &BTreeMap<String, Remote>) {
+    /// What changed at the server since the last note. Called before each change too: a real server
+    /// logs one that a later one takes back.
+    pub(crate) fn note(&mut self, server: &BTreeMap<String, Remote>) {
         let ids: BTreeSet<&String> = self.seen.keys().chain(server.keys()).collect();
         let changed = ids.into_iter().filter_map(|id| {
             let (old, now) = (self.seen.get(id), server.get(id));

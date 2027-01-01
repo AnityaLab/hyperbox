@@ -241,6 +241,7 @@ impl Fake {
     /// Changes on the server, without a sync answer.
     pub fn seed(&self, changes: &[Change]) {
         let mut s = self.script();
+        s.note_history();
         for change in changes {
             match change {
                 Change::New(m) => {
@@ -429,8 +430,15 @@ impl Script {
             .collect()
     }
 
+    fn note_history(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.note(&self.server);
+        }
+    }
+
     /// Does the action on the server Message, as an IMAP or Gmail server would.
     pub fn act(&mut self, action: &Action) -> Result<Applied> {
+        self.note_history();
         let id = match action {
             Action::SetFlags { remote_id, .. }
             | Action::Move { remote_id, .. }
