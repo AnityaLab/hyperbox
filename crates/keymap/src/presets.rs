@@ -153,15 +153,19 @@ mod tests {
         }
     }
 
+    /// Actions that start without a key: a menu has them, and a person can give them one.
+    const KEYLESS: &[&str] = &["folders.hide"];
+
     #[test]
     fn every_action_has_a_key_in_every_preset() {
         for system in SYSTEMS {
             for preset in PRESETS {
                 let map = Keymap::load(system, preset.id, "");
                 for def in map.actions() {
-                    assert!(
-                        map.keys_of(def.id).next().is_some(),
-                        "{} {:?}: {} has no key",
+                    assert_eq!(
+                        map.keys_of(def.id).next().is_none(),
+                        KEYLESS.contains(&def.id),
+                        "{} {:?}: {}",
                         preset.id,
                         system.os,
                         def.id
