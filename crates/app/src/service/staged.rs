@@ -30,7 +30,7 @@
 //! | `send-copy-graph` | as `send-copy`, but every Account sends through Graph: Exchange writes its own MIME of a sent Message, so its copy lists no files before its body comes |
 //! | `send-copy-late` | as `send-copy`, but a sent Message's copy comes only with a sync that a person asked for (`MailService.retry()`), never with a timed poll |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -80,8 +80,8 @@ pub enum Stage {
     Search,
     SlowFiles,
     FolderClosed,
-    /// Each folder has old mail that is only on the server, and deletes are slow. `refuses`: the
-    /// server keeps the mail that is on this computer.
+    /// Each folder has old, unread mail that is only on the server, and large changes are slow.
+    /// `refuses`: the server does not delete the mail that is on this computer, or mark it as read.
     OldMail {
         refuses: bool,
     },
@@ -427,6 +427,8 @@ pub struct Staged {
     online: AtomicBool,
     /// What the syncs of a `send-copy` stage brought of the server's copies.
     brought: Mutex<Brought>,
+    /// The old emails of an `old-mail` stage that became read.
+    read: Mutex<HashSet<String>>,
 }
 
 /// The emails of a folder in the `old-mail` stages that no sync brings, and how their ids start.
@@ -469,6 +471,7 @@ impl Staged {
             offline_failed: AtomicBool::new(false),
             online: AtomicBool::new(false),
             brought: Mutex::default(),
+            read: Mutex::default(),
         }
     }
 
@@ -570,7 +573,9 @@ impl MailSource for Staged {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let gone = self.demo.deleted();
                 let old = (0..OLD_MAIL).map(|n| format!("{OLD}{folder}-{n}"));
-                ids.extend(old.filter(|id| !gone.contains(id)));
+                let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+                let left = |id: &String| !(gone.contains(id) || unread_only && read.contains(id));
+                ids.extend(old.filter(left));
             }
             Ok(ids)
         })
@@ -936,9 +941,22 @@ impl MailSource for Staged {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let mut ends = Vec::with_capacity(actions.len());
             for action in actions {
-                let refused = refuses
-                    && matches!(action, Action::Delete { remote_id } if !remote_id.starts_with(OLD));
-                ends.push(if refused {
+                let here = |id: &str| !id.starts_with(OLD);
+                let refused = match action {
+                    Action::Delete { remote_id } => here(remote_id),
+                    Action::SetFlags { remote_id, changes } if changes.seen.is_some() => {
+                        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+                        if changes.seen == Some(true) {
+                            read.insert(remote_id.clone());
+                            here(remote_id)
+                        } else {
+                            read.remove(remote_id);
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                ends.push(if refuses && refused {
                     Err(Error::Rejected("demo: the email is locked".into()))
                 } else {
                     self.demo.apply(action).await

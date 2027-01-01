@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hyperbox_core::contract::model::{AccountId, MessageId, ThreadId};
 use hyperbox_core::contract::{Error, Result};
-use hyperbox_sync::Engine;
+use hyperbox_sync::{Engine, FolderChangeId};
 
 use crate::commands::{self, Filing, Undo};
 
@@ -22,6 +22,8 @@ struct Actions {
     last: i32,
     /// Oldest first.
     kept: VecDeque<Action>,
+    /// The changes of whole Folders that the person undid: their end is no news.
+    undone: HashSet<FolderChangeId>,
 }
 
 struct Action {
@@ -60,13 +62,35 @@ fn brought(step: &Undo) -> Vec<i64> {
     }
 }
 
+/// The changes of whole Folders that the steps undo.
+fn whole_folders(steps: &[Undo]) -> Vec<FolderChangeId> {
+    steps.iter().filter_map(Undo::whole_folder).collect()
+}
+
+/// Nobody can undo these any more.
+async fn forget(engine: &Engine, changes: Vec<FolderChangeId>) {
+    for change in changes {
+        if let Err(e) = engine.forget_folder_change(change).await {
+            log::warn!("the undo of a whole folder stays: {e}");
+        }
+    }
+}
+
 impl UndoLog {
     /// Keeps the steps of one action, on any number of Threads, and gives its number for
-    /// [`UndoLog::undo`]. 0 when there is nothing to undo.
-    pub fn keep(&self, steps: Vec<Undo>, filing: Option<Filing>) -> i32 {
+    /// [`UndoLog::undo`]. 0 when there is nothing to undo. The engine forgets what only the Undo
+    /// of an action needed that is too old now.
+    pub async fn keep(&self, engine: &Engine, steps: Vec<Undo>, filing: Option<Filing>) -> i32 {
         if steps.is_empty() {
             return 0;
         }
+        let (number, dropped) = self.push(steps, filing);
+        forget(engine, whole_folders(&dropped)).await;
+        number
+    }
+
+    /// The number of the action, and the steps of the oldest one when it goes.
+    fn push(&self, steps: Vec<Undo>, filing: Option<Filing>) -> (i32, Vec<Undo>) {
         let mut actions = self.actions();
         actions.last += 1;
         let number = actions.last;
@@ -76,16 +100,26 @@ impl UndoLog {
             filing,
             told: HashSet::new(),
         });
-        if actions.kept.len() > KEPT {
-            actions.kept.pop_front();
-        }
-        number
+        let oldest = (actions.kept.len() > KEPT).then(|| actions.kept.pop_front());
+        (number, oldest.flatten().map_or_else(Vec::new, |a| a.steps))
     }
 
     /// Undoes the action, once: a second call does nothing. A step that fails does not stop the
     /// others, and the first error comes back.
     pub async fn undo(&self, engine: &Engine, number: i32) -> Result<()> {
-        commands::undo_each(engine, self.take(number)).await
+        let steps = self.take(number);
+        let folders = whole_folders(&steps);
+        self.actions().undone.extend(&folders);
+        let undone = commands::undo_each(engine, steps).await;
+        if undone.is_err() {
+            forget(engine, folders).await;
+        }
+        undone
+    }
+
+    /// Whether the person undid this change of a whole Folder.
+    pub fn undid(&self, change: FolderChangeId) -> bool {
+        self.actions().undone.contains(&change)
     }
 
     /// Whether a filing in this Account can still be [`UndoLog::refused`].
@@ -250,7 +284,8 @@ mod tests {
 
     async fn moved(t: &Setup, log: &UndoLog, threads: &[ThreadId], to: FolderId) -> i32 {
         let moves = threads.iter().map(|&thread| (thread, to, None)).collect();
-        log.keep(commands::move_threads(&t.engine, moves).await.undo, None)
+        let steps = commands::move_threads(&t.engine, moves).await.undo;
+        log.keep(&t.engine, steps, None).await
     }
 
     /// How many of the Threads are in the Folder.
@@ -270,9 +305,10 @@ mod tests {
     #[test]
     fn the_steps_are_there_once_and_the_oldest_ones_go() {
         let log = UndoLog::default();
-        assert_eq!(log.keep(Vec::new(), None), 0, "nothing to undo");
         assert_eq!(log.take(0), []);
-        let numbers: Vec<i32> = (0..=KEPT as i64).map(|n| log.keep(step(n), None)).collect();
+        let numbers: Vec<i32> = (0..=KEPT as i64)
+            .map(|n| log.push(step(n), None).0)
+            .collect();
         assert_eq!(log.take(numbers[0]), [], "the oldest action");
         assert_eq!(log.take(numbers[1]), step(1));
         assert_eq!(log.take(numbers[1]), [], "used");
@@ -345,11 +381,11 @@ mod tests {
         let archived = commands::archive_threads(&t.engine, threads.clone()).await;
         assert!(archived.error.is_none(), "{:?}", archived.error);
         assert_eq!(archived.threads, threads);
-        let archive = log.keep(archived.undo, None);
+        let archive = log.keep(&t.engine, archived.undo, None).await;
         let in_archive = folders().await;
         let trashed = commands::trash_threads(&t.engine, threads.clone()).await;
         assert_eq!(trashed.threads, threads);
-        let trash = log.keep(trashed.undo, None);
+        let trash = log.keep(&t.engine, trashed.undo, None).await;
         for (thread, archived) in in_archive.iter().zip(&before) {
             assert_ne!(thread, archived);
         }
@@ -400,7 +436,7 @@ mod tests {
     async fn filed(t: &Setup, log: &UndoLog, threads: &[ThreadId], filing: &Filing) -> i32 {
         let done = commands::file_threads(&t.engine, threads.to_vec(), filing.clone()).await;
         assert!(done.error.is_none(), "{:?}", done.error);
-        log.keep(done.undo, done.filing)
+        log.keep(&t.engine, done.undo, done.filing).await
     }
 
     fn travel(t: &Setup, folder: FolderId, added: bool) -> Filing {
@@ -485,7 +521,7 @@ mod tests {
         let log = UndoLog::default();
         let (trash, travel) = (t.folder_id("Trash").await, t.folder_id("Travel").await);
         let gone = commands::trash_threads(&t.engine, threads[..2].to_vec()).await;
-        let gone = log.keep(gone.undo, None);
+        let gone = log.keep(&t.engine, gone.undo, None).await;
         let other = moved(&t, &log, &threads[2..], travel).await;
         run_for(5).await;
         assert_eq!(log.forget_gone(&t.engine).await.unwrap(), Vec::<i32>::new());
@@ -497,5 +533,86 @@ mod tests {
         log.undo(&t.engine, gone).await.unwrap();
         log.undo(&t.engine, other).await.unwrap();
         assert_eq!(inside(&t, &threads[2..], travel).await, 0);
+    }
+
+    /// "Mark all as read" in the Inbox: the action has the number.
+    async fn all_read(t: &Setup, log: &UndoLog) -> (i32, FolderChangeId) {
+        let inbox = t.folder_id("INBOX").await;
+        let mut done = commands::read_folders(&t.engine, vec![(t.account, inbox)]).await;
+        let change = done.remove(0).unwrap().undo.expect("an undo");
+        let number = log.keep(&t.engine, vec![change.into()], None).await;
+        (number, change)
+    }
+
+    fn unread(t: &Setup) -> Vec<String> {
+        let server = &t.fake.script().server;
+        let unread = server.iter().filter(|(_, m)| !m.flags.seen);
+        unread.map(|(id, _)| id.clone()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_undo_of_a_read_folder_brings_back_only_what_was_unread() {
+        let (t, threads) = inbox(3).await;
+        commands::mark_thread(&t.engine, threads[1], commands::ThreadMark::Read)
+            .await
+            .unwrap();
+        run_for(5).await;
+        let before = unread(&t);
+        assert_eq!(before.len(), 2);
+        let log = UndoLog::default();
+        let (number, change) = all_read(&t, &log).await;
+        run_for(5).await;
+        assert_eq!(unread(&t), Vec::<String>::new());
+        assert!(!log.undid(change));
+
+        log.undo(&t.engine, number).await.unwrap();
+        run_for(5).await;
+        assert_eq!(unread(&t), before);
+        assert!(log.undid(change));
+    }
+
+    /// The engine has the list of a whole folder only as long as the log has its action.
+    #[tokio::test(start_paused = true)]
+    async fn the_engine_forgets_a_folder_with_an_action_that_is_too_old() {
+        let (t, _) = inbox(2).await;
+        let log = UndoLog::default();
+        assert_eq!(log.keep(&t.engine, Vec::new(), None).await, 0);
+        let (_, change) = all_read(&t, &log).await;
+        for n in 1..KEPT as i64 {
+            log.keep(&t.engine, step(n), None).await;
+        }
+        assert_eq!(t.engine.undo_folder_change(change).await.unwrap(), 2);
+        // The engine forgets one after its Undo, so the same with a new one.
+        let log = UndoLog::default();
+        let (_, change) = all_read(&t, &log).await;
+        for n in 0..KEPT as i64 {
+            log.keep(&t.engine, step(n), None).await;
+        }
+        let forgotten = t.engine.undo_folder_change(change).await;
+        assert!(
+            matches!(forgotten, Err(Error::NotFound(_))),
+            "{forgotten:?}"
+        );
+    }
+
+    /// The Unified Inbox: each account at the same time, with one Undo for those that changed.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_that_does_not_answer_stops_no_other() {
+        let (t, _) = inbox(2).await;
+        let id = t.engine.add_account(outlook_account()).await.unwrap();
+        let inbox = t.folder_id("INBOX").await;
+        let folders = vec![(id, FolderId(99)), (t.account, inbox)];
+        let done = commands::read_folders(&t.engine, folders).await;
+        assert!(matches!(done[0], Err(Error::Offline(_))), "{:?}", done[0]);
+        let changed = done[1].as_ref().unwrap();
+        assert_eq!(changed.emails, 2);
+        run_for(5).await;
+        assert_eq!(unread(&t).len(), 0);
+        let log = UndoLog::default();
+        let steps = vec![changed.undo.unwrap().into()];
+        let number = log.keep(&t.engine, steps, None).await;
+        log.undo(&t.engine, number).await.unwrap();
+        run_for(5).await;
+        assert_eq!(unread(&t).len(), 2);
     }
 }

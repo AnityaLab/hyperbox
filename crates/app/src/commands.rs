@@ -8,8 +8,9 @@ use hyperbox_core::contract::model::{
     AccountId, FlagChanges, FolderId, FolderRole, MessageId, MessageMeta, ThreadId, ThreadRow,
 };
 use hyperbox_core::contract::{Error, Result};
-use hyperbox_sync::{Change, Engine, Mark, Moved};
+use hyperbox_sync::{Change, Engine, FolderChange, FolderChangeId, FolderChanged, Mark, Moved};
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 /// A Message with its read mark and its star before an action. `None`: the action did not change
 /// it. An older version saved both.
@@ -53,6 +54,33 @@ pub enum Undo {
     Restore {
         messages: Vec<(i64, Vec<i64>)>,
     },
+    /// A change of a whole Folder: the engine has the list of what it changed, until the app stops.
+    WholeFolder {
+        account: i64,
+        change: i64,
+    },
+}
+
+impl From<FolderChangeId> for Undo {
+    fn from(change: FolderChangeId) -> Self {
+        Self::WholeFolder {
+            account: change.account.0,
+            change: change.id,
+        }
+    }
+}
+
+impl Undo {
+    /// The number of the change in the engine, for [`Undo::WholeFolder`].
+    pub fn whole_folder(&self) -> Option<FolderChangeId> {
+        match *self {
+            Self::WholeFolder { account, change } => Some(FolderChangeId {
+                account: AccountId(account),
+                id: change,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// A mark for whole Threads.
@@ -189,6 +217,36 @@ pub async fn mark_threads(
 pub async fn mark_thread(engine: &Engine, thread: ThreadId, mark: ThreadMark) -> Result<Vec<Undo>> {
     let marked = mark_threads(engine, vec![thread], mark).await?;
     marked.error.map_or(Ok(marked.undo), Err)
+}
+
+/// Marks every email of each Folder as read, also the ones that are not on this computer. The
+/// Folders do not wait for each other, and the answers have their order.
+pub async fn read_folders(
+    engine: &Engine,
+    folders: Vec<(AccountId, FolderId)>,
+) -> Vec<Result<FolderChanged>> {
+    let read = |(account, folder)| {
+        let engine = engine.clone();
+        async move {
+            engine
+                .change_folder(account, folder, true, FolderChange::Read)
+                .await
+        }
+    };
+    together(folders.into_iter().map(read)).await
+}
+
+/// Runs the work at the same time and gives the answers in order.
+async fn together<T: Send + 'static>(
+    work: impl Iterator<Item = impl Future<Output = Result<T>> + Send + 'static>,
+) -> Vec<Result<T>> {
+    let mut running = JoinSet::new();
+    for (at, work) in work.enumerate() {
+        running.spawn(async move { (at, work.await) });
+    }
+    let mut done = running.join_all().await;
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, answer)| answer).collect()
 }
 
 /// Gives each Message its marks back. One that is gone is left out; `Error::NotFound` when none is
@@ -413,8 +471,14 @@ pub async fn move_to(
     }])
 }
 
-/// The change of the engine that `step` stands for; the marks go another way.
-fn change_back(step: Undo) -> std::result::Result<Change, Vec<FlagsBefore>> {
+/// What undoes a step.
+enum Back {
+    Change(Change),
+    Marks(Vec<FlagsBefore>),
+    WholeFolder(FolderChangeId),
+}
+
+fn change_back(step: Undo) -> Back {
     let ids = |folders: Vec<i64>| folders.into_iter().map(FolderId).collect::<Vec<_>>();
     let moved = |messages: Vec<MovedMessage>| {
         let message = |(id, left, got)| Moved {
@@ -424,8 +488,14 @@ fn change_back(step: Undo) -> std::result::Result<Change, Vec<FlagsBefore>> {
         };
         messages.into_iter().map(message).collect()
     };
-    Ok(match step {
-        Undo::Flags { messages } => return Err(messages),
+    Back::Change(match step {
+        Undo::WholeFolder { account, change } => {
+            return Back::WholeFolder(FolderChangeId {
+                account: AccountId(account),
+                id: change,
+            });
+        }
+        Undo::Flags { messages } => return Back::Marks(messages),
         Undo::Archive { thread } => Change::Archive(ThreadId(thread)),
         Undo::Unarchive { thread } => Change::Unarchive(ThreadId(thread)),
         Undo::Archived { messages } => Change::Back {
@@ -467,11 +537,20 @@ pub async fn undo(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
 pub async fn undo_each(engine: &Engine, steps: Vec<Undo>) -> Result<()> {
     let mut result = Ok(());
     let mut changes = Vec::new();
+    let mut whole_folders = Vec::new();
     for step in steps {
         match change_back(step) {
-            Ok(change) => changes.push(change),
-            Err(messages) => result = result.and(undo_marks(engine, messages).await),
+            Back::Change(change) => changes.push(change),
+            Back::Marks(messages) => result = result.and(undo_marks(engine, messages).await),
+            Back::WholeFolder(change) => whole_folders.push(change),
         }
+    }
+    let undo = |change| {
+        let engine = engine.clone();
+        async move { engine.undo_folder_change(change).await }
+    };
+    for done in together(whole_folders.into_iter().map(undo)).await {
+        result = result.and(done.map(drop));
     }
     for done in engine.change(changes).await? {
         result = result.and(done.map(drop));

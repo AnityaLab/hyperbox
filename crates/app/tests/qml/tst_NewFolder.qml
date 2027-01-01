@@ -91,9 +91,9 @@ Item {
 
             // Inside a folder, from its menu.
             { what: "its menu", until: () => items().length > 0, then: () => {
-                is(items().map(item => item.text).join(), "New folder inside…,Rename,Move folder…,Hide folder,Delete folder", "the menu")
+                is(items().map(item => item.text).join(), "Mark all as read,New folder inside…,Rename,Move folder…,Hide folder,Delete folder", "the menu")
                 check(items().every(item => item.implicitWidth <= item.width), "each row of the menu shows all its words")
-                click(items()[0])
+                click(items()[1])
             } },
             { what: "the dialog, with the focus in the name", until: () => ready(), then: () => {
                 is(dialog.title, "New folder in Clients", "the title")
@@ -190,8 +190,8 @@ Item {
             } },
             { what: "offline", until: () => toast("Connect to the internet to create a folder"), then: () => rightClick("Clients") },
             { what: "the menu, offline", until: () => items().length > 0, then: () => {
-                check(!items()[0].enabled, "New folder is off")
-                is(items()[0].reason, "Connect to the internet to create a folder.", "why")
+                check(!items()[1].enabled, "New folder is off")
+                is(items()[1].reason, "Connect to the internet to create a folder.", "why")
                 key(Qt.Key_Escape)
             } },
             { what: "no menu", until: () => items().length === 0, then: () => {

@@ -4,7 +4,8 @@
 //!
 //! `json`: `{ unified, drafts, outbox: { count, failed, scheduled }, accounts: [{ id, name, tone,
 //! address, provider, unread, new, unified, listed, rows: [{ key, id, folder, remoteId, label,
-//! icon, depth, count, parent, path, holdsMail, hidden, menu, unopened, category }] }] }`. The top
+//! icon, depth, count, unread, parent, path, holdsMail, hidden, reads, menu, empties, unopened,
+//! category }] }] }`. The top
 //! `unified` is the Unified Inbox's unread count, `drafts` its local and distinct server drafts,
 //! both without the Accounts that are out of the unified mailboxes (an Account's `unified` is
 //! false). `provider` is the name of who answers for the mail: the provider's, or the Account's for
@@ -14,10 +15,11 @@
 //! `id` is -1. `parent` is the row that a row is inside of: the `key` of a mailbox or the `id` of a
 //! Folder, "" at the top level. `path` has the names from the top level to the row. A `hidden`
 //! Folder is not in the list of its provider: the row stays here, and the sidebar puts it behind a
-//! line. `menu` is what `folder_menu` gives for the row. A Folder that only has Folders inside has
-//! no `holdsMail`, one that the last sync could not open is `unopened` (also on its mailbox), and a
-//! `category` is one of Gmail's. A row's `count` is -1 when the row shows no count
-//! (`mailbox::Counted::None`).
+//! line. `reads`, `menu` and `empties` are what `folder_menu` gives for the row. A Folder that only
+//! has Folders inside has no `holdsMail`, one that the last sync could not open is `unopened` (also
+//! on its mailbox), and a `category` is one of Gmail's. A row's `count` is -1 when the row shows no count
+//! (`mailbox::Counted::None`), and its `unread` is the number behind "Mark all as read", 0 without
+//! `reads`.
 //!
 //! `new` is the sidebar's count (notifications.md "Counts", C1 and C3): Inbox threads with an
 //! unread Message from people that arrived since the person last looked at that Inbox. The marks
@@ -178,6 +180,7 @@ fn read(
         let paths = Paths::new(&folders);
         let mut rows = Vec::new();
         let mut inbox = 0;
+        let archive = mailbox::archive_folder(account, &folders);
         // The IMAP client has no rename yet.
         let renames = !matches!(account.mail.backend, MailBackend::Imap(_));
         // The other providers have no move of a folder yet. The demo, a Gmail account, shows it.
@@ -204,6 +207,12 @@ fn read(
             if row.key == "inbox" {
                 inbox = count;
             }
+            let reads = folder_menu::read(row, &folders, archive);
+            let to_read = match row.counted {
+                _ if reads.is_none() => 0,
+                Counted::Unread => count,
+                _ => i64::from(unread(&q)?),
+            };
             rows.push(json!({
                 "key": row.key,
                 "id": row.folder.map_or(-1, |f| f.id.0),
@@ -222,6 +231,8 @@ fn read(
                 "empties": folder_menu::empty(row, &folders),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
+                "reads": reads,
+                "unread": to_read,
             }));
         }
         let new = match marks.get(&account.id) {
@@ -603,6 +614,43 @@ mod tests {
         shown.sort();
         let expected = [("2026", 3), ("Home/2026", 1), ("Work/2026", 2)];
         assert_eq!(shown, expected.map(|(path, n)| (path.to_owned(), n)));
+    }
+
+    #[test]
+    fn a_row_that_shows_no_number_knows_its_unread_mail() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let account = store.add_account(&account).unwrap();
+        let remote = [
+            RemoteFolder::new("Spam", "Spam", Some(FolderRole::Spam)),
+            RemoteFolder::new("Drafts", "Drafts", Some(FolderRole::Drafts)),
+            RemoteFolder::new("Travel", "Travel", None),
+        ];
+        for folder in store.set_folders(account, &remote).unwrap() {
+            let raw = b"From: a@example.com\r\nSubject: Offer\r\n\r\nMail";
+            let (mut meta, body) =
+                hyperbox_mime::parse(raw, account, &folder.remote_id, Some(1)).unwrap();
+            meta.folders = vec![folder.id];
+            store.upsert_message(&meta, &body).unwrap();
+        }
+        let accounts = store.accounts().unwrap();
+        let read = read(
+            &store,
+            &accounts,
+            &Marks::new(),
+            HashMap::new(),
+            &[],
+            &HashSet::new(),
+            &Can::default(),
+        )
+        .unwrap();
+        let rows = read["accounts"][0]["rows"].as_array().unwrap().iter();
+        let rows = rows.filter(|r| r["reads"] != Value::Null);
+        let rows = rows.map(|r| json!([r["label"], r["count"], r["unread"]]));
+        assert_eq!(
+            rows.collect::<Vec<_>>(),
+            [json!(["Spam", -1, 1]), json!(["Travel", 1, 1])]
+        );
     }
 
     #[test]

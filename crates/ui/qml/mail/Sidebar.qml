@@ -69,6 +69,8 @@ T.Pane {
     // The work on whole folders: { "account:key": { off, turns } }, its key as in `openFolders`. `off`:
     // why Trash or Spam cannot be emptied now, or "". `turns`: the row of the folder has a spinner.
     property var folderWork: ({})
+    // Why the mail of a row cannot become read now, or "". A null row is the Unified Inbox.
+    property var readOff: (account, row) => ""
     // The folder whose name is open for a change, or null: { account, folder, name, text, note, bad, busy, spins }.
     // `text` is what the field starts with, `note` the words under it (`bad`: an error), `busy` the
     // wait for the server.
@@ -86,7 +88,8 @@ T.Pane {
     signal accountToggled(int index, bool open)
     // Folders open or close: their keys in `openFolders`.
     signal branchToggled(real account, var keys, bool open)
-    // A command from the menu of a folder: one of `row.menu`. A null row: `create`, at the top level.
+    // A command from the menu of a folder: one of FolderCommands.of(row). A null row: `create`, at the
+    // top level, or `read`, for the Unified Inbox.
     signal folderCommand(real account, var row, var command)
     // The Undo key undoes also in the panel while this is true; else its letter finds a folder.
     property bool undoOffered: false
@@ -100,6 +103,11 @@ T.Pane {
     readonly property bool focusInside: tree.inside
     // The id of that folder, -1 for anything else.
     readonly property real focusFolder: tree.inside ? tree.at(tree.focusId)?.folder ?? -1 : -1
+    // The mailbox or the folder with the focus, null for anything else: { account, mailbox, row }.
+    readonly property var focusRow: {
+        const line = tree.inside ? tree.at(tree.focusId) : null
+        return line?.kind === "row" ? { account: line.account, mailbox: line.mailbox, row: line.row } : null
+    }
     // False when the panel does not show this folder.
     function focusOn(account, folder, reason = Qt.OtherFocusReason) {
         tree.refresh()

@@ -67,11 +67,17 @@ Item {
     // ---- The folder of a change.
     function accountOf(id) { return sidebarState.nav.accounts.find(a => a.id === id) ?? null }
     function rowOf(account, folder) {
-        return accountOf(account)?.rows.find(row => row.id === folder || row.empties?.folders.includes(folder)) ?? null
+        const rows = accountOf(account)?.rows ?? []
+        return rows.find(row => row.id === folder) ?? rows.find(row => shows(row, folder)) ?? null
+    }
+    // A mailbox has no id of its own: its commands name the folder that it shows.
+    function shows(row, folder) {
+        return row.id === folder || [row.reads, row.empties].some(command => command?.folders.includes(folder))
     }
     function onScreen(change) {
+        if (shell.scope < 0) return shell.mailbox === "inbox" && rowOf(change.account, change.folder)?.key === "inbox" && accountOf(change.account).unified !== false
         const row = shell.scope === change.account ? shell.rowOnScreen : null
-        return row !== null && (row.id === change.folder || (row.empties?.folders.includes(change.folder) ?? false))
+        return row !== null && shows(row, change.folder)
     }
     function deletes(folder) { return running.some(c => c.kind === "delete" && c.folder === folder) }
     // Why the server does not go on with it now, or "".
@@ -96,6 +102,17 @@ Item {
             entry: (done, of) => qsTr("Delete: %1 of %2").arg(done).arg(of),
             entryCounts: done => qsTr("Delete: %1 done").arg(done),
             entryEnded: n => qsTr("Deleted: %1").arg(number(n))
+        },
+        read: {
+            runs: n => n === 1 ? qsTr("Marking 1 email as read…") : qsTr("Marking %1 emails as read…").arg(number(n)),
+            runsIn: (n, name) => n === 1 ? qsTr("Marking 1 email as read in %1…").arg(name) : both(qsTr("Marking %1 emails as read in %2…"), number(n), name),
+            counts: () => qsTr("Marking emails as read…"),
+            countsIn: name => qsTr("Marking emails as read in %1…").arg(name),
+            left: n => n === 1 ? qsTr("1 email left to mark as read") : qsTr("%1 emails left to mark as read").arg(number(n)),
+            ended: n => n === 1 ? qsTr("Marked 1 email as read") : qsTr("Marked %1 emails as read").arg(number(n)),
+            entry: (done, of) => qsTr("Mark as read: %1 of %2").arg(done).arg(of),
+            entryCounts: done => qsTr("Mark as read: %1 done").arg(done),
+            entryEnded: n => qsTr("Marked as read: %1").arg(number(n))
         }
     })
     readonly property var pauses: ({

@@ -142,6 +142,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ),
     action("folders.hide", &[Mail], &[]),
     action("folders.empty", &[Mail], &[]),
+    action("folders.markAllRead", &[Mail], &[]),
     action("mail.compose", &[Mail], &["C"]),
     action("mail.reply", &[Mail], &["R"]),
     action("mail.replyAll", &[Mail], &["Shift+R"]),

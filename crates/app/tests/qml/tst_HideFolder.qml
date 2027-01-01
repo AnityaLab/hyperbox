@@ -86,8 +86,8 @@ Item {
             } },
             { what: "the open folder", until: () => listed("Invoices"), then: () => rightClick("Invoices") },
             { what: "its menu", until: () => items().length > 0, then: () => {
-                is(items().map(item => item.text).join(), "New folder inside…,Rename,Move folder…,Hide folder,Delete folder", "the menu")
-                click(items()[3])
+                is(items().map(item => item.text).join(), "Mark all as read,New folder inside…,Rename,Move folder…,Hide folder,Delete folder", "the menu")
+                click(items()[4])
             } },
             { what: "it is hidden, and its mail stays on screen", until: () => toast("Invoices is hidden. Other mail apps can hide it too.") && calm() && row("Show 2 hidden folders") !== null, then: () => {
                 is(names(), "Clients Projects Travel Invoices", "its own row under the line")

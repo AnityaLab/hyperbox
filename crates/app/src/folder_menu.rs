@@ -118,6 +118,20 @@ fn delete(rows: &[Row], at: usize, deletes: bool) -> Option<Command> {
     })
 }
 
+/// Marks all the mail of a Folder as read, where the row shows one: not in Starred, which has mail
+/// of every Folder, and not in Drafts. `archive`: what Archive lists (`mailbox::archive_folder`).
+pub fn read(row: &Row, folders: &[Folder], archive: Option<&Folder>) -> Option<Command> {
+    let folder = match row.key {
+        "starred" | "drafts" => None,
+        "archive" => archive,
+        _ => mailbox::folder_of(row, folders),
+    };
+    folder.filter(|f| f.holds_mail).map(|f| Command {
+        id: "read",
+        folders: vec![f.id],
+    })
+}
+
 /// Deletes all the mail of Trash or Spam forever. Not where the server keeps it: another person
 /// shares the Folder and did not allow that.
 pub fn empty(row: &Row, folders: &[Folder]) -> Option<Command> {
@@ -360,6 +374,44 @@ mod tests {
                 rows[at].label
             );
         }
+    }
+
+    #[test]
+    fn a_row_with_the_mail_of_one_folder_can_become_read() {
+        let roles = [
+            (1, FolderRole::Inbox),
+            (2, FolderRole::Sent),
+            (3, FolderRole::Drafts),
+            (4, FolderRole::Archive),
+            (5, FolderRole::Spam),
+            (6, FolderRole::Trash),
+            (7, FolderRole::Starred),
+        ];
+        let mut folders: Vec<Folder> = roles
+            .into_iter()
+            .map(|(id, role)| Folder {
+                role: Some(role),
+                ..folder(id, None, "x")
+            })
+            .collect();
+        folders.push(Folder {
+            remote_id: "CATEGORY_PROMOTIONS".into(),
+            ..folder(8, None, "Promotions")
+        });
+        folders.push(folder(9, None, "Receipts"));
+        folders.push(Folder {
+            holds_mail: false,
+            ..folder(10, None, "Work")
+        });
+        let of = |archive: Option<&Folder>| {
+            let rows = mailbox::rows(&folders);
+            let commands = rows.iter().filter_map(|row| read(row, &folders, archive));
+            commands.map(|c| c.folders[0].0).collect::<Vec<_>>()
+        };
+        assert_eq!(of(Some(&folders[3])), [1, 2, 4, 5, 6, 8, 9]);
+        // Archive lists the folder that the person chose, or mail of many folders (Gmail).
+        assert_eq!(of(Some(&folders[8])), [1, 2, 9, 5, 6, 8, 9]);
+        assert_eq!(of(None), [1, 2, 5, 6, 8, 9]);
     }
 
     #[test]
