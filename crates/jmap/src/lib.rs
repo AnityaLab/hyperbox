@@ -143,6 +143,7 @@ impl MailSource for Jmap {
                 draft_mirror: false,
                 body_on_demand: true,
                 hide_folder: true,
+                create_folder: true,
             })
         })
     }
@@ -153,6 +154,14 @@ impl MailSource for Jmap {
 
     fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
         Box::pin(folders::set_hidden(&self.api, folder, hidden))
+    }
+
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(folders::create(&self.api, parent, name))
     }
 
     /// One stream for the account (`push.rs`): any change calls `changed` with the Inbox, the

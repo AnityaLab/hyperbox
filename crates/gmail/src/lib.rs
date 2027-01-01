@@ -60,6 +60,7 @@ use hyperbox_core::contract::source::{
     Priority, Progress, PushKind, RemoteFolder, SearchPage, SentCopy, SyncCursor, TokenSource,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
+use hyperbox_core::new_folder;
 use hyperbox_net::Lane;
 
 use crate::cursor::Cursor;
@@ -170,6 +171,28 @@ impl GmailSource {
         // Only this field: `messageListVisibility` is about the label on each message.
         let change = serde_json::json!({ "labelListVisibility": visibility });
         self.api.patch_unread(&["labels", id], &change).await
+    }
+
+    async fn create_label(&self, parent: Option<&str>, name: &str) -> Result<RemoteFolder> {
+        if name.contains('/') {
+            return Err(new_folder::separator("/"));
+        }
+        let is_it = |f: &RemoteFolder| {
+            f.parent.as_deref() == parent && f.name == name && !labels::is_system_id(&f.remote_id)
+        };
+        let make = |folders: Vec<RemoteFolder>| async move {
+            let label = serde_json::json!({
+                "name": labels::path(&folders, parent, name),
+                "labelListVisibility": "labelShow",
+                "messageListVisibility": "show",
+            });
+            let made: wire::Label = self.api.post(&["labels"], &[], &label).await?;
+            Ok(RemoteFolder {
+                parent: parent.map(str::to_owned),
+                ..RemoteFolder::new(made.id, name, None)
+            })
+        };
+        new_folder::create_once(parent, || self.list_folders(), is_it, make).await
     }
 
     async fn sync_changes(&self, since: Option<&SyncCursor>, limit: usize) -> Result<Changes> {
@@ -395,6 +418,7 @@ impl MailSource for GmailSource {
             draft_mirror: true,
             body_on_demand: true,
             hide_folder: true,
+            create_folder: true,
         })))
     }
 
@@ -414,6 +438,14 @@ impl MailSource for GmailSource {
 
     fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.set_label_hidden(folder, hidden))
+    }
+
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(self.create_label(parent, name))
     }
 
     fn sync<'a>(

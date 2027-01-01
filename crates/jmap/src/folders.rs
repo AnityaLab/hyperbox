@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::{FolderRights, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
-use hyperbox_core::folder_names;
+use hyperbox_core::{folder_names, new_folder};
 use hyperbox_net::Lane;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -76,6 +76,45 @@ pub(crate) async fn folders(api: &Api, lane: Lane) -> Result<Vec<RemoteFolder>> 
 
 fn subscriptions_count(api: &Api, listed: &[RemoteFolder]) -> bool {
     api.subscribes_new_mailboxes() || listed.iter().any(|f| f.role.is_none() && !f.hidden)
+}
+
+/// Makes one folder. It gets a subscription only when the others have theirs: the first one of an
+/// account would hide all folders without one.
+pub(crate) async fn create(api: &Api, parent: Option<&str>, name: &str) -> Result<RemoteFolder> {
+    const SET: &str = "Mailbox/set";
+    let is_it = |f: &RemoteFolder| f.name == name && f.parent.as_deref() == parent;
+    let list = || listed(api, Lane::Now);
+    let made = new_folder::create_once(parent, list, is_it, |listed| async move {
+        let session = api.session_in(Lane::Now).await?;
+        let folder = json!({
+            "name": name,
+            "parentId": parent,
+            "isSubscribed": subscriptions_count(api, &listed),
+        });
+        let call = Call {
+            name: SET,
+            args: json!({ "accountId": session.account, "create": { "new": folder } }),
+        };
+        let answer = api.set(call, Lane::Now).await?;
+        let answer = answer.ok_or_else(error::call_too_large)?;
+        if let Some(refusal) = answer["notCreated"].get("new") {
+            return Err(error::from_set(SET, refusal));
+        }
+        let made = &answer["created"]["new"];
+        let id = made["id"].as_str().filter(|id| is_id(id));
+        // The server gives only the values that it chose by itself.
+        let order = made["sortOrder"].as_u64().unwrap_or(0);
+        Ok(RemoteFolder {
+            parent: parent.map(str::to_owned),
+            order: order.try_into().ok(),
+            rights: rights(&made["myRights"]),
+            ..RemoteFolder::new(id.ok_or_else(error::unreadable)?, name, None)
+        })
+    });
+    Ok(RemoteFolder {
+        hidden: false,
+        ..made.await?
+    })
 }
 
 /// Hides one folder, or shows it. Each other one stays as it is for the user.

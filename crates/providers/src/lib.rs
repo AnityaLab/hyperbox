@@ -203,6 +203,12 @@ pub fn of_account(account: &Account) -> &'static Profile {
     .unwrap_or_else(|| by_address(&account.address))
 }
 
+/// The one mailbox, with the delimiter at its end, that has all folders of the person. Proton
+/// Bridge takes a new folder in no other place.
+pub fn folder_root(account: &Account) -> Option<&'static str> {
+    (account.profile == ProfileId::Proton).then_some("Folders/")
+}
+
 /// The message size that most providers take, for a provider that documents none.
 pub const DEFAULT_SEND_LIMIT_MB: u32 = 25;
 

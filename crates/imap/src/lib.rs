@@ -40,6 +40,7 @@
 
 mod actions;
 mod clock;
+mod create;
 mod cursor;
 mod delete;
 mod drafts;
@@ -160,6 +161,8 @@ pub struct ImapSource {
     subscriptions: Mutex<Option<Subscriptions>>,
     window_days: Option<u32>,
     gmail: bool,
+    /// Where the person has their Folders, when the server allows them in no other place.
+    folder_root: Option<&'static str>,
     /// Told when a server of an account without Gmail's ids has them.
     has_gmail_ids: Option<Arc<dyn Fn() + Send + Sync>>,
     clock: Arc<dyn Clock>,
@@ -198,6 +201,7 @@ impl ImapSource {
             copy_marks: Default::default(),
             window_days: None,
             gmail: false,
+            folder_root: None,
             has_gmail_ids: None,
             clock: Arc::new(SystemClock),
         }
@@ -236,6 +240,13 @@ impl ImapSource {
     /// does not use them. It asks the server nothing.
     pub fn on_gmail_ids(mut self, found: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.has_gmail_ids = Some(found);
+        self
+    }
+
+    /// The path, with the delimiter at its end, that has all Folders of the person
+    /// (`Folders/` of Proton Bridge). No other place takes a new one.
+    pub fn with_folder_root(mut self, root: &'static str) -> Self {
+        self.folder_root = Some(root);
         self
     }
 
@@ -396,6 +407,12 @@ impl ImapSource {
             log::warn!("IMAP: the rights of the folders are not known: {e}");
         }
         tree.mailboxes.append(&mut tree.no_mail);
+        if let Some(root) = self.folder_root {
+            for folder in &mut tree.mailboxes {
+                let path = format!("{}/", folders::path_of(&folder.remote_id));
+                folder.rights.add_folder &= path.starts_with(root);
+            }
+        }
         Ok(tree.mailboxes)
     }
 
@@ -837,6 +854,14 @@ impl MailSource for ImapSource {
             let result = subscriptions::set_hidden(&mut c, folder, hidden).await;
             Self::settle(&mut slot, c, result)
         })
+    }
+
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(self.make_folder(parent, name))
     }
 
     fn body<'a>(&'a self, remote_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {

@@ -539,6 +539,7 @@ impl MailSource for Fake {
             draft_mirror: !s.no_draft_mirror,
             body_on_demand: true,
             hide_folder: true,
+            create_folder: true,
         });
         Box::pin(std::future::ready(r))
     }

@@ -21,7 +21,7 @@ use hyperbox_core::contract::source::{
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
 use hyperbox_core::demo::demo;
-use hyperbox_core::folder_path;
+use hyperbox_core::{folder_path, new_folder};
 
 use mail::DemoMessage;
 pub use mail::{CONTRACT, LONG_THREAD, LONG_THREAD_LIST, QUOTED_IMAGES};
@@ -67,6 +67,8 @@ pub struct Recorded {
     pub appended: Vec<(String, Vec<u8>, Flags)>,
     /// The hidden Folders.
     pub hidden: HashSet<String>,
+    /// The Folders that the person made.
+    pub made: Vec<RemoteFolder>,
     /// The Messages deleted for good.
     pub gone: HashSet<String>,
 }
@@ -340,15 +342,21 @@ impl MailSource for DemoSource {
             draft_mirror: true,
             body_on_demand: true,
             hide_folder: true,
+            create_folder: true,
         })))
     }
 
     fn folders(&self) -> BoxFuture<'_, Result<Vec<RemoteFolder>>> {
-        let hidden = &self.record().hidden;
-        let folders = self.folders.iter().cloned().map(|f| RemoteFolder {
-            hidden: hidden.contains(&f.remote_id),
-            ..f
-        });
+        let Recorded { hidden, made, .. } = &*self.record();
+        let folders = self
+            .folders
+            .iter()
+            .chain(made)
+            .cloned()
+            .map(|f| RemoteFolder {
+                hidden: hidden.contains(&f.remote_id),
+                ..f
+            });
         Box::pin(std::future::ready(Ok(folders.collect())))
     }
 
@@ -360,6 +368,25 @@ impl MailSource for DemoSource {
             list.remove(folder);
         }
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        let is_it = move |f: &RemoteFolder| f.name == name && f.parent.as_deref() == parent;
+        let make = move |_| async move {
+            let made = &mut self.record().made;
+            let folder = RemoteFolder {
+                parent: parent.map(str::to_owned),
+                ..RemoteFolder::new(format!("Made_{}", made.len()), name, None)
+            };
+            made.push(folder.clone());
+            Ok(folder)
+        };
+        let list = move || self.folders();
+        Box::pin(new_folder::create_once(parent, list, is_it, make))
     }
 
     /// A first sync serves the mail newest first, `limit` Messages a call. The demo mail never
