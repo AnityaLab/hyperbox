@@ -389,6 +389,24 @@ async fn undo_keeps_the_changes_of_the_emails() {
     assert!(asked(&t.fake).is_empty());
 }
 
+/// The server still shows the label of an email that the person moved out of it.
+#[tokio::test(start_paused = true)]
+async fn undo_does_not_undo_a_move_that_waits() {
+    let t = synced().await;
+    t.fake.script().apply_delay = Some(Duration::from_secs(20));
+    let (thread, _) = t.find(2).await;
+    let (inner, travel) = (t.folder_id("L_2026").await, t.folder_id("Label_1").await);
+    (t.engine.move_thread(thread, travel, Some(inner)).await).unwrap();
+    let deleted = delete(&t, "L_work").await;
+    t.fake.page(vec![mail(2, &["L_2026"])], "c2", false);
+    sync_now(&t).await;
+    assert_eq!(labels_of(&t, 2).await, ["Label_1"]);
+    undo(&t, &deleted).await.unwrap();
+    assert_eq!(labels_of(&t, 2).await, ["Label_1"]);
+    run_for(30).await;
+    assert_eq!(labels_of(&t, 2).await, ["Label_1"]);
+}
+
 /// The server refuses a change from the time of the toast: the email gets back what it had there.
 #[tokio::test(start_paused = true)]
 async fn a_change_that_the_server_refuses_after_the_undo() {
