@@ -26,8 +26,9 @@ QtObject {
     property var openAccounts: ({})
     readonly property var sidebarAccounts: nav.accounts.map(a => Object.assign({}, a, mailStatus.health(a), {
         open: openAccounts[a.id] === true, new: lookedAt.includes(a.id) ? 0 : a.new ?? 0,
-        createOff: offline(a.id) ? offlineText : "", rows: withMaking(a) }))
+        createOff: offline(a.id) ? offlineText : "", renameOff: offline(a.id) ? renameOfflineText : "", rows: withNaming(a.id, withMaking(a)) }))
     readonly property string offlineText: qsTr("Connect to the internet to create a folder.")
+    readonly property string renameOfflineText: qsTr("Connect to the internet to rename a folder.")
     property var offlineAccounts: mailStatus.syncStates.filter(s => s.state === "offline").map(s => s.id)
     function offline(account) { return offlineAccounts.includes(account) }
 
@@ -50,6 +51,17 @@ QtObject {
                 category: false, count: 0, making: true
             }, rows.slice(place))
         }, account.rows)
+    }
+    // The new names that wait for the server with no field open: { account, folder, name, done }. Their
+    // rows show them until `nav` has them. `done`: the server has the name, so no spinner.
+    property var naming: []
+    function withNaming(account, rows) {
+        const names = naming.filter(n => n.account === account)
+        if (!names.length) return rows
+        return rows.map(row => {
+            const now = names.find(n => n.folder === row.id)
+            return now ? Object.assign({}, row, { label: now.name, path: row.path.slice(0, -1).concat(now.name), naming: now.done ? "done" : "waits" }) : row
+        })
     }
 
     // The folders that are open: { account id: { a row's key: true } }, where the key of a row is
@@ -94,7 +106,7 @@ QtObject {
         saved[markKey(entry)] = Object.keys(now)
         branches.open = JSON.stringify(saved)
     }
-    // The folder that the person hides, shows or creates, for the panel (`Sidebar.asked`).
+    // The folder that the person hides, shows, creates or renames, for the panel (`Sidebar.asked`).
     property var asked: null
     // Opens what this folder is in, so its row shows: a hidden one is in the block of the hidden ones.
     function reveal(account, folder) {

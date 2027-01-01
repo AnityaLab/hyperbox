@@ -597,7 +597,7 @@ AppFrame {
     }
     function keepOpen(thread) { if (thread === currentThread) kept.keep(thread) }
     readonly property bool mailKeys: visible && mailContentActive && !overlay.visible && !actions.menusOpen && !globalMenusOpen
-        && !compose.sheet.visible && !compose.inlineEditing && !list.search.input.activeFocus
+        && !sidebar.typing && !compose.sheet.visible && !compose.inlineEditing && !list.search.input.activeFocus
         && !messageStack.senderOpen
     // The keys that act on a thread or move the list's cursor: not on the Mailboxes page of a narrow
     // window, where neither the list nor a thread shows. The jumps, search and compose work there.
@@ -1024,6 +1024,13 @@ AppFrame {
         shell: root
         sidebarState: sidebarState
     }
+    readonly property alias folderRenaming: folderRenaming
+    FolderRenaming {
+        id: folderRenaming
+        shell: root
+        sidebarState: sidebarState
+        creation: folderCreation
+    }
     // The panel with the folders that is on screen now, or null.
     readonly property Item folderPanel: overlay.visible ? sidebarOver.item
         : docked && sidebarExpanded || compact && page === 0 ? sidebar : null
@@ -1290,6 +1297,10 @@ AppFrame {
     function folderMenuItems() {
         return FolderCommands.of(folderRow).map(({ label, icon, command }) => {
             const run = () => runFolderCommand(scope, folderRow, command)
+            if (command.id === "rename") {
+                const tip = sidebarState.offline(scope) ? sidebarState.renameOfflineText : ""
+                return { label: qsTr("Rename %1").arg(folderRow.label), icon, command, kbd: Keymap.hint("folders.rename"), off: tip !== "", tip, run }
+            }
             if (command.id !== "create") return { label, icon, command, kbd: Keymap.hint("folders.hide"), run }
             const tip = sidebarState.offline(scope) ? sidebarState.offlineText : ""
             return { label: qsTr("New folder inside %1…").arg(folderRow.label), icon, command, off: tip !== "", tip, run }
@@ -1319,6 +1330,7 @@ AppFrame {
     }
     function runFolderCommand(account, row, command) {
         if (command.id === "create") return folderCreation.open(account, row)
+        if (command.id === "rename") return folderRenaming.start(account, row)
         const hidden = command.id === "hide"
         hideFolders(account, row, command.folders, hidden)
         folderToasts.hidden(account, row, command.folders, hidden)
@@ -1338,11 +1350,12 @@ AppFrame {
     KeyAction { action: "mail.goFolders"; enabled: root.mailKeys; onActivated: root.focusFolders() }
     KeyAction {
         action: "folders.hide"
-        readonly property var command: (root.folderRow?.menu ?? []).find(command => command.id !== "create") ?? null
+        readonly property var command: (root.folderRow?.menu ?? []).find(command => command.id === "hide" || command.id === "show") ?? null
         enabled: root.mailKeys && command !== null
         onActivated: root.runFolderCommand(root.scope, root.folderRow, command)
     }
     KeyAction { action: "folders.create"; enabled: root.mailKeys && root.nav.accounts.length > 0; onActivated: root.newFolderHere() }
+    KeyAction { action: "folders.rename"; enabled: root.mailKeys; onActivated: folderRenaming.startHere() }
     Instantiator {
         model: 9
         delegate: KeyAction {
@@ -1952,6 +1965,10 @@ AppFrame {
                 panelLeaves: root.compact
                 folderError: inbox.folderError
                 asked: sidebarState.asked
+                renaming: folderRenaming.field
+                onNameEdited: text => folderRenaming.edit(text)
+                onNameSaved: left => folderRenaming.save(left)
+                onNameDropped: folderRenaming.close()
                 onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
                 onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
@@ -2079,8 +2096,8 @@ AppFrame {
             }
         }
         onOpened: {
-            // MediumOverlay: the focus goes to the selected item.
-            sidebarOver.item?.focusCurrent(focusReason)
+            // MediumOverlay: the focus goes to the selected item. An open name keeps it.
+            if (!folderRenaming.field) sidebarOver.item?.focusCurrent(focusReason)
         }
         onClosed: {
             if (root.mailContentActive && root.visible && restoreOpener) {
@@ -2128,6 +2145,10 @@ AppFrame {
                 panelLeaves: true
                 folderError: inbox.folderError
                 asked: sidebarState.asked
+                renaming: folderRenaming.field
+                onNameEdited: text => folderRenaming.edit(text)
+                onNameSaved: left => folderRenaming.save(left)
+                onNameDropped: folderRenaming.close()
                 onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
                 startAt: overlay.scrolled
                 Component.onDestruction: overlay.scrolled = scrolled

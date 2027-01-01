@@ -63,9 +63,19 @@ T.Pane {
     readonly property var account: single ? accounts[0] : accounts.find(a => a.id === scopeAccount) ?? null
     // A menu of the panel is open.
     readonly property bool folderMenuOpen: tree.menuOpen
-    // The person hides, shows or creates a folder: { account, key, hidden, made }, its key as in `openFolders`. A
+    // The person hides, shows, creates or renames a folder: { account, key, hidden, made, named }, its key as in `openFolders`. A
     // new object for each time. The folder list that comes for it does not wait for the pointer.
     property var asked: null
+    // The folder whose name is open for a change, or null: { account, folder, name, text, note, bad, busy, spins }.
+    // `text` is what the field starts with, `note` the words under it (`bad`: an error), `busy` the
+    // wait for the server.
+    property var renaming: null
+    // The keys of the person are for that name.
+    readonly property bool typing: tree.typing
+    signal nameEdited(string text)
+    // `left`: the person went to another place, without Enter.
+    signal nameSaved(bool left)
+    signal nameDropped()
 
     signal composeClicked()
     // `folder` is the folder's row, or null for a mailbox.
@@ -87,7 +97,7 @@ T.Pane {
     // False when the panel does not show this folder.
     function focusOn(account, folder, reason = Qt.OtherFocusReason) {
         tree.refresh()
-        return tree.focusLine("f:" + account + ":" + folder, true, reason)
+        return tree.focusLine(tree.lineOf(account, folder), true, reason)
     }
     function focusDestination(reason = Qt.TabFocusReason) { focusCurrent(reason) }
 

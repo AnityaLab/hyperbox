@@ -117,6 +117,7 @@ impl Worker {
             }
         };
         self.set_phase(Some(crate::SyncPhase::Folders));
+        self.renames.start_round(tokio::time::Instant::now());
         let mut folders = self.refresh_folders().await?;
         drop(setup);
         self.set_phase(Some(if full {
@@ -776,13 +777,17 @@ impl Worker {
     /// The server's Folders into the store; returns remote id → local id.
     async fn refresh_folders(&self) -> Result<HashMap<String, FolderId>> {
         let account = self.account;
+        self.finish_rename_before_a_list().await?;
         let mut remote = self.source.folders().await?;
         let (now, new) = (tokio::time::Instant::now(), self.new_folders.clone());
+        let renames = self.renames.clone();
         let (saved, changed) = self
             .db
             .call(move |s| {
                 new.complete(now, &mut remote);
+                renames.apply(now, &mut remote);
                 let before = s.store.folders(account)?;
+                crate::renames::keep_places(s, account, &before, &mut remote)?;
                 departed::note(s, account, &before, &remote)?;
                 s.queue.keep_hidden_changes(account, &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;
