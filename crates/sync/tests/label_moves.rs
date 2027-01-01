@@ -243,6 +243,23 @@ async fn a_refusal_in_the_middle_puts_all_labels_back() {
     assert_eq!(app.refusals(), 1);
 }
 
+/// After a restart nobody knows which labels had the old place, so a refusal leaves them where they
+/// are. The app then has what Gmail has, and not a mix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_after_a_restart_shows_what_gmail_has() {
+    let mut app = synced(12).await;
+    app.half().await;
+    app.restart().await;
+    let refused = (6..30).map(|n| (n, REFUSED)).collect();
+    app.gmail.mailbox().trouble = refused;
+    app.start();
+    until(async || app.waiting() == 0).await;
+    app.new_mail("last").await;
+    assert_eq!(app.refusals(), 1);
+    assert_eq!(moved(&app.gmail, "Clients/Work"), 5);
+    assert_eq!(app.shown().await, names(&app.gmail));
+}
+
 /// A server that fails for a long time never ends a move that began.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_half_is_never_given_up() {

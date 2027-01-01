@@ -145,7 +145,7 @@ async fn a_stop_in_the_middle_goes_on_in_a_new_start() {
 #[tokio::test]
 async fn without_an_answer_to_the_last_request_the_move_is_not_refused() {
     let fake = fake(0);
-    fake.mailbox().skip_label_lists = 2;
+    fake.mailbox().skip_label_lists = 1;
     fake.mailbox().cut_label_lists = 1;
     fake.mailbox().trouble.insert(0, Trouble::Cut);
     let source = fake.source();
