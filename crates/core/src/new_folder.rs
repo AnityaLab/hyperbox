@@ -284,6 +284,12 @@ pub fn deletable<'a>(folders: &'a [RemoteFolder], id: &str) -> Result<&'a Remote
 }
 
 /// `name` or "`name` 2", "`name` 3": the first one that no Folder of `taken` has.
+/// Whether a Folder that was called `name` can be called `found` in Trash.
+pub fn is_name_in_trash(found: &str, name: &str) -> bool {
+    let number = || found.strip_prefix(name)?.strip_prefix(' ')?.parse().ok();
+    same(found, name) || number().is_some_and(|n: u32| n > 1)
+}
+
 fn free_name<'a>(name: &str, taken: impl Iterator<Item = &'a RemoteFolder> + Clone) -> String {
     let free = |wanted: &String| !taken.clone().any(|f| same(&f.name, wanted));
     std::iter::once(name.to_owned())
@@ -723,6 +729,16 @@ mod tests {
         let (result, asked) = trash("1", more, Some("1"), Ok(()));
         assert_eq!(result.unwrap().name, "Acme 3");
         assert_eq!(asked, Some(Some("Acme 3".into())));
+    }
+
+    #[test]
+    fn a_name_in_trash_can_have_a_number() {
+        for found in ["Work", "work", "Work 2", "Work 13"] {
+            assert!(is_name_in_trash(found, "Work"), "{found}");
+        }
+        for found in ["Work 1", "Work2", "Work 2b", "Work ", "Works"] {
+            assert!(!is_name_in_trash(found, "Work"), "{found}");
+        }
     }
 
     #[test]

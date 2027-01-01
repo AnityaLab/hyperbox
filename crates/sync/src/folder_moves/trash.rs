@@ -108,7 +108,7 @@ pub(crate) fn delete(
         }
         // Nobody knows the place of the folder on the server, and the row would forget what went
         // out.
-        Some(row) if row.sent && in_groups => return Err(not_finished()),
+        Some(row) if row.sent && (in_groups || row.kind == Kind::Detour) => return Err(not_finished()),
         Some(row) => s.queue.save_folder_move(
             account,
             &FolderMove {

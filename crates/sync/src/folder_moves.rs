@@ -665,8 +665,13 @@ impl Worker {
     /// `None`: the row is done, or the folder is gone. Else the error, and whether the server did
     /// a part of the move.
     async fn carry_out(&self, sent: &FolderMove, steps: bool) -> Result<Option<(Error, bool)>> {
-        if let (Some(paths), Kind::Move) = (&self.paths, sent.kind) {
-            return self.move_path(paths, sent).await;
+        if let Some(paths) = &self.paths {
+            match sent.kind {
+                Kind::Move => return self.move_path(paths, sent).await,
+                Kind::Trash => return self.throw_path(paths, sent).await,
+                Kind::Restore => return self.restore_path(paths, sent).await,
+                Kind::Detour | Kind::Groups | Kind::Emptying => {}
+            }
         }
         match self.ask(sent).await {
             Ok(Some(answer)) if steps && answer.folder.parent != sent.parent => {

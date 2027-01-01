@@ -21,7 +21,15 @@ impl ImapSource {
                 parent: Some(&trash),
                 name: name.as_deref().unwrap_or(&target.name),
             };
-            Ok(self.change_path(id, change).await?.remote_id)
+            let moved = self.change_path(id, change).await?;
+            if moved.parent.as_ref() != Some(&trash) {
+                // `trash_once` looks whether the server did it after all.
+                return Err(Error::Server {
+                    message: "The move of a folder is not finished.".into(),
+                    retry_after: None,
+                });
+            }
+            Ok(moved.remote_id)
         };
         new_folder::trash_once(id, list, send).await.map(Some)
     }
@@ -60,9 +68,13 @@ impl ImapSource {
     /// Deletes a Folder without mail and without Folders for good.
     pub(crate) async fn remove_folder(&self, id: &str) -> Result<()> {
         let send = async || {
-            // A row without mail goes with the last Folder inside it.
-            if is_no_mailbox(id) || self.is_label(id) {
-                return Err(new_folder::not_empty());
+            if self.is_label(id) {
+                return Err(Error::Rejected("A label is no empty folder.".into()));
+            }
+            // It can hold no mail, and `delete_once` saw no Folder in it. Many servers take it
+            // away with the last Folder inside.
+            if is_no_mailbox(id) {
+                return self.with_session(path_of(id), delete_label).await;
             }
             self.with_session(id, delete_empty).await
         };
