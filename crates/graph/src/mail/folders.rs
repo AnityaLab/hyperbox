@@ -516,10 +516,12 @@ impl GraphMail {
     /// The ids of Deleted Items and Junk Email, not of the folders below them.
     pub(crate) async fn trash_and_spam(&self) -> Result<Vec<String>> {
         let known = self.well_known(Lane::Now).await?;
-        let roles = known.roles.into_iter();
-        Ok(roles
-            .filter(|(_, role)| matches!(role, FolderRole::Trash | FolderRole::Spam))
-            .map(|(id, _)| id)
+        let with = |wanted| {
+            let roles = known.roles.iter().filter(move |(_, role)| **role == wanted);
+            roles.map(|(id, _)| id.clone())
+        };
+        Ok(with(FolderRole::Trash)
+            .chain(with(FolderRole::Spam))
             .collect())
     }
 

@@ -1,5 +1,6 @@
 //! One change of every email of a folder, also of the ones that are not on this computer.
 
+mod deletes;
 mod model;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,9 @@ use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::{
     Change as Page, Changes, RemoteMessage, RemoteSummary, SyncCursor,
 };
-use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, FolderChange, FolderChanged};
+use hyperbox_sync::{
+    DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Event, FolderChange, FolderChanged,
+};
 use tempfile::TempDir;
 
 /// The Folders of an email, and if it is read and starred.

@@ -672,7 +672,14 @@ async fn a_refused_part_of_a_batch_is_about_its_own_message() {
 /// is done has its answer, and the next try finds the rest.
 #[tokio::test]
 async fn an_error_between_two_batches_keeps_what_is_done() {
-    for name in ["cut before", "cut after", "503", "429 in a part"] {
+    for name in [
+        "page cut",
+        "page 429",
+        "cut before",
+        "cut after",
+        "503",
+        "429 in a part",
+    ] {
         let fake = bins(60).await;
         for n in (9..60).step_by(10) {
             fake.move_to(&format!("m{n:03}"), TRASH);
@@ -681,6 +688,8 @@ async fn an_error_between_two_batches_keeps_what_is_done() {
         {
             let mut state = fake.state();
             match name {
+                "page cut" => state.lists.refuse(2, Refusal::Cut),
+                "page 429" => state.lists.refuse(2, Refusal::Throttled),
                 "cut before" => state.batches.refuse(2, Refusal::Cut),
                 "503" => state.batches.refuse(2, Refusal::Broken),
                 "cut after" => {
@@ -719,6 +728,7 @@ async fn an_error_between_two_batches_keeps_what_is_done() {
         {
             let mut state = fake.state();
             state.batches = Default::default();
+            state.lists = Default::default();
             state.lost_batches = 0;
             state.part_faults.clear();
         }

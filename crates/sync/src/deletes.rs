@@ -686,153 +686,197 @@ impl Queue {
         Ok(false)
     }
 
-    /// The end of a permanent delete. Returns whether a sync has to ask the server next, and
-    /// whether the lists changed.
-    pub(crate) fn settle_delete(
+    /// The ends of permanent deletes of different Messages, in one transaction. Returns whether a
+    /// sync has to ask the server next, and whether the lists changed.
+    ///
+    /// A Message leaves the store before this is saved, so a stop between the two does it again.
+    pub(crate) fn settle_deletes(
         &mut self,
         store: &mut dyn Store,
         account: AccountId,
-        job: &Queued,
-        remote: &str,
-        resolution: Resolution,
+        ended: Vec<(&Queued, Resolution)>,
     ) -> Result<(bool, bool)> {
         let facts = Facts::of(store, account)?;
         let tx = self.conn.transaction().db()?;
-        let row: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT place, message FROM deletes WHERE account = ? AND remote_id = ?",
-                params![account.0, remote],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .db()?;
-        // The store did not have the Message, and no page brought it.
-        let absent = row.is_none();
-        let (place, copy) = row.map_or((None, None), |(place, copy)| (Some(place), copy));
-        let kept = copy.as_deref().and_then(read);
-        let base: Option<(Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT flags, folders FROM action_bases WHERE account = ? AND remote_id = ?",
-                params![account.0, remote],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .db()?;
-        let (flags, folders) = base.unwrap_or_default();
-        let folders: Vec<FolderId> = match (&folders, &kept) {
-            (Some(base), _) => parse(base)?,
-            (None, Some((meta, _))) => meta.folders.clone(),
-            (None, None) => Vec::new(),
-        };
-        let folders = facts.places.known(folders);
-        if let Resolution::Accepted(after) = &resolution
-            && !matches!(
-                after,
-                Some(AfterMove::Rename { .. } | AfterMove::Hold { .. })
-            )
-            && let Job::Apply(action) = &job.job
-        {
-            finished::note(&tx, account, remote, action, after.is_some(), &folders)?;
+        let mut all = End::default();
+        for (job, resolution) in ended {
+            let end = end_delete(&tx, store, &facts, account, job, resolution)?;
+            all.ask |= end.ask;
+            all.changed |= end.changed;
+            all.back |= end.back;
+            all.lost |= end.lost;
         }
-        let left = facts.places.outside_bins(folders.clone());
-
-        let accepted = match resolution {
-            Resolution::Accepted(Some(AfterMove::Gone)) => {
-                let stored = store.message_state(account, remote)?.is_some();
-                // The copy in the other Folder has its own id: the next sync gives it to the
-                // Message, so what the person did with it meanwhile goes on.
-                if facts.copies
-                    && stored
-                    && job.header.is_some()
-                    && let Some(folder) = left.first()
-                {
-                    let folder = facts.places.name(*folder).map(str::to_owned);
-                    tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
-                        .db()?;
-                    if !waits(&tx, account, remote)? {
-                        forget(&tx, account, remote)?;
-                    }
-                    jobs::hold_jobs(&tx, account, remote, job.header.as_deref(), folder)?;
-                    edits::prune(&tx, account, remote)?;
-                    tx.commit().db()?;
-                    self.deletes_pending = true;
-                    return Ok((true, false));
-                }
-                if stored {
-                    store.delete_message(account, remote)?;
-                }
-                for table in ["actions", "action_reconcile", "action_bases", "deletes"] {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE account = ? AND remote_id = ?"),
-                        params![account.0, remote],
-                    )
-                    .db()?;
-                }
-                tx.commit().db()?;
-                self.deletes_pending = true;
-                return Ok((facts.copies && !left.is_empty(), stored));
-            }
-            Resolution::Accepted(Some(_)) => {
-                // A second marker of a repeat does no harm.
-                jobs::hold_jobs(&tx, account, remote, job.header.as_deref(), place)?;
-                tx.commit().db()?;
-                self.deletes_pending = true;
-                return Ok((true, false));
-            }
-            Resolution::Accepted(None) => true,
-            Resolution::Rejected => false,
-        };
-
-        // The Message stays on the server: outside the trash and Spam, or refused.
-        let target = if accepted { left } else { folders };
-        tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
-            .db()?;
-        if accepted {
-            tx.execute(
-                "UPDATE action_bases SET folders = ? WHERE account = ? AND remote_id = ?",
-                params![json(&target)?, account.0, remote],
-            )
-            .db()?;
-        }
-        let ask = kept.is_some() && (accepted || target.is_empty());
-        if ask {
-            tx.execute(
-                "INSERT OR IGNORE INTO action_reconcile(account,remote_id,kind,scanned)
-                 VALUES (?, ?, 'folders', ?)",
-                params![account.0, remote, accepted],
-            )
-            .db()?;
-        }
-        let back = !waits(&tx, account, remote)?;
-        let lost = back && kept.is_none() && !absent;
-        if back {
-            if let Some((mut meta, body)) = kept {
-                let others = jobs::message_actions(&tx, account, &[remote])?;
-                let flags = flags.as_deref().map(parse).transpose()?;
-                meta.flags = delta::flags_after(flags.unwrap_or(meta.flags), &others);
-                meta.folders = delta::folders_after(target, &others, &facts.places);
-                tx.execute(
-                    "UPDATE deletes SET state = 'show', message = ?
-                     WHERE account = ? AND remote_id = ?",
-                    params![json(&(meta, body))?, account.0, remote],
-                )
-                .db()?;
-                jobs::keep_in_full_sync(&tx, account, remote)?;
-            } else {
-                forget(&tx, account, remote)?;
-            }
-        }
-        edits::prune(&tx, account, remote)?;
         tx.commit().db()?;
-        if back {
-            if lost {
-                self.begin_full_sync(account)?;
-            }
-            self.deletes_pending = true;
+        if all.lost {
+            self.begin_full_sync(account)?;
+        }
+        self.deletes_pending = true;
+        if all.back {
             self.recover_deletes(store)?;
         }
-        Ok((ask || lost, back))
+        Ok((all.ask, all.changed))
     }
+}
+
+/// What the end of a permanent delete leaves to do.
+#[derive(Default)]
+struct End {
+    /// A sync has to ask the server next.
+    ask: bool,
+    /// The lists changed.
+    changed: bool,
+    /// The Message goes back to the store.
+    back: bool,
+    /// The queue has no copy of a Message that goes back: only a full sync brings it.
+    lost: bool,
+}
+
+fn end_delete(
+    tx: &Connection,
+    store: &mut dyn Store,
+    facts: &Facts,
+    account: AccountId,
+    job: &Queued,
+    resolution: Resolution,
+) -> Result<End> {
+    let Job::Apply(Action::Delete { remote_id: remote }) = &job.job else {
+        return Err(Error::Storage("this job is no permanent delete".into()));
+    };
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT place, message FROM deletes WHERE account = ? AND remote_id = ?",
+            params![account.0, remote],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .db()?;
+    // The store did not have the Message, and no page brought it.
+    let absent = row.is_none();
+    let (place, copy) = row.map_or((None, None), |(place, copy)| (Some(place), copy));
+    let kept = copy.as_deref().and_then(read);
+    let base: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT flags, folders FROM action_bases WHERE account = ? AND remote_id = ?",
+            params![account.0, remote],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .db()?;
+    let (flags, folders) = base.unwrap_or_default();
+    let folders: Vec<FolderId> = match (&folders, &kept) {
+        (Some(base), _) => parse(base)?,
+        (None, Some((meta, _))) => meta.folders.clone(),
+        (None, None) => Vec::new(),
+    };
+    let folders = facts.places.known(folders);
+    if let Resolution::Accepted(after) = &resolution
+        && !matches!(
+            after,
+            Some(AfterMove::Rename { .. } | AfterMove::Hold { .. })
+        )
+        && let Job::Apply(action) = &job.job
+    {
+        finished::note(tx, account, remote, action, after.is_some(), &folders)?;
+    }
+    let left = facts.places.outside_bins(folders.clone());
+
+    let accepted = match resolution {
+        Resolution::Accepted(Some(AfterMove::Gone)) => {
+            let stored = store.message_state(account, remote)?.is_some();
+            // The copy in the other Folder has its own id: the next sync gives it to the
+            // Message, so what the person did with it meanwhile goes on.
+            if facts.copies
+                && stored
+                && job.header.is_some()
+                && let Some(folder) = left.first()
+            {
+                let folder = facts.places.name(*folder).map(str::to_owned);
+                tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
+                    .db()?;
+                if !waits(tx, account, remote)? {
+                    forget(tx, account, remote)?;
+                }
+                jobs::hold_jobs(tx, account, remote, job.header.as_deref(), folder)?;
+                edits::prune(tx, account, remote)?;
+                return Ok(End {
+                    ask: true,
+                    ..End::default()
+                });
+            }
+            if stored {
+                store.delete_message(account, remote)?;
+            }
+            for table in ["actions", "action_reconcile", "action_bases", "deletes"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE account = ? AND remote_id = ?"),
+                    params![account.0, remote],
+                )
+                .db()?;
+            }
+            return Ok(End {
+                ask: facts.copies && !left.is_empty(),
+                changed: stored,
+                ..End::default()
+            });
+        }
+        Resolution::Accepted(Some(_)) => {
+            // A second marker of a repeat does no harm.
+            jobs::hold_jobs(tx, account, remote, job.header.as_deref(), place)?;
+            return Ok(End {
+                ask: true,
+                ..End::default()
+            });
+        }
+        Resolution::Accepted(None) => true,
+        Resolution::Rejected => false,
+    };
+
+    // The Message stays on the server: outside the trash and Spam, or refused.
+    let target = if accepted { left } else { folders };
+    tx.execute("DELETE FROM actions WHERE id = ?", [job.id])
+        .db()?;
+    if accepted {
+        tx.execute(
+            "UPDATE action_bases SET folders = ? WHERE account = ? AND remote_id = ?",
+            params![json(&target)?, account.0, remote],
+        )
+        .db()?;
+    }
+    let ask = kept.is_some() && (accepted || target.is_empty());
+    if ask {
+        tx.execute(
+            "INSERT OR IGNORE INTO action_reconcile(account,remote_id,kind,scanned)
+                 VALUES (?, ?, 'folders', ?)",
+            params![account.0, remote, accepted],
+        )
+        .db()?;
+    }
+    let back = !waits(tx, account, remote)?;
+    let lost = back && kept.is_none() && !absent;
+    if back {
+        if let Some((mut meta, body)) = kept {
+            let others = jobs::message_actions(tx, account, &[remote])?;
+            let flags = flags.as_deref().map(parse).transpose()?;
+            meta.flags = delta::flags_after(flags.unwrap_or(meta.flags), &others);
+            meta.folders = delta::folders_after(target, &others, &facts.places);
+            tx.execute(
+                "UPDATE deletes SET state = 'show', message = ?
+                     WHERE account = ? AND remote_id = ?",
+                params![json(&(meta, body))?, account.0, remote],
+            )
+            .db()?;
+            jobs::keep_in_full_sync(tx, account, remote)?;
+        } else {
+            forget(tx, account, remote)?;
+        }
+    }
+    edits::prune(tx, account, remote)?;
+    Ok(End {
+        ask: ask || lost,
+        changed: back,
+        back,
+        lost,
+    })
 }
 
 #[cfg(test)]

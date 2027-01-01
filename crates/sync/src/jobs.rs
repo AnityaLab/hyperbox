@@ -68,11 +68,9 @@ pub enum Job {
 }
 
 impl Job {
-    /// Whether `other` makes the same change of another Message, so both can go in one call. A
-    /// permanent delete goes alone: its end can start another search for the Message.
+    /// Whether `other` makes the same change of another Message, so both can go in one call.
     fn joins(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Apply(Action::Delete { .. }), _) => false,
             (Self::Apply(a), Self::Apply(b)) => same_change(a, b),
             _ => false,
         }
@@ -1455,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_job_a_delete_and_a_job_that_waits_join_no_group() {
+    fn a_failed_job_and_a_job_that_waits_join_no_group() {
         let (_d, mut q) = queue();
         for id in ["m1", "m2", "m3", "m4"] {
             push(&mut q, id, star(id, true));
@@ -1468,15 +1466,22 @@ mod tests {
         let later = i64::MAX;
         assert_eq!(claimed(&mut q, later, 9), ["m1"]);
         assert_eq!(claimed(&mut q, later, 9), ["m2"]);
+    }
 
-        for id in ["m5", "m6"] {
-            let delete = Action::Delete {
-                remote_id: id.into(),
-            };
-            push(&mut q, id, delete);
+    #[test]
+    fn permanent_deletes_go_together_and_with_nothing_else() {
+        let (_d, mut q) = queue();
+        for id in ["m1", "m2", "m3", "m4"] {
+            let remote_id = id.into();
+            push(&mut q, id, Action::Delete { remote_id });
         }
+        for id in ["m3", "m5"] {
+            let remote_id = id.into();
+            push(&mut q, id, Action::Trash { remote_id });
+        }
+        assert_eq!(claimed(&mut q, 0, 3), ["m1", "m2", "m3"]);
+        assert_eq!(claimed(&mut q, 0, 9), ["m4"]);
         assert_eq!(claimed(&mut q, 0, 9), ["m5"]);
-        assert_eq!(claimed(&mut q, 0, 9), ["m6"]);
     }
 
     /// 50,000 changes wait, and no other one is like the first: a claim looks at a few of them.

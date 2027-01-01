@@ -679,15 +679,15 @@ impl Queue {
         job: &Queued,
         resolution: Resolution,
     ) -> Result<bool> {
-        if let Job::Apply(Action::Delete { remote_id }) = &job.job {
-            let (ask, _) = self.settle_delete(store, account, job, remote_id, resolution)?;
-            return Ok(ask);
+        let ended = vec![(job, resolution)];
+        if let Job::Apply(Action::Delete { .. }) = &job.job {
+            return Ok(self.settle_deletes(store, account, ended)?.0);
         }
-        self.settle_actions(store, account, vec![(job, resolution)])
+        self.settle_actions(store, account, ended)
     }
 
-    /// [`Self::settle_action`] for jobs of different Messages, in one transaction. A permanent
-    /// delete ends alone.
+    /// [`Self::settle_action`] for jobs of different Messages, in one transaction. Permanent
+    /// deletes end in [`Self::settle_deletes`].
     pub fn settle_actions(
         &mut self,
         store: &mut dyn Store,
@@ -745,7 +745,7 @@ impl Settling<'_> {
             | Action::Move { remote_id, .. }
             | Action::Trash { remote_id } => remote_id,
             Action::Delete { .. } => {
-                return Err(Error::Storage("a permanent delete ends alone".into()));
+                return Err(Error::Storage("a permanent delete has its own end".into()));
             }
         };
         let accepted = matches!(resolution, Resolution::Accepted(_));
