@@ -80,7 +80,11 @@ Item {
             shell.setBranches(work.id, ["trash"], true)
             Qt.callLater(() => events.mouseClick(row("Clients"), 60, 15, Qt.RightButton, Qt.NoModifier, -1))
         }, () => true],
-        ["wait", () => { events.keyClick(Qt.Key_Escape, Qt.NoModifier, -1); open("Clients") }, () => removing.dialog.opened],
+        ["wait", () => {
+            // A press outside the menu closes it.
+            events.mouseClick(main.contentItem, main.width * 0.6, main.height * 0.75, Qt.LeftButton, Qt.NoModifier, -1)
+            Qt.callLater(() => open("Clients"))
+        }, () => removing.dialog?.opened ?? false],
         ["ask", () => answer(3, 1204), () => true],
         ["offline", () => offline(true), () => true],
         ["refused", () => { offline(false); answer(-1, -1, "refused", "A folder inside it cannot be deleted.") }, () => true],
