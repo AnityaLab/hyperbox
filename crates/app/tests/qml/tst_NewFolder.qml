@@ -273,8 +273,16 @@ Item {
             { what: "it has the new label", until: () => !picker.visible && folderRow("Eta") !== null && shell.toast.visible && shell.toast.message.includes("Eta"), then: () => {
                 is(shell.threads.threadCount, from, "the thread stays")
                 shell.toast.dismiss()
-                shell.chooseAccount(shell.nav.accounts.findIndex(a => a.id === work.id))
+                rightClick("Work")
             } },
+
+            // The menu of an account in All accounts.
+            { what: "the menu of a group", until: () => items().length > 2, then: () => {
+                is(items()[0].text, "New folder…", "its first item")
+                check(items().every(item => item.implicitWidth <= item.width), "each of its rows shows all its words")
+                key(Qt.Key_Escape)
+            } },
+            { what: "it closes", until: () => items().length === 0, then: () => shell.chooseAccount(shell.nav.accounts.findIndex(a => a.id === work.id)) },
 
             // The other two places of the command, in the panel of one account.
             { what: "Work alone", until: () => shell.scope === work.id && calm() && actions() !== null, then: () => click(actions()) },

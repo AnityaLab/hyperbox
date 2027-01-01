@@ -667,9 +667,7 @@ Item {
         sourceComponent: Menu {
             id: card
             property var items: []
-            // As wide as its words, in these limits.
-            readonly property real words: Array.from({ length: count }, (_, i) => itemAt(i)?.implicitWidth ?? 0).reduce((a, b) => Math.max(a, b), 0)
-            implicitWidth: Math.min(Theme.px(320), Math.max(Theme.px(cardWidth), words + leftPadding + rightPadding))
+            widest: 320
             // A choice that opens a dialog waits until the focus is back in the tree: the dialog
             // gives the focus back to where it was.
             property var next: null

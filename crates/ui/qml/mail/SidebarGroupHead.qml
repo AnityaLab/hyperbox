@@ -85,6 +85,7 @@ T.AbstractButton {
         active: false
         sourceComponent: Menu {
             id: card
+            widest: 320
             // The dialog of a new folder opens when the focus is back on the head.
             property bool creating: false
             onClosed: {
