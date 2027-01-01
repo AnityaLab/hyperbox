@@ -45,6 +45,10 @@ Item {
     function row(text) { return all(tree(), item => item.line !== undefined && item.turn !== undefined && item.parent.run >= 0).find(item => item.text === text) ?? null }
     function items() { return all(test.T.Overlay.overlay, item => item.triggered !== undefined && item.checkable !== undefined) }
     function item() { return items().find(i => i.text === label) ?? null }
+    function fits() {
+        const card = shell.toast.contentItem, left = card.mapToItem(null, 0, 0).x
+        return left >= 0 && left + card.width <= test.width
+    }
     function toast(text) { return shell.toast.visible && shell.toast.message === text }
     function place(key) { return work?.rows.find(r => r.key === key) ?? null }
     function folder(name) { return work?.rows.find(r => r.label === name) ?? null }
@@ -264,8 +268,16 @@ Item {
                 answer(0, [-1, "refused"])
             } },
             { what: "its toast", until: () => shell.toast.visible, then: () => {
-                check(shell.toast.width <= test.width, "the toast fits")
+                check(fits(), "the toast fits")
                 check(all(shell.toast.contentItem, c => c.text === "Try again").length > 0, "its button: " + shell.toast.message)
+                // The page of the folders is narrower than the list.
+                shell.page = 0
+                reading.start(-1, null)
+                answer(8, ...asked[1].map((_, i) => i ? [5] : [-1, "offline"]))
+            } },
+            { what: "the long toast", until: () => shell.toast.visible && shell.toast.message.endsWith(" is offline."), then: () => {
+                check(fits(), "the long toast fits: " + shell.toast.message)
+                check(shell.toast.contentItem.height > 40, "on two lines")
             } }
         ]
     }
