@@ -152,6 +152,41 @@ async fn only_an_empty_folder_goes_for_good() {
     assert_eq!(world.imap.lock().subscribed, [""; 0]);
 }
 
+/// Most servers keep the place of a folder that is gone while one is inside. It holds no mail, so
+/// there is nothing to count.
+#[tokio::test]
+async fn a_place_without_mail_goes_when_no_folder_is_inside() {
+    let world = world(&["Clients", "Clients/Acme"]).await;
+    world.imap.lock().mailbox("Clients").attributes = vec!["\\Noselect".into()];
+    let source = world.source();
+    reason(source.delete_folder("\u{1}Clients").await);
+    assert_eq!(changes(&world.imap.lock().log), [""; 0]);
+    source.delete_folder("Clients/Acme").await.unwrap();
+    source.delete_folder("\u{1}Clients").await.unwrap();
+    assert_eq!(paths(&world), [""; 0]);
+    let s = world.imap.lock();
+    assert!(!s.log.iter().any(|l| l.contains("EXAMINE \"Clients\"")));
+}
+
+/// A parent without mail moves folder after folder, and the server stops after the first one.
+#[tokio::test]
+async fn half_of_a_delete_is_no_answer() {
+    let world = world(&["Clients", "Clients/Acme", "Clients/Zen"]).await;
+    mail(&world, "Clients/Acme");
+    mail(&world, "Clients/Zen");
+    {
+        let mut s = world.imap.lock();
+        s.fixed_parents = true;
+        s.mailbox("Clients").attributes = vec!["\\Noselect".into()];
+        s.fail_after("RENAME", 2, "NO [UNAVAILABLE] later");
+    }
+    let answer = world.source().trash_folder("\u{1}Clients").await;
+    assert!(matches!(answer, Err(Error::Server { .. })), "{answer:?}");
+    let s = world.imap.lock();
+    let emails: usize = s.mailboxes.iter().map(|m| m.messages.len()).sum();
+    assert_eq!(emails, 2);
+}
+
 /// Each count alone can be wrong: STATUS of a server is old, and mail comes after the EXAMINE.
 #[tokio::test]
 async fn mail_that_one_count_does_not_see_keeps_the_folder() {
