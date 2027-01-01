@@ -59,6 +59,7 @@ mod session;
 mod settings;
 pub mod setup;
 mod smtp;
+mod subscriptions;
 mod sync;
 mod uidset;
 
@@ -95,6 +96,7 @@ use limits::Limits;
 use marks::CopyMarks;
 use rights::KnownRights;
 use session::Session;
+use subscriptions::Subscriptions;
 use sync::ClosedCopies;
 
 /// A kept connection that was quiet this long is checked with NOOP before use.
@@ -153,6 +155,9 @@ pub struct ImapSource {
     copy_marks: Mutex<CopyMarks>,
     /// Locked only by the holder of `connection`.
     rights: Mutex<KnownRights>,
+    /// The last ones that the server told. A refusal later on hides and shows nothing.
+    /// Locked only by the holder of `connection`.
+    subscriptions: Mutex<Option<Subscriptions>>,
     window_days: Option<u32>,
     gmail: bool,
     /// Told when a server of an account without Gmail's ids has them.
@@ -189,6 +194,7 @@ impl ImapSource {
             refresh: RefreshCount::default(),
             closed_copies: Default::default(),
             rights: Default::default(),
+            subscriptions: Default::default(),
             copy_marks: Default::default(),
             window_days: None,
             gmail: false,
@@ -356,10 +362,17 @@ impl ImapSource {
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
         let mut slot = self.connection.lock().await;
         let mut c = self.connection(&mut slot).await?;
-        let mut tree = match c.tree().await {
-            Ok(tree) => tree,
+        let (mut tree, subscribed) = match c.tree_with_subscriptions().await {
+            Ok(answers) => answers,
             Err(e) => return Self::settle(&mut slot, c, Err(e)),
         };
+        let mut subscriptions = self.subscriptions.lock().await;
+        if subscribed.is_some() {
+            *subscriptions = subscribed;
+        }
+        if let Some(subscriptions) = &*subscriptions {
+            subscriptions.apply(&mut tree.mailboxes);
+        }
         let mut known = self.rights.lock().await;
         let now = self.clock.now();
         let due = if !c.gmail() && c.tells_rights() {
@@ -825,6 +838,15 @@ impl MailSource for ImapSource {
             let mut c = self.connection_in(&mut slot, Lane::Bulk).await?;
             let mut copies = self.copy_marks.lock().await;
             let result = listing::ids(&mut c, &mut copies, folder, unread_only).await;
+            Self::settle(&mut slot, c, result)
+        })
+    }
+
+    fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut slot = self.connection.lock().await;
+            let mut c = self.connection(&mut slot).await?;
+            let result = subscriptions::set_hidden(&mut c, folder, hidden).await;
             Self::settle(&mut slot, c, result)
         })
     }

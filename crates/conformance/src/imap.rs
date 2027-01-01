@@ -152,6 +152,8 @@ pub struct Server {
     /// `(path, letters)`: the answer to MYRIGHTS (RFC 4314) for this path, without its first
     /// words. One that starts with `NO` or `BAD` is a refusal. The others have every right.
     pub rights: Vec<(String, String)>,
+    /// The paths that the user subscribed to. One can name a mailbox that is gone.
+    pub subscribed: Vec<String>,
 }
 
 fn quoted(text: &str) -> String {
@@ -174,6 +176,13 @@ impl Server {
             messages: Vec::new(),
             vanished: Vec::new(),
         });
+    }
+
+    fn delimiter_of(&self, path: &str) -> String {
+        let mut set = self.delimiters.iter();
+        set.find(|(start, _)| path.starts_with(start.as_str()))
+            .map_or(Some('/'), |(_, delimiter)| *delimiter)
+            .map_or("NIL".into(), |d| quoted(&d.to_string()))
     }
 
     fn rights_of(&self, path: &str) -> String {
@@ -367,6 +376,7 @@ impl FakeImap {
             read_only: Vec::new(),
             delimiters: Vec::new(),
             rights: Vec::new(),
+            subscribed: Vec::new(),
             stale_status: Vec::new(),
             alpn: Vec::new(),
         }));
@@ -775,6 +785,38 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
             }
             out += &ok("enabled");
         }
+        "LSUB" => {
+            for path in &server.subscribed {
+                let delimiter = server.delimiter_of(path);
+                out += &format!("* LSUB () {delimiter} {}\r\n", quoted(path));
+            }
+            out += &ok("listed");
+        }
+        "LIST" if matches!(rest.first(), Some(Tok::List(_))) => {
+            if !server.capabilities.iter().any(|c| c == "LIST-EXTENDED") {
+                return (format!("{tag} BAD no such option\r\n"), Next::Continue);
+            }
+            for path in &server.subscribed {
+                let exists = server.mailboxes.iter().any(|m| m.path == *path);
+                let gone = if exists { "" } else { " \\NonExistent" };
+                let delimiter = server.delimiter_of(path);
+                let name = quoted(path);
+                out += &format!("* LIST (\\Subscribed{gone}) {delimiter} {name}\r\n");
+            }
+            out += &ok("listed");
+        }
+        "SUBSCRIBE" => {
+            let path = rest[0].text();
+            if !server.subscribed.contains(&path) {
+                server.subscribed.push(path);
+            }
+            out += &ok("subscribed");
+        }
+        "UNSUBSCRIBE" => {
+            let path = rest[0].text();
+            server.subscribed.retain(|p| *p != path);
+            out += &ok("unsubscribed");
+        }
         "LIST" => {
             for m in &server.mailboxes {
                 let name = if server.list_literals {
@@ -782,12 +824,7 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
                 } else {
                     quoted(&m.path)
                 };
-                let delimiter = server
-                    .delimiters
-                    .iter()
-                    .find(|(start, _)| m.path.starts_with(start.as_str()))
-                    .map_or(Some('/'), |(_, delimiter)| *delimiter)
-                    .map_or("NIL".into(), |d| quoted(&d.to_string()));
+                let delimiter = server.delimiter_of(&m.path);
                 let attributes = m.attributes.join(" ");
                 out += &format!("* LIST ({attributes}) {delimiter} {name}\r\n");
                 if rest.len() > 2 {

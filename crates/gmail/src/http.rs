@@ -208,6 +208,15 @@ impl Api {
         self.post_request(lane, path, req).await
     }
 
+    /// `PATCH users/me/<path>` with a JSON body; the answer is not read.
+    pub async fn patch_unread(&self, path: &[&str], body: &impl Serialize) -> Result<()> {
+        let cost = Cost::new(quota::cost(&Method::PATCH, path, &[]), Lane::Now);
+        let req = self.request(Method::PATCH, path).json(body);
+        self.send(req, cost, RequestKind::Normal, false, None)
+            .await
+            .map(drop)
+    }
+
     async fn post_request(&self, lane: Lane, path: &[&str], req: RequestBuilder) -> Result<()> {
         let cost = Cost::new(quota::cost(&Method::POST, path, &[]), lane);
         self.send(req, cost, RequestKind::Normal, false, None)

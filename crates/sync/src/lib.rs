@@ -45,6 +45,7 @@ pub use drafts::{DiscardedEditor, DraftLocation, EditorDraft};
 mod edits;
 mod files;
 mod finished;
+mod hidden_changes;
 mod invitations;
 pub use files::{FileOptions, QUIET, private_dir, safe_name};
 pub use invitations::{Invitation, Outcome as InvitationOutcome};
@@ -336,6 +337,14 @@ pub enum Event {
         account: AccountId,
         error: Error,
     },
+    /// The server refused for good to hide the Folder with this `name` (or to show it, `hidden: false`):
+    /// it is back as before. One event for one [`Engine::set_hidden`].
+    FolderRefused {
+        account: AccountId,
+        folder: FolderId,
+        name: String,
+        hidden: bool,
+    },
     /// A service of the Account is blocked (contract v14d): it waits for
     /// [`Engine::retry_service`]. The other services go on. `help` is the provider's page for
     /// the fix. Sent again when a retry is blocked again.
@@ -572,6 +581,15 @@ impl Engine {
             closed.unwrap_or_else(PoisonError::into_inner).clone()
         });
         closed.collect()
+    }
+
+    /// Whether [`Engine::set_hidden`] can do something for this Account. Yes also before its
+    /// source answered for the first time: the change waits for it.
+    pub fn hides_folders(&self, account: AccountId) -> bool {
+        self.loops().running.get(&account).is_some_and(|r| {
+            let known = r.worker.capabilities.borrow();
+            known.as_ref().is_none_or(|c| c.hide_folder)
+        })
     }
 
     /// Saves a new Account in the store (`account.id` is ignored) and returns its id. Start
@@ -1801,6 +1819,25 @@ impl Engine {
             r.worker.signals.wake.notify_one();
         }
         Ok(())
+    }
+
+    /// Hides Folders of an Account from the folder list, or shows them again: at once in the
+    /// store, then on the server. Gives the Folders that changed, for an undo.
+    pub async fn set_hidden(
+        &self,
+        account: AccountId,
+        folders: Vec<FolderId>,
+        hidden: bool,
+    ) -> Result<Vec<FolderId>> {
+        let changed = self
+            .inner
+            .db
+            .call(move |s| hidden_changes::hide(s, account, &folders, hidden))
+            .await?;
+        if !changed.is_empty() {
+            self.changed(account);
+        }
+        Ok(changed)
     }
 
     /// A local change: the lists reload, and the Account's loop sends it.

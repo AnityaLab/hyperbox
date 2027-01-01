@@ -63,6 +63,8 @@ pub struct Mailbox {
     pub messages: BTreeMap<String, BTreeSet<String>>,
     /// The person's own labels.
     pub labels: BTreeSet<String>,
+    /// The fields of a label that `labels.patch` set.
+    pub label_settings: HashMap<String, serde_json::Map<String, Value>>,
     pub unknown_ids: UnknownIds,
     pub batch_trash: BatchTrash,
     /// By the number of the change, the first one is 0.
@@ -84,7 +86,7 @@ pub struct Mailbox {
     pub units: u64,
     /// The Messages in each `batchModify`.
     pub batches: Vec<usize>,
-    /// Every POST and DELETE.
+    /// Every POST, PATCH and DELETE.
     changes: usize,
     history: Vec<Value>,
 }
@@ -218,11 +220,17 @@ impl Mailbox {
                 let system = SYSTEM
                     .iter()
                     .map(|id| json!({"id": id, "name": id, "type": "system"}));
-                let own =
-                    (self.labels.iter()).map(|id| json!({"id": id, "name": id, "type": "user"}));
+                let own = self.labels.iter().map(|id| {
+                    let mut label = json!({"id": id, "name": id, "type": "user"});
+                    for (key, value) in self.label_settings.get(id).into_iter().flatten() {
+                        label[key] = value.clone();
+                    }
+                    label
+                });
                 let labels: Vec<Value> = system.chain(own).collect();
                 (1, (200, json!({ "labels": labels })))
             }
+            ("PATCH", ["labels", id]) => (5, self.patch_label(id, &request.body)),
             ("GET", ["history"]) => (2, (200, self.history_page(request))),
             ("GET", ["messages"]) => (5, self.list(request)),
             ("GET", ["messages", id]) => {
@@ -271,6 +279,18 @@ impl Mailbox {
         };
         self.units += units;
         answer
+    }
+
+    fn patch_label(&mut self, id: &str, fields: &Value) -> (u16, Value) {
+        if SYSTEM.contains(&id) {
+            return invalid("Invalid label");
+        }
+        if !self.labels.contains(id) {
+            return (404, json!({}));
+        }
+        let settings = self.label_settings.entry(id.into()).or_default();
+        settings.extend(fields.as_object().cloned().unwrap_or_default());
+        (200, json!({"id": id}))
     }
 
     fn history_page(&self, request: &Request) -> Value {

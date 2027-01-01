@@ -32,10 +32,14 @@ T.AbstractButton {
     property bool hushed: false
     // The tree around it has the keys that open and close.
     property bool inTree: false
+    // Mail: the hidden folders of the account, and whether they show.
+    property int hiddenFolders: 0
+    property bool hiddenOpen: false
     readonly property bool menuOpen: menu.item?.visible ?? false
 
     // A click or Enter or Space: the group opens or closes; with Alt, every group (`all`).
     signal switched(bool open, bool all)
+    signal hiddenSwitched(bool open)
 
     // The last toggle came from a key: an open then scrolls the panel.
     property bool keyboard: false
@@ -77,6 +81,16 @@ T.AbstractButton {
         active: false
         sourceComponent: Menu {
             onClosed: head.forceActiveFocus()
+            MenuItem {
+                visible: head.hiddenFolders > 0
+                height: visible ? implicitHeight : 0
+                text: qsTr("Show hidden folders")
+                icon.name: "eye"
+                checkable: true
+                checked: head.hiddenOpen
+                onTriggered: head.hiddenSwitched(!head.hiddenOpen)
+            }
+            MenuSeparator { visible: head.hiddenFolders > 0; height: visible ? implicitHeight : 0 }
             MenuItem { text: qsTr("Open all groups"); icon.name: "chevron-down"; onTriggered: head.switched(true, true) }
             MenuItem { text: qsTr("Close all groups"); icon.name: "chevron-right"; onTriggered: head.switched(false, true) }
         }

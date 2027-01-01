@@ -77,6 +77,11 @@ impl Hosts {
         })
     }
 
+    /// The server is one of a provider that the app knows, and not one that a person set up.
+    pub(crate) fn of_known_provider(&self) -> bool {
+        matches!(self.0, Allowed::Pinned(_))
+    }
+
     /// `url` is HTTPS on one of the hosts and its port, without a user name. A template's
     /// variable never names the host (`https://{accountId}.example.com/`).
     pub(crate) fn allows(&self, url: &Url) -> bool {
