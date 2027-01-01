@@ -163,6 +163,8 @@ impl Worker {
         let _turn = self.rename_turn.lock().await;
         // Two halves in one tree would be hard to finish.
         self.finish_rename().await?;
+        // The server compares the name with the folders beside it, so it needs the new place.
+        self.finish_folder_moves().await?;
 
         let wanted = name.clone();
         let remote_id = self
