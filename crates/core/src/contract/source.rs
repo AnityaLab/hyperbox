@@ -609,6 +609,32 @@ pub trait MailSource: Send + Sync {
         })
     }
 
+    /// Puts `folder` with everything inside it into `parent`, or on the top level when `parent` is
+    /// `None` (contract v31). Both are a `RemoteFolder::remote_id`. `rights.rename` of the Folder
+    /// and `rights.add_folder` of the new parent say where it is possible.
+    ///
+    /// The answer is the Folder as the server has it now. Its `remote_id` can be another one: the
+    /// caller then treats the old one as gone. A Folder that is in `parent` already is no error and
+    /// needs no change, so a caller that does not know the end of an earlier call calls again.
+    ///
+    /// A Folder that the server does not have is
+    /// [`Error::NotFound`](super::Error::NotFound). Every other reason is `Rejected`: the new
+    /// parent is gone, is inside the Folder, or has a Folder with this name (the case does not
+    /// count). When the answer of the server is lost, the source looks at the Folder before it
+    /// gives the error. The default is `Rejected`.
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        let _ = (folder, parent);
+        Box::pin(async {
+            Err(super::Error::Rejected(
+                "This account cannot move a folder.".into(),
+            ))
+        })
+    }
+
     /// Does `action` on the server and says what became of the Message's `remote_id`:
     /// [`Applied::Renamed`] when it changed (an IMAP move: UIDPLUS COPYUID gives the new UID),
     /// [`Applied::Unchanged`] when it did not (a flag change, any action on a source whose ids

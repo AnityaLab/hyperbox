@@ -781,6 +781,7 @@ impl Worker {
         let mut remote = self.source.folders().await?;
         let (now, new) = (tokio::time::Instant::now(), self.new_folders.clone());
         let renames = self.renames.clone();
+        let moves = self.done_moves.clone();
         let (saved, changed) = self
             .db
             .call(move |s| {
@@ -788,6 +789,7 @@ impl Worker {
                 renames.apply(now, &mut remote);
                 let before = s.store.folders(account)?;
                 crate::renames::keep_places(s, account, &before, &mut remote)?;
+                crate::folder_moves::keep_places(s, account, &moves, now, &mut remote)?;
                 departed::note(s, account, &before, &remote)?;
                 s.queue.keep_hidden_changes(account, &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;

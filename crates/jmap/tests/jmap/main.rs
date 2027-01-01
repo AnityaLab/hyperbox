@@ -21,6 +21,7 @@ mod folder_page;
 mod hidden;
 mod listing;
 mod many;
+mod move_folder;
 mod push;
 mod rename;
 mod submit;

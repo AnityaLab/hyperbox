@@ -71,6 +71,8 @@ pub struct Recorded {
     pub made: Vec<RemoteFolder>,
     /// The Folders with a new name.
     pub renamed: HashMap<String, String>,
+    /// The Folders in another place, and that place: a Folder, or the top.
+    pub moved: HashMap<String, Option<String>>,
     /// The Messages deleted for good.
     pub gone: HashSet<String>,
 }
@@ -443,6 +445,7 @@ impl MailSource for DemoSource {
             .map(|f| RemoteFolder {
                 hidden: record.hidden.contains(&f.remote_id),
                 name: record.renamed.get(&f.remote_id).cloned().unwrap_or(f.name),
+                parent: record.moved.get(&f.remote_id).cloned().unwrap_or(f.parent),
                 ..f
             });
         Box::pin(std::future::ready(Ok(folders.collect())))
@@ -475,6 +478,25 @@ impl MailSource for DemoSource {
         };
         let list = move || self.folders();
         Box::pin(new_folder::create_once(parent, list, is_it, make))
+    }
+
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        let send = move || async move {
+            let moved = &mut self.record().moved;
+            moved.insert(folder.to_owned(), parent.map(str::to_owned));
+            // The id stays.
+            Ok(folder.to_owned())
+        };
+        Box::pin(new_folder::move_once(
+            folder,
+            parent,
+            || self.folders(),
+            send,
+        ))
     }
 
     fn rename_folder<'a>(

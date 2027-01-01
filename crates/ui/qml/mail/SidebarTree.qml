@@ -75,7 +75,7 @@ Item {
         function onOutboxChanged() { tree.renew() }
         function onAskedChanged() {
             tree.asked = tree.sidebar.asked
-            if (tree.asked?.made || tree.asked?.named) tree.renew()
+            if (tree.asked?.made || tree.asked?.named || tree.asked?.moved) tree.renew()
         }
         function onRenamingChanged() { tree.openField() }
     }
@@ -98,7 +98,7 @@ Item {
     property bool own: false
     // The line whose arrow moves by a key: the scroll goes with it.
     property string opener
-    // The person hides, shows, creates or renames a folder (`Sidebar.asked`), until the rows have it. `landed` is the
+    // The person hides, shows, creates, renames or moves a folder (`Sidebar.asked`), until the rows have it. `landed` is the
     // same one while the lines change for it, and `goal` the line that comes on screen then.
     property var asked: null
     property var landed: null
@@ -109,7 +109,7 @@ Item {
         stale = false
         const calm = takeRows()
         // The rows can have a new folder before the answer to the person does.
-        if ((asked?.made || asked?.named && !menuOpen) && rows.node(rows.accounts.find(a => a.id === asked.account), asked.key)) {
+        if ((asked?.made || (asked?.named || asked?.moved) && !menuOpen) && rows.node(rows.accounts.find(a => a.id === asked.account), asked.key)) {
             landed = asked
             asked = null
         }
@@ -250,7 +250,7 @@ Item {
             if (!before) calm = false
             if (!before || seen === fresh && !held[account.id]) return account
             if (sameFolders(before.rows ?? [], fresh)) return account
-            const own = asked?.account === account.id && !(asked.named && menuOpen)
+            const own = asked?.account === account.id && !((asked.named || asked.moved) && menuOpen)
             if (own) {
                 landed = asked
                 asked = null
@@ -317,6 +317,7 @@ Item {
             if (!same(slot.was, cell.was)) slot.was = cell.was
             if (!same(slot.line, cell.line)) slot.line = cell.line
             slot.run = cell.run
+            slot.over = cell.over === true
             put(slot, cell)
             if (again) slot.still = false
         }
@@ -479,7 +480,26 @@ Item {
             a = b = lines.length
             y0 = y1 = end - below
         }
+        // A folder that the person moved goes over the others to its new place, with what is inside it.
+        const carried = new Map()
+        if (landed?.moved && old.order.has(goal)) {
+            const first = order.get(goal)
+            for (let i = first; i === first || lines[i]?.level > lines[first].level; i++)
+                if (old.order.has(lines[i].id)) carried.set(lines[i].id, {})
+        }
         while (a < old.lines.length || b < lines.length) {
+            if (carried.has(old.lines[a]?.id)) {
+                const was = old.lines[a++]
+                Object.assign(carried.get(was.id), { was, y0 })
+                y0 += was.size
+                continue
+            }
+            if (carried.has(lines[b]?.id)) {
+                const line = lines[b++]
+                Object.assign(carried.get(line.id), { line, y1 })
+                y1 += line.size
+                continue
+            }
             let parts = []
             // Most lines have the same line in the other list: no search for them.
             if (old.lines[a]?.id !== lines[b]?.id) {
@@ -488,6 +508,7 @@ Item {
                 while (b < lines.length && !old.order.has(lines[b].id)) into.push(lines[b++])
                 parts = (out.length ? [block(out, -1)] : []).concat(into.length ? [block(into, 1)] : [])
                 if (a >= old.lines.length && b >= lines.length) break
+                if (carried.has(old.lines[a]?.id) || carried.has(lines[b]?.id)) continue
                 if (old.lines[a]?.id !== lines[b]?.id) return false
             }
             const was = old.lines[a++], line = lines[b++]
@@ -497,8 +518,10 @@ Item {
             y0 += was.size
             y1 += line.size
         }
+        for (const [id, { line, was, y0, y1 }] of carried)
+            if (near(line, y0, y1)) cells.push({ id, line, was: same(was, line) ? null : was, run: 0, y0, y1, y: 0, height: line.size, shift: 0, over: true })
         moving = {
-            before: old.lines, from, need, start: y0 + below, end: y1 + below, opens: come >= gone, gone,
+            carries: carried.size > 0, before: old.lines, from, need, start: y0 + below, end: y1 + below, opens: come >= gone, gone,
             cells: cells.filter(({ line, run, part, off }) => !part || near(line,
                 part.y0 + (part.low && run > 0 ? off - part.size : off), part.y1 + (part.low && run < 0 ? off - part.size : off)))
         }
@@ -513,7 +536,7 @@ Item {
         step()
         show(moving.cells)
         // Without motion the rows that go fade first, in their old places.
-        glide.duration = (opens ? Theme.duration.slow : Theme.duration.base) * Theme.motionScale * (1 - at)
+        glide.duration = (moving.carries ? Theme.duration.settle : opens ? Theme.duration.slow : Theme.duration.base) * Theme.motionScale * (1 - at)
         fade.duration = Theme.fade(opens ? Theme.duration.base : Theme.duration.exit) * (1 - shown)
         fade.easing.bezierCurve = opens ? Theme.easing.enter : Theme.easing.exit
         if (reduced && moving.gone === 0) p = 1
@@ -745,6 +768,7 @@ Item {
             const run = () => folderCommand(line.account, line.row, command)
             if (command.id === "read") return { kind: "item", label, icon, marks: true, reason: sidebar.readOff(line.account, line.row), run }
             if (command.id === "create") return createItem(line.account, label, run)
+            if (command.id === "move") return { kind: "item", label, icon, later: true, run }
             if (command.id === "empty") return { kind: "item", label, icon, danger: true, reason: workOf(line)?.off ?? "", later: true, run }
             return command.id === "rename"
                 ? { kind: "item", label, icon, kbd: Keymap.hint("folders.rename"), reason: renameOff(line.account), later: true, run }
@@ -1038,6 +1062,9 @@ Item {
         property int run: 0
         // The part of the line above its cut edge, as a place less than 0.
         property real shift: 0
+        // It goes over the other lines, on the ground of the panel.
+        property bool over: false
+        z: over ? 1 : 0
         // The slot is on its way to another line: nothing fades.
         property bool still: false
         property Item face: null
@@ -1059,6 +1086,11 @@ Item {
             id: slot
             kind: "row"
             face: row
+            Rectangle {
+                visible: slot.over
+                anchors.fill: parent
+                color: tree.sidebar.island ? Theme.island : Theme.navGround
+            }
             Rectangle {
                 visible: tree.glow > 0 && slot.lineId === tree.flashed
                 anchors.fill: row

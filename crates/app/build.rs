@@ -101,6 +101,8 @@ fn main() {
                     "qml/EmptyFolderBar.qml",
                     "qml/FolderReading.qml",
                     "qml/FolderRenaming.qml",
+                    "qml/FolderMoving.qml",
+                    "qml/FolderPlaces.qml",
                     "qml/NewFolderDialog.qml",
                     "qml/NewFolderPlace.qml",
                     "qml/SlowAnswer.qml",

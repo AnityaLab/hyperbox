@@ -129,6 +129,19 @@ pub(crate) async fn rename(api: &Api, id: &str, name: &str) -> Result<RemoteFold
     .await
 }
 
+/// The mailboxes inside keep their parent, so one change is all.
+pub(crate) async fn put_into(api: &Api, id: &str, parent: Option<&str>) -> Result<RemoteFolder> {
+    let list = || folders(api, Lane::Now);
+    new_folder::move_once(id, parent, list, || async move {
+        let answer = update(api, &[id], &json!({ "parentId": parent }))
+            .await?
+            .remove(0);
+        answer.map_err(new_folder::refused_place)?;
+        Ok(id.to_owned())
+    })
+    .await
+}
+
 /// Hides one folder, or shows it. Each other one stays as it is for the user.
 pub(crate) async fn set_hidden(api: &Api, id: &str, hidden: bool) -> Result<()> {
     let listed = listed(api, Lane::Now).await?;

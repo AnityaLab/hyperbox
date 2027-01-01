@@ -1079,6 +1079,14 @@ AppFrame {
         sidebarState: sidebarState
         creation: folderCreation
     }
+    readonly property alias folderMoving: folderMoving
+    FolderMoving {
+        id: folderMoving
+        shell: root
+        sidebarState: sidebarState
+        creation: folderCreation
+        toasts: folderToasts
+    }
     // The panel with the folders that is on screen now, or null.
     readonly property Item folderPanel: overlay.visible ? sidebarOver.item
         : docked && sidebarExpanded || compact && page === 0 ? sidebar : null
@@ -1360,6 +1368,7 @@ AppFrame {
                 const tip = sidebarState.offline(scope) ? sidebarState.renameOfflineText : ""
                 return { label: qsTr("Rename %1").arg(row.label), icon, command, kbd: Keymap.hint("folders.rename"), off: tip !== "", tip, run }
             }
+            if (command.id === "move") return { label: qsTr("Move %1…").arg(row.label), icon, command, run }
             if (command.id !== "create") return { label, icon, command, kbd: Keymap.hint("folders.hide"), run }
             const tip = sidebarState.offline(scope) ? sidebarState.offlineText : ""
             return { label: qsTr("New folder inside %1…").arg(row.label), icon, command, off: tip !== "", tip, run }
@@ -1393,6 +1402,7 @@ AppFrame {
         if (command.id === "empty") return folderEmptying.open(account, row, via)
         if (command.id === "create") return folderCreation.open(account, row)
         if (command.id === "rename") return folderRenaming.start(account, row)
+        if (command.id === "move") return folderMoving.choose(account, row)
         const hidden = command.id === "hide"
         hideFolders(account, row, command.folders, hidden)
         folderToasts.hidden(account, row, command.folders, hidden)

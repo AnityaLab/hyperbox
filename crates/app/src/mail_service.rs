@@ -87,6 +87,27 @@ pub mod qobject {
             kind: QString,
             reason: QString,
         );
+        /// Puts a Folder into `parent` or at the top (-1). The list has the change before the server
+        /// knows it. The answer is `folderMoved` with the same `ask`.
+        #[qinvokable]
+        #[cxx_name = "moveFolder"]
+        fn move_folder(self: &MailService, ask: i32, account: f64, folder: f64, parent: f64);
+        /// The move is in the list, with the old `parent` for the undo (-1: the top), or `kind`
+        /// and `reason` say why nothing changed, as in `folderCreated`.
+        #[qsignal]
+        #[cxx_name = "folderMoved"]
+        fn folder_moved(
+            self: Pin<&mut MailService>,
+            ask: i32,
+            parent: f64,
+            kind: QString,
+            reason: QString,
+        );
+        /// The Folder is in its old place again: JSON `{ account, folder, name, parent, provider }`,
+        /// where `parent` is the place that the provider did not take, or -1.
+        #[qsignal]
+        #[cxx_name = "folderMoveRefused"]
+        fn folder_move_refused(self: Pin<&mut MailService>, folder: QString);
         /// Gives a Folder another name on the server. The answer is `folderRenamed` with the same
         /// `ask`.
         #[qinvokable]
@@ -750,6 +771,23 @@ impl cxx_qt::Initialize for qobject::MailService {
                             service.folder_refused(QString::from(text.as_str()))
                         })
                     }
+                    Some(Event::FolderMoveRefused {
+                        account,
+                        folder,
+                        name,
+                        parent,
+                    }) => {
+                        let provider = s.account(account);
+                        let provider = provider.as_ref().map_or("", menu_actions::provider);
+                        let text = json!({
+                            "account": account, "folder": folder, "name": name,
+                            "parent": parent.map_or(-1, |p| p.0), "provider": provider,
+                        })
+                        .to_string();
+                        qt.queue(move |service| {
+                            service.folder_move_refused(QString::from(text.as_str()))
+                        })
+                    }
                     // Refresh on changes to either the configured accounts or their sync states.
                     // A sent Message can have switched its Account to Graph (no event says so).
                     Some(
@@ -1006,6 +1044,25 @@ impl qobject::MailService {
             let made = service().engine.create_folder(account, parent, &name).await;
             let (folder, kind, reason) = folder_answer(made);
             let _ = qt.queue(move |service| service.folder_created(ask, folder, kind, reason));
+        });
+    }
+
+    fn move_folder(&self, ask: i32, account: f64, folder: f64, parent: f64) {
+        let (account, folder) = (AccountId(account as i64), FolderId(folder as i64));
+        let parent = (parent >= 0.0).then_some(FolderId(parent as i64));
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let moved = service().engine.move_folder(account, folder, parent).await;
+            let (old, kind, reason) = match moved {
+                Ok(old) => (old.map_or(-1.0, |p| p.0 as f64), "", String::new()),
+                Err(e) => {
+                    log::info!("a folder was not moved: {e}");
+                    let (kind, reason) = not_done(e);
+                    (-1.0, kind, reason)
+                }
+            };
+            let (kind, reason) = (QString::from(kind), QString::from(&reason));
+            let _ = qt.queue(move |service| service.folder_moved(ask, old, kind, reason));
         });
     }
 
