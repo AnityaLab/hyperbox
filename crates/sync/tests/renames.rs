@@ -115,10 +115,11 @@ async fn a_list_from_before_the_rename_keeps_the_name() {
         assert_eq!(work(&t).await.name, *last);
     }
     // Another device gives it the first name again.
-    let of_work = |f: &&mut RemoteFolder| f.remote_id == "Work";
-    let mut script = t.fake.script();
-    script.folders.iter_mut().find(of_work).unwrap().name = "Work".into();
-    drop(script);
+    for folder in &mut t.fake.script().folders {
+        if folder.remote_id == "Work" {
+            folder.name = "Work".into();
+        }
+    }
     sync_now(&t).await;
     assert_eq!(work(&t).await.name, "Work");
 }
