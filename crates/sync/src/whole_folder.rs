@@ -437,7 +437,7 @@ impl Worker {
     /// The lock for a read that the person waits for: a background read of the Account yields.
     pub(crate) async fn foreground_gate(&self) -> OwnedMutexGuard<()> {
         // Join the fair lock queue before asking the background read to yield.
-        let acquire = self.signals.page_gate.clone().lock_owned();
+        let acquire = self.signals.reads.clone().lock_owned();
         tokio::pin!(acquire);
         tokio::select! {
             biased;
@@ -471,7 +471,8 @@ impl Worker {
     ) -> Result<(FolderChanged, Vec<ThreadId>)> {
         let account = self.account;
         // Until the jobs are in the queue: no page and no job comes between the list and them.
-        let _guard = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await;
+        let _changes = self.changes_too().await;
         let rules = self
             .db
             .read(move |s| Rules::new(Mailbox::of(s, account)?, folder, unread_only, change))
@@ -517,7 +518,9 @@ impl Worker {
     /// [`crate::Engine::count_deletable`].
     pub(crate) async fn count_deletable(&self, folder: FolderId) -> Result<usize> {
         let account = self.account;
-        let _guard = self.foreground_gate().await;
+        // A delete that ends between the list and the store is in neither, and would count.
+        let _reads = self.foreground_gate().await;
+        let _changes = self.changes_too().await;
         let all = FolderChange::DeleteForever;
         let rules = self
             .db
@@ -533,7 +536,8 @@ impl Worker {
     /// [`crate::Engine::undo_folder_change`].
     pub(crate) async fn undo_folder_change(&self, id: FolderChangeId) -> Result<usize> {
         let account = self.account;
-        let _guard = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await;
+        let _changes = self.changes_too().await;
         let (undo, items) = self.db.call(move |s| s.queue.folder_change(id)).await?;
         let mailbox = Arc::new(self.db.read(move |s| Mailbox::of(s, account)).await?);
         let mut plan = Vec::new();

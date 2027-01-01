@@ -324,9 +324,23 @@ impl GraphMail {
             }
         }
         for id in removed {
-            let given = state.given.left(&id, &folder.id);
-            changes.push(self.removal(&id, given).await?);
+            let given = state.given.left(&id, &state.folders[i].id);
+            // Only the delta of that folder says what happens next, and a folder that gave the
+            // message since then knows better.
+            let moved = self.own_moves.take(&id).filter(|to| {
+                **to != *state.folders[i].id
+                    && given.as_ref().is_none_or(|given| **given == **to)
+                    && state.folders.iter().any(|f| *f.id == **to)
+            });
+            changes.push(match moved {
+                Some(to) => Change::Folders {
+                    remote_id: id,
+                    folders: vec![to.to_string()],
+                },
+                None => self.removal(&id, given).await?,
+            });
         }
+        let folder = &mut state.folders[i];
         match link {
             Link::Next(next) => folder.link = Some(next.to_string()),
             Link::Delta(delta) => {

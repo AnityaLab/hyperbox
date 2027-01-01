@@ -99,6 +99,31 @@ async fn the_server_says_how_many_emails_go() {
     }
 }
 
+/// The server needs a moment for its list, and deletes some of the emails on it meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_count_beside_a_delete_counts_no_email_of_it() {
+    for kind in [Kind::Imap, Kind::Gmail, Kind::Outlook, Kind::Fastmail] {
+        let world = trash(kind, 2500).await;
+        let folder = world.folder(kind.trash()).await;
+        world
+            .change(kind.trash(), FolderChange::DeleteForever)
+            .await;
+        {
+            let mut script = world.fake.script();
+            script.apply_delay = Some(Duration::from_millis(200));
+            script.list_delay = Some(Duration::from_millis(500));
+        }
+        let mut during = 0;
+        while left(&world) > 1 {
+            let counted = world.engine.count_deletable(world.account, folder).await;
+            assert_eq!(counted, Ok(0), "{kind:?}");
+            during += 1;
+        }
+        assert!(during > 1, "{kind:?}");
+        world.settle().await;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Cut {
     Kill,

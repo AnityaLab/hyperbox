@@ -17,6 +17,8 @@ use hyperbox_core::groups::{one_by_one, split};
 use hyperbox_core::new_folder;
 use tokio::time::Instant;
 
+use crate::lanes::History;
+
 /// How the server names a Message after a move or trash. With `Copyuid` and `Unknown` the ids
 /// are mailbox UIDs: a move or trash of a gone id is `Applied::Unknown`, as `hyperbox-imap`
 /// answers it.
@@ -43,7 +45,7 @@ pub struct Remote {
 }
 
 impl Remote {
-    fn as_new(&self, id: &str) -> Change {
+    pub(crate) fn as_new(&self, id: &str) -> Change {
         Change::New(RemoteMessage {
             remote_id: id.to_owned(),
             provider_thread: self.thread.clone(),
@@ -75,8 +77,11 @@ pub struct Script {
     /// A Message in the trash keeps its labels, except the Inbox, as on Gmail. A label does not
     /// list what is in the trash or Spam.
     pub trash_keeps_labels: bool,
-    /// `connect` says the server can only diff (`DeltaKind::FullDiff`); else it has a history.
+    /// `connect` says the server can only diff (`DeltaKind::FullDiff`).
     pub full_diff: bool,
+    /// `connect` says that it is an IMAP server (`DeltaKind::Qresync`): `engine::setup` sets it for
+    /// an IMAP Account. Else it has a history.
+    pub imap: bool,
     /// Moves that gave a Message a new id: (old, new).
     pub renames: Vec<(String, String)>,
     next_uid: u32,
@@ -130,6 +135,9 @@ pub struct Script {
     /// The next `sync` answers with its moves and the Messages for which this is true, as the
     /// server has them when it answers.
     pub sync_now: Option<fn(&Remote) -> bool>,
+    /// Else a sync answers with what happened at the server since its cursor, and a recheck with
+    /// the Messages as they are.
+    pub history: Option<History>,
     /// While set, every call fails with this error (offline, sign-in expired).
     pub down: Option<Error>,
     /// `sync` waits this long before it answers (a slow server).
@@ -244,6 +252,7 @@ impl Fake {
     /// Changes on the server, without a sync answer.
     pub fn seed(&self, changes: &[Change]) {
         let mut s = self.script();
+        s.note_history();
         for change in changes {
             match change {
                 Change::New(m) => {
@@ -432,8 +441,15 @@ impl Script {
             .collect()
     }
 
+    fn note_history(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.note(&self.server);
+        }
+    }
+
     /// Does the action on the server Message, as an IMAP or Gmail server would.
     pub fn act(&mut self, action: &Action) -> Result<Applied> {
+        self.note_history();
         let id = match action {
             Action::SetFlags { remote_id, .. }
             | Action::Move { remote_id, .. }
@@ -543,6 +559,8 @@ impl MailSource for Fake {
             object_ids: matches!(s.ids, Ids::Stable | Ids::Silent),
             delta: if s.full_diff {
                 DeltaKind::FullDiff
+            } else if s.imap {
+                DeltaKind::Qresync
             } else {
                 DeltaKind::History
             },
@@ -745,6 +763,22 @@ impl MailSource for Fake {
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
+            let way = {
+                let mut s = self.script();
+                let history = s.history.as_mut().map(|h| (h.way(), h.way()));
+                history.filter(|_| s.sync_now.is_none())
+            };
+            if let Some((there, back)) = way {
+                tokio::time::sleep(there).await;
+                let answer = {
+                    let mut s = self.call("sync")?;
+                    let s = &mut *s;
+                    let history = s.history.as_mut().expect("a history");
+                    history.answer(&s.server, since)
+                };
+                tokio::time::sleep(back).await;
+                return answer;
+            }
             let mut s = self.call("sync")?;
             s.sync_cursors.push(since.cloned());
             if let Some(i) = s.by_cursor.iter().position(|(c, _)| Some(c) == since) {
@@ -878,11 +912,27 @@ impl MailSource for Fake {
 
     fn recheck_members<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<Vec<Change>>> {
         Box::pin(async move {
-            let delay = {
+            let (delay, way) = {
                 let mut s = self.script();
                 s.rechecks.push(ids.to_vec());
-                s.recheck_delay
+                let way = s.history.as_mut().map(|h| (h.way(), h.way()));
+                (s.recheck_delay, way)
             };
+            if let Some((there, back)) = way {
+                tokio::time::sleep(there).await;
+                let now = |s: &Script| {
+                    let now = |id: &String| match s.server.get(id) {
+                        Some(m) => m.as_new(id),
+                        None => Change::Deleted {
+                            remote_id: id.clone(),
+                        },
+                    };
+                    ids.iter().map(now).collect()
+                };
+                let answer = self.call("recheck").map(|s| now(&s));
+                tokio::time::sleep(back).await;
+                return answer;
+            }
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
