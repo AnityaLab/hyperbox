@@ -23,7 +23,6 @@ Nothing else of the account runs during these:
 - **A change of a whole folder and its Undo**, from the list until the jobs are in the queue. A job that ends between the list and the plan is in neither of them.
 - **The copy of a draft.** The server gives it a new id, and a page with that id must not come before the id is saved.
 - **The end of the account's tasks**, when the person removes the account.
-- **A change of a folder that can give it a new id.**
 
 ### An answer and a change that cross
 A read can begin before a change and end after it. Each place that saves an answer:
@@ -40,6 +39,7 @@ A read can begin before a change and end after it. Each place that saves an answ
 | Old mail in Trash and Spam (`leftovers`) | Only for IMAP: one lane. |
 | A page of the search, an older page, an opened folder | The same save as a page of the sync, with the last change before the request. |
 | A folder list and a hidden folder | The hides that ended since the request go on top of the list (`DoneHides`), then the ones that wait. |
+| A folder list and a rename of a folder | The folder keeps its id (ADR 0006), so a rename needs no lock. A rename that waits is tried once in each round of the Read lane, before the list, and the store keeps the names until it ends (`renames.rs`). |
 | The list of a whole folder | Both locks. |
 | A blocked account, or a refused sign-in | Both lanes wait. The jobs stay in the queue. |
 | The account is removed, or the app closes | The requests are dropped and both locks are taken, so no save comes later. |
