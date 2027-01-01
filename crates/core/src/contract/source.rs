@@ -287,7 +287,7 @@ pub struct MailCapabilities {
     /// The provider keeps which Folders are hidden, and [`MailSource::set_hidden`] changes it
     /// (contract v28).
     pub hide_folder: bool,
-    /// [`MailSource::create_folder`] makes a Folder at the top level (contract v30). Inside
+    /// [`MailSource::create_folder`] makes a Folder at the top level (contract v29). Inside
     /// another Folder the right `add_folder` of that Folder says it.
     pub create_folder: bool,
 }
@@ -561,7 +561,7 @@ pub trait MailSource: Send + Sync {
     }
 
     /// Makes the Folder `name` inside `parent` (a `RemoteFolder::remote_id`), or at the top level
-    /// where the provider keeps the Folders of the person (contract v30). The answer is the
+    /// where the provider keeps the Folders of the person (contract v29). The answer is the
     /// Folder as the next [`MailSource::folders`] gives it, with the same `remote_id`. `name` is
     /// one level, never a path. There is never a second Folder with the name: one that is there
     /// already is `Rejected`, and when the answer of the server is lost, the source looks for the

@@ -78,6 +78,7 @@ Dialog {
 
     about: RowLayout {
         Layout.fillWidth: true
+        Layout.bottomMargin: 8
         spacing: 8
         AccountMark {
             glyph: true
@@ -91,6 +92,7 @@ Dialog {
             objectName: "newFolderPath"
             Layout.fillWidth: true
             style: Theme.text.row
+            color: parts.length > 1 ? Theme.fg : Theme.fgMuted
             quietColor: Theme.fgMuted
             parts: [root.entry?.name ?? ""].concat((root.typed.bad !== "" ? root.base : root.typed.parent)?.path ?? [])
         }

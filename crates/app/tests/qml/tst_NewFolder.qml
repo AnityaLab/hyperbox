@@ -57,6 +57,7 @@ Item {
     function named(name) { return all(dialog.contentItem, c => c.objectName === name)[0] }
     function field() { return named("newFolderName") }
     function button(text) { return all(dialog.contentItem, c => c.text === text && c.clicked !== undefined)[0] }
+    function actions() { return all(tree(), c => c.objectName === "folderActions")[0] ?? null }
     function path() { return named("newFolderPath").parts.join("/") }
     function ready() { return dialog?.opened && field().input.activeFocus }
     function closed() { return !dialog.visible }
@@ -67,6 +68,7 @@ Item {
     }
 
     TestEvent { id: events }
+    Mailboxes { id: boxes }
     Loader {
         id: workspace
         anchors.fill: parent
@@ -254,7 +256,41 @@ Item {
                 key(Qt.Key_Return)
             } },
             { what: "the move", until: () => !picker.visible && toast("Moved 1 thread to the new folder Zeta") && shell.threads.threadCount === from - 1 && calm() && row("Zeta") !== null, then: () => press("Undo") },
-            { what: "Undo: the thread is back, the folder stays", until: () => shell.threads.threadCount === from, then: () => check(folderRow("Zeta") !== null, "the folder") }
+            { what: "Undo: the thread is back, the folder stays", until: () => shell.threads.threadCount === from, then: () => {
+                check(folderRow("Zeta") !== null, "the folder")
+                from = shell.threads.threadCount
+                shell.readerActions.runCurrent("add")
+            } },
+
+            // A label: the thread gets it and stays.
+            { what: "Add to", until: () => picker.opened && picker.adding && picker.items.length > 0, then: () => {
+                type("Eta")
+                is(picker.items[picker.items.length - 1].label, "Create “Eta”", "the last row")
+                picker.activeIndex = picker.items.length - 1
+                key(Qt.Key_Return)
+            } },
+            { what: "it has the new label", until: () => !picker.visible && folderRow("Eta") !== null && shell.toast.visible && shell.toast.message.includes("Eta"), then: () => {
+                is(shell.threads.threadCount, from, "the thread stays")
+                shell.toast.dismiss()
+                shell.chooseAccount(shell.nav.accounts.findIndex(a => a.id === work.id))
+            } },
+
+            // The other two places of the command, in the panel of one account.
+            { what: "Work alone", until: () => shell.scope === work.id && calm() && actions() !== null, then: () => click(actions()) },
+            { what: "the menu of the account", until: () => items().length > 0, then: () => {
+                is(items().filter(item => item.visible)[0].text, "New folder…", "its first item")
+                click(items()[0])
+            } },
+            { what: "the dialog from it", until: () => ready(), then: () => {
+                is(path(), "Work", "at the top level")
+                key(Qt.Key_Escape)
+            } },
+            { what: "an account without folders", until: () => closed(), then: () => {
+                const stored = JSON.parse(boxes.json)
+                shell.nav = Object.assign({}, stored, { accounts: stored.accounts.map(a => a.name === "Work" ? Object.assign({}, a, { rows: a.rows.filter(r => r.folder === "") }) : a) })
+            } },
+            { what: "the quiet row", until: () => calm() && row("New folder…") !== null && row("Clients") === null, then: () => tap("New folder…") },
+            { what: "the dialog from the row", until: () => ready(), then: () => is(path(), "Work", "at the top level") }
         ]
     }
 }

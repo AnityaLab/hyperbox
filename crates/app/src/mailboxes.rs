@@ -129,6 +129,16 @@ fn separator(account: &Account, folders: &[Folder]) -> Option<char> {
     folders.iter().find_map(sign).filter(|&c| c != '/')
 }
 
+/// The Folder that has all Folders of the person, where the provider takes a new one in no other
+/// place (`Folders` of Proton).
+fn root(account: &Account, folders: &[Folder]) -> Option<i64> {
+    let name = hyperbox_providers::folder_root(account)?.trim_end_matches('/');
+    let found = folders
+        .iter()
+        .find(|f| f.parent.is_none() && f.name == name)?;
+    Some(found.id.0)
+}
+
 /// The most characters in a name. Gmail counts the whole path.
 fn name_limit(account: &Account) -> u32 {
     match account.mail.backend {
@@ -227,6 +237,7 @@ fn read(
             "creates": can.creates.contains(&account.id),
             "separator": separator(account, &folders).map_or_else(String::new, String::from),
             "nameLimit": name_limit(account),
+            "root": root(account, &folders),
             "rows": rows,
         }));
     }
@@ -672,5 +683,22 @@ mod tests {
         // The ids of this provider say nothing.
         let gmail = crate::service::gmail_api_account("me@example.com", "Work", 1);
         assert_eq!(sign(gmail, &[work(), inside("2")]), None);
+    }
+
+    #[test]
+    fn only_proton_keeps_its_folders_in_one_folder() {
+        let mut account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let mut store = SqliteStore::in_memory().unwrap();
+        let id = store.add_account(&account).unwrap();
+        let remote = [
+            RemoteFolder::new("Labels", "Labels", None),
+            RemoteFolder::new("Folders", "Folders", None),
+        ];
+        let folders = store.set_folders(id, &remote).unwrap();
+        let place = folders.iter().find(|f| f.name == "Folders").unwrap().id.0;
+        assert_eq!(root(&account, &folders), None);
+        account.profile = hyperbox_core::contract::model::ProfileId::Proton;
+        assert_eq!(root(&account, &folders), Some(place));
+        assert_eq!(root(&account, &[]), None);
     }
 }

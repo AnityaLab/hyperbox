@@ -57,7 +57,8 @@ Item {
         if (!entry) return { parent: base, name: text.trim(), bad: "", live: false }
         const start = base ? entry.rows.find(row => row.id === base.id) ?? null : null
         if (base && !start && entry.listed) return { parent: base, name: text.trim(), bad: goneText(base.label), live: true }
-        const typed = wish(entry, start ?? base, text)
+        // The top level of Proton is its folder "Folders".
+        const typed = wish(entry, start ?? base ?? entry.rows.find(row => row.id === entry.root) ?? null, text)
         if (typed.bad) return typed
         const problem = problemOf(entry, typed.parent, typed.name)
         // "Clients/" is on its way to "Clients/Acme".

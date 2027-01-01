@@ -176,6 +176,10 @@ fn bridge_folders() -> Vec<RemoteFolder> {
         RemoteFolder::new(*path, *path, role)
     }));
     folder_path::nest(&mut list[from..]);
+    // Bridge takes a new folder in no other place.
+    for f in &mut list {
+        f.rights.add_folder = f.remote_id.starts_with("Folders");
+    }
     list
 }
 

@@ -122,8 +122,10 @@ CommandPalette {
                                  hit => entry(hit.folder, hit.marks)).concat(made ? [{ title: "", items: [made.item] }] : []) }
     }
     // The row that creates the typed folder, after the folders that match (`others`), and the note about
-    // it. Null when the text is no name for a new one.
+    // it. Null when the text is no name for a new one, and where mail can only get labels: in a new
+    // folder it would leave its own.
     function newFolder(text, others) {
+        if (adding && labels) return null
         const owner = creation?.accountOf(facts.accountId)
         if (!owner) return null
         const { parent, name, bad } = creation.check(owner.id, null, text)
@@ -131,7 +133,7 @@ CommandPalette {
         const offText = creation.sidebarState.offline(owner.id) ? creation.sidebarState.offlineText : ""
         const wrong = refusal !== "" ? refusal : ask >= 0 ? "" : bad
         const named = answer.spins ? qsTr("Creating “%1”…").arg(name)
-            : parent ? creation.both(qsTr("Create “%1” in %2"), name, parent.path.join(" › ")) : qsTr("Create “%1”").arg(name)
+            : parent && parent.id !== owner.root ? creation.both(qsTr("Create “%1” in %2"), name, parent.path.join(" › ")) : qsTr("Create “%1”").arg(name)
         return {
             note: wrong !== "" ? wrong : answer.slow ? creation.slowText(owner.id) : others ? "" : offText,
             danger: wrong !== "",
