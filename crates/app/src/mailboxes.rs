@@ -773,6 +773,7 @@ mod tests {
             travel["menu"],
             json!([
                 { "id": "create", "folders": [travel["id"]] },
+                { "id": "rename", "folders": [travel["id"]] },
                 { "id": "hide", "folders": [travel["id"]] }
             ])
         );
@@ -788,7 +789,10 @@ mod tests {
         assert_eq!(
             (&travel["menu"], &old["menu"]),
             (
-                &json!([{ "id": "create", "folders": [travel["id"]] }]),
+                &json!([
+                    { "id": "create", "folders": [travel["id"]] },
+                    { "id": "rename", "folders": [travel["id"]] }
+                ]),
                 &json!([])
             )
         );
