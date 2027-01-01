@@ -64,6 +64,8 @@ mod outbox_lane;
 mod outcomes;
 pub use outcomes::{OutboxEnd, OutboxOutcome, SyncedCopy};
 mod pace;
+mod paths;
+pub use paths::{FolderPaths, Pair as IdPair};
 mod previews;
 mod progress;
 pub use previews::OutboxPreview;
