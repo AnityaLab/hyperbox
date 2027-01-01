@@ -242,25 +242,23 @@ async fn a_full_scan_beside_a_change_keeps_no_email_that_is_gone() {
 async fn a_full_sync_that_starts_during_a_page_begins_at_the_start() {
     for account in apis() {
         let (t, _) = started(account).await;
-        {
-            let mut script = t.fake.script();
-            script.server.get_mut("m1").unwrap().folders = vec!["Trash".into()];
-            script.history = Some(History::new(&script.server, 3, 1..2, 1));
-        }
-        let trashed = new(1, &["Trash"], Flags::default(), None);
+        let history = History::new(&t.fake.script().server, 3, 1..2, 1);
+        t.fake.script().history = Some(history);
+        let trashed = new(9, &["Trash"], Flags::default(), None);
         t.fake.seed(&[trashed]);
         t.engine.wake(t.account);
         run_for(2).await;
-        let (_, message) = t.find(1).await;
+        let (_, message) = t.find(9).await;
         {
             let mut script = t.fake.script();
             script.history.as_mut().unwrap().expired = true;
             script.apply_delay = Some(Duration::from_secs(25));
             let no = Error::Rejected("no".into());
-            script.apply_errors.insert("m1".into(), no);
+            script.apply_errors.insert("m9".into(), no);
             script.sync_delay = Some(Duration::from_secs(10));
         }
-        t.engine.delete_forever(vec![message.id]).await.unwrap();
+        let deleted = t.engine.delete_forever(vec![message.id]).await;
+        assert_eq!(deleted.unwrap(), 1);
         let queue = Connection::open(t.dir.path().join("queue.sqlite3")).unwrap();
         queue
             .execute("UPDATE deletes SET message = '?'", [])
