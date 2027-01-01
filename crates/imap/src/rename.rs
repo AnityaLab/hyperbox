@@ -1,7 +1,7 @@
-//! A new name or a new place of a Folder: RENAME. The id of a Folder is its path, so the Folder, the Folders
-//! inside it and their mail get new ids. [`ImapSource::moved_folders`] says which Folders the
-//! server has on their new paths, and [`new_ids`] and [`new_cursor`] give the stored mail its new
-//! ids without a download.
+//! A new name or a new place of a Folder: RENAME. The id of a Folder is its path, so the Folder,
+//! the Folders inside it and their mail get new ids. [`ImapSource::moved_folders`] says which
+//! Folders the server has on their new paths, and [`new_ids`] and [`new_cursor`] give the stored
+//! mail its new ids without a download.
 //!
 //! Nothing here remembers a rename that was cut off. The server has the old path or the new one,
 //! so a second call with the same change finds what is left.
@@ -155,8 +155,8 @@ fn left(listed: &[RemoteFolder], at: &Paths) -> Vec<String> {
 }
 
 impl ImapSource {
-    /// The new name or the new place. An answer with the old id says that the server has not
-    /// done all of it: the next call looks at the list and goes on.
+    /// The new name or the new place. An answer with the old name or the old parent says that the
+    /// server has not done all of it: the next call looks at the list and goes on.
     pub(crate) async fn change_path(
         &self,
         folder: &str,
@@ -164,6 +164,14 @@ impl ImapSource {
     ) -> Result<RemoteFolder> {
         let listed = self.list_folders().await?;
         let at = self.paths(folder, change, &listed).await?;
+        // The list can show the top level as the inside of a Folder (`around`).
+        let done = |folder: RemoteFolder| match change {
+            Change::Name(_) => folder,
+            Change::Parent(asked) => RemoteFolder {
+                parent: asked.map(str::to_owned),
+                ..folder
+            },
+        };
         let Some(target) = row(&listed, &at.old) else {
             if row(&listed, &at.new).is_none() {
                 return Err(Error::NotFound(
@@ -171,7 +179,7 @@ impl ImapSource {
                 ));
             }
             // An earlier call did it, and its answer was lost.
-            return self.complete(&at, listed).await;
+            return self.complete(&at, listed).await.map(done);
         };
         // The first ones of a parent without mail can be on the new path already.
         let begun = |f: &RemoteFolder| {
@@ -189,7 +197,7 @@ impl ImapSource {
                 let parent = self.around(&listed, parent, &at);
                 new_folder::movable(&others, &target.remote_id, parent)?;
                 if target.parent.as_deref() == parent {
-                    return unfinished();
+                    return Ok(done(target.clone()));
                 }
                 if self
                     .folder_root
@@ -200,7 +208,7 @@ impl ImapSource {
             }
         }
         if at.old == at.new {
-            return unfinished();
+            return Ok(done(target.clone()));
         }
         self.drop_stale_subscriptions(&listed, &at).await?;
         let refused = |e| match change {
@@ -225,7 +233,7 @@ impl ImapSource {
             }
         }
         let answer = match self.list_folders().await {
-            Ok(listed) => self.complete(&at, listed).await,
+            Ok(listed) => self.complete(&at, listed).await.map(done),
             Err(e) => Err(e),
         };
         answer.or_else(|e| {
