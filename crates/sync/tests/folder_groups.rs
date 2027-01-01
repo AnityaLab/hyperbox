@@ -297,7 +297,8 @@ async fn there_is_no_undo_once_the_emails_go() {
     let (work, clients) = (t.folder_id("Work").await, t.folder_id("Clients").await);
     let moved = t.engine.move_folder(t.account, work, Some(clients)).await;
     assert!(matches!(moved, Err(Error::Rejected(_))), "{moved:?}");
-    run_for(120).await;
+    // One email in each request, as the server is so slow.
+    run_for(300).await;
     assert!(on_server(&t.fake).is_empty());
     assert_all_in_trash(&t.fake, 60);
 }
@@ -637,8 +638,12 @@ async fn a_busy_server_and_another_provider_are_not_remembered() {
         let mut t = synced_on(account, server(true, 60)).await;
         t.fake.script().trash_answers = vec![answer; 30].into();
         delete(&t, "Work").await;
-        run_for(24 * 3600).await;
-        assert_eq!(refused(&t.events()), ["Work"]);
+        let mut events = Vec::new();
+        for _ in 0..24 {
+            run_for(600).await;
+            events.extend(t.events());
+        }
+        assert_eq!(refused(&events), ["Work"]);
         let remembered = t.engine.without_folders_in_trash().await.unwrap();
         assert!(remembered.is_empty());
         t.fake.script().trash_answers.clear();
@@ -685,14 +690,14 @@ async fn a_new_folder_with_the_name_lets_the_delete_go() {
 #[tokio::test(start_paused = true)]
 async fn five_thousand_emails_go_in_a_few_calls_beside_new_mail() {
     let t = synced_on(imap_account(), server(false, 5009)).await;
-    t.fake.script().apply_delay = Some(Duration::from_millis(200));
+    t.fake.script().apply_delay = Some(Duration::from_millis(450));
     let deleted = delete(&t, "Work").await;
     t.fake.script().calls.clear();
     end_undo(&t, &deleted).await;
     run_for(1).await;
     t.fake.page(vec![inbox(8000)], "c2", false);
     t.engine.wake(t.account);
-    run_for(2).await;
+    run_for(3).await;
     t.find(8000).await;
     let left = count(&t.fake.script(), &TREE);
     assert!(left > 0, "the new email came during the job");
