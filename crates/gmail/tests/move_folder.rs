@@ -1,16 +1,13 @@
 //! The new place of a label on the fake Gmail API. The request is the one of a rename, so the
 //! tests here are for what only a move has.
 
-mod label_tree;
-
 use std::time::{Duration, Instant};
 
+use hyperbox_conformance::gmail::label_tree::*;
 use hyperbox_conformance::gmail::{FakeMailbox, Trouble};
 use hyperbox_core::contract::source::{MailSource, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::new_folder::EXISTS;
-
-use label_tree::*;
 
 const CLIENTS: Option<&str> = Some("Clients");
 

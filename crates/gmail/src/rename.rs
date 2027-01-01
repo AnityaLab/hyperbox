@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use hyperbox_core::contract::source::RemoteFolder;
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::folder_path::path_in;
 use hyperbox_core::new_folder;
 use tokio::time::Instant;
 
@@ -199,7 +200,7 @@ impl GmailSource {
             let rename = Rename {
                 id: id.into(),
                 old: old.map(|l| l.name.clone()).unwrap_or_default(),
-                new: labels::path(&folders, changed.parent.as_deref(), &changed.name),
+                new: path_in(&folders, changed.parent.as_deref(), &changed.name),
                 done: None,
             };
             if rename.old != rename.new {

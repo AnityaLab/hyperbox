@@ -183,11 +183,11 @@ fn read(
         let archive = mailbox::archive_folder(account, &folders);
         // The IMAP client has no rename yet.
         let renames = !matches!(account.mail.backend, MailBackend::Imap(_));
-        // The other providers have no move of a folder yet. The demo, a Gmail account, shows it.
+        // The IMAP client has no move of a folder yet.
         let moves = matches!(
             account.mail.backend,
-            MailBackend::Graph | MailBackend::Jmap { .. }
-        ) || account.settings["demo"] == true;
+            MailBackend::GmailRest | MailBackend::Graph | MailBackend::Jmap { .. }
+        );
         // The IMAP client has no delete yet.
         let deletes = matches!(
             account.mail.backend,
@@ -686,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn only_outlook_and_jmap_move_a_folder() {
+    fn only_imap_moves_no_folder() {
         let imap = MailBackend::Imap(hyperbox_core::contract::model::Endpoint {
             host: "mail.example.com".into(),
             port: 993,
@@ -699,7 +699,7 @@ mod tests {
         for (backend, moves) in [
             (MailBackend::Graph, true),
             (jmap, true),
-            (MailBackend::GmailRest, false),
+            (MailBackend::GmailRest, true),
             (imap, false),
         ] {
             let mut store = SqliteStore::in_memory().unwrap();

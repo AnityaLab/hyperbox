@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use hyperbox_conformance::gmail::FakeMailbox;
+use super::FakeMailbox;
 
 /// The id of a label in these tests is its first path, with points.
 pub fn add(fake: &FakeMailbox, path: &str) {
@@ -39,7 +39,12 @@ pub fn names(fake: &FakeMailbox) -> BTreeMap<String, String> {
 
 /// Checks that "Work" and all labels inside have the path `root`, and that the others have theirs.
 pub fn check(fake: &FakeMailbox, root: &str) {
-    for (id, name) in names(fake) {
+    check_names(names(fake), root);
+}
+
+/// [`check`] for the names from another place.
+pub fn check_names(names: BTreeMap<String, String>, root: &str) {
+    for (id, name) in names {
         let id = id.replace('.', "/");
         let inside = id == "Work" || id.starts_with("Work/");
         let want = if inside {

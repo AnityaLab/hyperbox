@@ -1,15 +1,12 @@
 //! The new name of a label on the fake Gmail API: each label inside gets its new path too, and a
 //! stop in the middle never leaves two labels.
 
-mod label_tree;
-
 use std::time::Duration;
 
+use hyperbox_conformance::gmail::label_tree::*;
 use hyperbox_conformance::gmail::{FakeMailbox, Trouble};
 use hyperbox_core::contract::source::{MailSource, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
-
-use label_tree::*;
 
 /// The answer, after a check that the next list has the same row.
 async fn rename(fake: &FakeMailbox, name: &str) -> Result<RemoteFolder> {

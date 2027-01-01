@@ -66,6 +66,7 @@ use hyperbox_core::contract::source::{
     Priority, Progress, PushKind, RemoteFolder, SearchPage, SentCopy, SyncCursor, TokenSource,
 };
 use hyperbox_core::contract::{BoxFuture, Error, Result};
+use hyperbox_core::folder_path::path_in;
 use hyperbox_core::new_folder;
 use hyperbox_net::Lane;
 
@@ -188,7 +189,7 @@ impl GmailSource {
         };
         let make = |folders: Vec<RemoteFolder>| async move {
             let label = serde_json::json!({
-                "name": labels::path(&folders, parent, name),
+                "name": path_in(&folders, parent, name),
                 "labelListVisibility": "labelShow",
                 "messageListVisibility": "show",
             });
