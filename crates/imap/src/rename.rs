@@ -190,6 +190,17 @@ impl ImapSource {
         Ok(moved.collect())
     }
 
+    /// The Folders got new ids, and the store has them: what this source knows of their mail from
+    /// the last sync gets them too.
+    pub async fn rename_known(&self, folders: &[(String, String)]) {
+        self.copy_marks.lock().await.repath(folders);
+        let moved = by_path(folders);
+        let new = |id: String| moved_id(&id, &moved).unwrap_or(id);
+        let mut known = self.closed_copies.lock().expect("no panic holds it");
+        let copies = std::mem::take(&mut *known).into_iter();
+        *known = copies.map(|(id, copy)| (new(id), copy.map(new))).collect();
+    }
+
     async fn paths(&self, folder: &str, name: &str) -> Result<Paths> {
         let mut slot = self.connection.lock().await;
         let mut c = self.connection(&mut slot).await?;
@@ -391,7 +402,7 @@ pub fn new_cursor(cursor: &SyncCursor, folders: &[(String, String)]) -> Result<S
     Ok(state.encode())
 }
 
-fn by_path(folders: &[(String, String)]) -> HashMap<&str, &str> {
+pub(crate) fn by_path(folders: &[(String, String)]) -> HashMap<&str, &str> {
     let paths = folders
         .iter()
         .map(|(old, new)| (path_of(old), path_of(new)));

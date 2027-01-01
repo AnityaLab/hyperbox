@@ -204,6 +204,17 @@ impl Server {
                 mailbox.uidvalidity = new;
             }
         }
+        for mail in self.mailboxes.iter_mut().flat_map(|m| &mut m.messages) {
+            let Some(gmail) = &mut mail.gmail else {
+                continue;
+            };
+            let labels = std::mem::take(&mut gmail.labels).into_iter();
+            let new = |label: String| match label.strip_prefix(from) {
+                Some(rest) if here(&label) => format!("{to}{rest}"),
+                _ => label,
+            };
+            gmail.labels = labels.map(new).collect();
+        }
         if self.renames_subscriptions {
             for path in self.subscribed.iter_mut().filter(|path| here(path)) {
                 *path = format!("{to}{}", &path[from.len()..]);

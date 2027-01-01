@@ -16,7 +16,7 @@ use hyperbox_mime::headers;
 mod removal;
 
 use crate::actions::{not_found, open_mailbox};
-use crate::cursor::{parse_remote_id, remote_id_of};
+use crate::cursor::{moved_id, parse_remote_id, remote_id_of};
 use crate::folders::is_no_mailbox;
 use crate::gmail;
 use crate::limits::SearchForm;
@@ -81,6 +81,23 @@ impl Recent {
                 self.fresh.insert(mail.remote_id.clone());
             }
         }
+    }
+
+    /// The mailboxes have other paths.
+    pub(crate) fn repath(&mut self, moved: &HashMap<&str, &str>) {
+        let new = |id: &String| moved_id(id, moved).unwrap_or_else(|| id.clone());
+        for ids in [&mut self.fresh, &mut self.alone, &mut self.copied] {
+            *ids = ids.iter().map(new).collect();
+        }
+        let landed = self.landed.iter().map(|(old, id)| (new(old), new(id)));
+        self.landed = Arc::new(landed.collect());
+        let cut = std::mem::take(&mut self.cut).into_iter();
+        self.cut = cut
+            .map(|(id, (email, to))| {
+                let to = moved.get(to.as_str()).map_or(to, |to| (*to).to_owned());
+                (new(&id), (email, to))
+            })
+            .collect();
     }
 
     /// The new ids of the copies that moved since the last complete sync, by the id before.

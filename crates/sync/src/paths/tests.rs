@@ -3,7 +3,6 @@
 use hyperbox_conformance::engine::imap_account;
 use hyperbox_conformance::mail::raw;
 use hyperbox_core::contract::source::RemoteFolder;
-use hyperbox_core::contract::store::Store as _;
 use hyperbox_store::SqliteStore;
 use rusqlite::types::Value;
 
@@ -33,17 +32,28 @@ impl FolderPaths for Paths {
         };
         messages.iter().filter_map(new).collect()
     }
-    fn cursor(&self, cursor: &SyncCursor, folders: &[Pair]) -> Result<SyncCursor> {
+    fn cursor(&self, cursor: SyncCursor, folders: &[Pair]) -> SyncCursor {
         let paths = cursor.0.split(' ');
         let paths: Vec<_> = paths.map(|p| at(p, folders).unwrap_or(p)).collect();
-        Ok(SyncCursor(paths.join(" ")))
+        SyncCursor(paths.join(" "))
     }
-    fn saved(&self, _: &[Pair]) {}
+    fn saved<'a>(&'a self, _: &'a [Pair]) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 fn pairs(all: &[(&str, &str)]) -> Vec<Pair> {
     let pair = |(old, new): &(&str, &str)| ((*old).to_owned(), (*new).to_owned());
     all.iter().map(pair).collect()
+}
+
+/// The whole rename.
+fn all(moved: Vec<Pair>) -> Progress {
+    Progress {
+        moved,
+        named: None,
+        ends: true,
+    }
 }
 
 /// `Work` with `Work/A` inside, and `Work2`. One Message is in each, and the row of a rename to
@@ -148,7 +158,7 @@ fn each_table_has_the_new_ids_and_no_other_folder_changes() {
         .unwrap();
 
     let moved = pairs(&[("Work", "Home"), ("Work/A", "Home/A")]);
-    plan(&mut s, account, &Paths, moved).unwrap();
+    plan(&mut s, account, &Paths, all(moved)).unwrap();
 
     for (table, name, _) in MESSAGES {
         let mut ids = column(&s, table, name);
@@ -274,7 +284,7 @@ fn the_jobs_and_what_is_finished_name_the_new_ids() {
         &mut s,
         account,
         &Paths,
-        pairs(&[("Work", "Home"), ("Work/A", "Home/A")]),
+        all(pairs(&[("Work", "Home"), ("Work/A", "Home/A")])),
     )
     .unwrap();
 
@@ -317,7 +327,7 @@ fn a_taken_path_exchanges_its_ids() {
         insert(&s, "draft_mirrors", &[("location", id), ("key", id)]);
     }
     let before = s.store.folders(account).unwrap();
-    plan(&mut s, account, &Paths, pairs(&[("Work", "Work2")])).unwrap();
+    plan(&mut s, account, &Paths, all(pairs(&[("Work", "Work2")]))).unwrap();
     let bases = column(&s, "action_bases", "remote_id || ' ' || flags");
     assert_eq!(bases, ["Work/1 Work2/1", "Work2/1 Work/1"]);
     let drafts = column(&s, "draft_mirrors", "location || ' ' || key");
@@ -353,13 +363,13 @@ fn the_ids_change_only_with_the_plan() {
                 BEGIN SELECT RAISE(ABORT, 'full'); END;";
     s.queue.conn.execute_batch(stop).unwrap();
     let moved = || pairs(&[("Work", "Home"), ("Work/A", "Home/A")]);
-    assert!(plan(&mut s, account, &Paths, moved()).is_err());
+    assert!(plan(&mut s, account, &Paths, all(moved())).is_err());
     assert_eq!(column(&s, "seen", "remote_id"), ["Work/1"]);
     assert_eq!(column(&s, "actions", "job"), jobs);
     assert_eq!(s.queue.rename_plans().unwrap(), []);
 
     s.queue.conn.execute_batch("DROP TRIGGER stop").unwrap();
-    plan(&mut s, account, &Paths, moved()).unwrap();
+    plan(&mut s, account, &Paths, all(moved())).unwrap();
     assert_eq!(column(&s, "seen", "remote_id"), ["Home/1"]);
     assert_eq!(s.queue.rename_plans().unwrap().len(), 1);
 }
@@ -374,4 +384,105 @@ fn a_waiting_rename_of_an_older_version_stays() {
     let row = "SELECT remote_id || ' ' || name || ' ' || (plan IS NULL) FROM folder_renames";
     let row: String = queue.conn.query_row(row, [], |r| r.get(0)).unwrap();
     assert_eq!(row, "Work Home 1");
+}
+
+/// The path of each Folder in the store, by its id.
+fn stored(s: &State, account: AccountId) -> Vec<(FolderId, String, String)> {
+    let folders = s.store.folders(account).unwrap().into_iter();
+    folders.map(|f| (f.id, f.remote_id, f.name)).collect()
+}
+
+/// A stop after the plan and before the store, and one after the store and before the row goes.
+#[test]
+fn a_stop_between_the_two_files_exchanges_the_ids_once() {
+    let (mut s, account, dir) = world();
+    let before = stored(&s, account);
+    let root = before.iter().find(|f| f.1 == "Work").unwrap().0;
+    let old = before.iter().find(|f| f.1 == "Work2").unwrap().0;
+    let progress = Progress {
+        moved: pairs(&[("Work", "Work2")]),
+        named: Some((root, "Work2".into())),
+        ends: true,
+    };
+    plan(&mut s, account, &Paths, progress).unwrap();
+    assert_eq!(stored(&s, account), before);
+
+    let reopen = || Queue::open(&dir.path().join("q.sqlite3")).unwrap();
+    s.queue = reopen();
+    let stop = "CREATE TRIGGER stop BEFORE DELETE ON folder_renames
+                BEGIN SELECT RAISE(ABORT, 'full'); END;";
+    s.queue.conn.execute_batch(stop).unwrap();
+    assert!(s.queue.recover_renames(s.store.as_mut()).is_err());
+    assert!(s.queue.renames_pending);
+    let after = stored(&s, account);
+    assert!(after.contains(&(root, "Work2".into(), "Work2".into())));
+    assert!(after.contains(&(old, "Work".into(), "Work2".into())));
+    assert_eq!(
+        s.store.cursor(account).unwrap().unwrap().0,
+        "INBOX Work2 Work/A Work"
+    );
+
+    s.queue = reopen();
+    assert!(s.queue.recover_renames(s.store.as_mut()).is_err());
+    assert_eq!(stored(&s, account), after);
+    s.queue.conn.execute_batch("DROP TRIGGER stop").unwrap();
+    let events = s.queue.recover_renames(s.store.as_mut()).unwrap();
+    assert_eq!(events, [Event::ThreadsChanged { account }]);
+    assert_eq!(stored(&s, account), after);
+    assert_eq!(s.queue.folder_rename(account).unwrap(), None);
+    assert!(!s.queue.renames_pending);
+
+    s.queue = reopen();
+    assert_eq!(s.queue.recover_renames(s.store.as_mut()).unwrap(), []);
+    assert_eq!(stored(&s, account), after);
+}
+
+#[test]
+fn a_cut_off_rename_keeps_its_row() {
+    let (mut s, account, _dir) = world();
+    let progress = Progress {
+        moved: pairs(&[("Work/A", "Home/A")]),
+        named: None,
+        ends: false,
+    };
+    plan(&mut s, account, &Paths, progress).unwrap();
+    s.queue.recover_renames(s.store.as_mut()).unwrap();
+    let wanted = ("Work".to_owned(), "Home".to_owned());
+    assert_eq!(s.queue.folder_rename(account).unwrap(), Some(wanted));
+    assert_eq!(s.queue.rename_plans().unwrap(), []);
+    let paths: Vec<String> = stored(&s, account).into_iter().map(|f| f.1).collect();
+    assert_eq!(paths, ["INBOX", "Work", "Home/A", "Work2"]);
+}
+
+#[test]
+fn the_folder_for_archive_stays_the_chosen_one() {
+    let (mut s, account, _dir) = world();
+    let choose = |s: &mut State, id: &str| {
+        let mut record = crate::local::account(s.store.as_ref(), account).unwrap();
+        let chosen = Choice {
+            id: id.into(),
+            name: id.into(),
+        };
+        record.settings = with_choice(&record.settings, Some(&chosen));
+        s.store.update_account(&record).unwrap();
+    };
+    let chosen = |s: &State| {
+        let record = crate::local::account(s.store.as_ref(), account).unwrap();
+        choice(&record.settings).unwrap()
+    };
+    choose(&mut s, "Work/A");
+    let moved = || pairs(&[("Work", "Home"), ("Work/A", "Home/A")]);
+    plan(&mut s, account, &Paths, all(moved())).unwrap();
+    let events = s.queue.recover_renames(s.store.as_mut()).unwrap();
+    assert!(events.contains(&Event::AccountChanged { account }));
+    assert_eq!(chosen(&s).id, "Home/A");
+
+    choose(&mut s, "INBOX");
+    let back = pairs(&[("Home", "Work"), ("Home/A", "Work/A")]);
+    let row = "INSERT INTO folder_renames (account, remote_id, name) VALUES (?, 'Home', 'Work')";
+    s.queue.conn.execute(row, [account.0]).unwrap();
+    plan(&mut s, account, &Paths, all(back)).unwrap();
+    let events = s.queue.recover_renames(s.store.as_mut()).unwrap();
+    assert_eq!(events, [Event::ThreadsChanged { account }]);
+    assert_eq!(chosen(&s).id, "INBOX");
 }

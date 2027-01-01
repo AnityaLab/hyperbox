@@ -8,23 +8,27 @@
 //!    nothing of this Account goes to the server before [`FolderPaths::moved`] said it.
 //! 2. [`plan`] gives this file its new ids and saves the new ids of the store beside the row, in
 //!    one transaction.
-//! 3. The store does the plan, before any other use of it.
+//! 3. [`Queue::recover_renames`] does the plan in the store, before any other use of it.
 //!
 //! When the store has a new id already (a list or a page of the new path came first, or the path
 //! was of a Folder that is gone), the two rows exchange their ids. The server does not have the
 //! old path any more, so the next list takes that Folder away, and the next sync its mail.
-#![cfg_attr(not(test), expect(dead_code, reason = "step 3 is not there yet"))]
 
 use std::collections::{HashMap, HashSet};
 
+use hyperbox_core::archive::{Choice, choice, with_choice};
 use hyperbox_core::contract::model::{AccountId, Folder, FolderId, MessageBody, MessageMeta};
 use hyperbox_core::contract::source::{Action, SyncCursor};
-use hyperbox_core::contract::{BoxFuture, Result};
+use hyperbox_core::contract::store::Store;
+use hyperbox_core::contract::{BoxFuture, Error, Result};
+use hyperbox_core::folder_path::Paths;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
+use crate::Event;
 use crate::db::State;
 use crate::jobs::Job;
+use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json, parse};
 
 pub(crate) const SCHEMA: &str = "ALTER TABLE folder_renames ADD COLUMN plan TEXT;";
@@ -44,10 +48,11 @@ pub trait FolderPaths: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<Pair>>>;
     /// The `messages` that get a new id. All `folders` change at once.
     fn messages(&self, messages: &[String], folders: &[Pair]) -> Vec<Pair>;
-    /// The cursor that goes on from the same marks.
-    fn cursor(&self, cursor: &SyncCursor, folders: &[Pair]) -> Result<SyncCursor>;
+    /// The cursor that goes on from the same marks. One that the source cannot read stays: the next
+    /// sync says so.
+    fn cursor(&self, cursor: SyncCursor, folders: &[Pair]) -> SyncCursor;
     /// The new ids are saved: what the source knows of its mail in memory gets them too.
-    fn saved(&self, folders: &[Pair]);
+    fn saved<'a>(&'a self, folders: &'a [Pair]) -> BoxFuture<'a, ()>;
 }
 
 /// What the store still has to do.
@@ -55,8 +60,21 @@ pub trait FolderPaths: Send + Sync {
 pub(crate) struct Plan {
     pub folders: Vec<(FolderId, String, String)>,
     pub messages: Vec<Pair>,
-    /// The cursor of the store. `None`: it has none.
+    /// The cursor of the store. `None`: it has none, or it stays.
     pub cursor: Option<SyncCursor>,
+    /// The new id of the Folder that the person chose for Archive.
+    pub archive: Option<String>,
+    /// The Folder with its new name.
+    pub named: Option<(FolderId, String)>,
+    /// The server has nothing left to do: the row goes.
+    pub ends: bool,
+}
+
+/// How far the rename is, for [`plan`].
+pub(crate) struct Progress {
+    pub moved: Vec<Pair>,
+    pub named: Option<(FolderId, String)>,
+    pub ends: bool,
 }
 
 impl Plan {
@@ -65,11 +83,42 @@ impl Plan {
         self.folders.iter().map(pair).collect()
     }
 
-    /// The store took it. It takes all of it or nothing.
+    /// The store has the new ids. It takes all of them or none, and a second time would take an
+    /// exchange back.
     fn is_done(&self, folders: &[Folder]) -> bool {
         self.folders
             .iter()
             .all(|(id, _, new)| !folders.iter().any(|f| f.id == *id && f.remote_id != *new))
+    }
+
+    /// Safe to do again after a stop. `true`: the record of the Account changed.
+    fn apply(&self, store: &mut dyn Store, account: AccountId) -> Result<bool> {
+        if !self.is_done(&store.folders(account)?) {
+            let folders = self.folder_ids();
+            store.rename_ids(account, &folders, &self.messages, self.cursor.as_ref())?;
+        }
+        if let Some((id, name)) = &self.named {
+            let mut folders = store.folders(account)?;
+            if let Some(folder) = folders.iter_mut().find(|f| f.id == *id) {
+                folder.name.clone_from(name);
+                store.set_folders(account, &as_remote(&folders))?;
+            }
+        }
+        let Some(archive) = &self.archive else {
+            return Ok(false);
+        };
+        let folders = store.folders(account)?;
+        let Some(folder) = folders.iter().find(|f| f.remote_id == *archive) else {
+            return Ok(false);
+        };
+        let choice = Choice {
+            id: archive.clone(),
+            name: Paths::new(&folders).of(folder),
+        };
+        let mut record = crate::local::account(store, account)?;
+        record.settings = with_choice(&record.settings, Some(&choice));
+        store.update_account(&record)?;
+        Ok(true)
     }
 }
 
@@ -96,25 +145,31 @@ pub(crate) fn plan(
     s: &mut State,
     account: AccountId,
     paths: &dyn FolderPaths,
-    moved: Vec<Pair>,
+    progress: Progress,
 ) -> Result<Vec<Pair>> {
     // The journal of the local changes names old ids: it must be empty.
     s.queue.recover_edit(s.store.as_mut())?;
     let mut plan = Plan {
-        folders: exchange(&s.store.folders(account)?, moved),
+        folders: exchange(&s.store.folders(account)?, progress.moved),
+        named: progress.named,
+        ends: progress.ends,
         ..Plan::default()
     };
     let folders = plan.folder_ids();
     if folders.is_empty() {
+        s.queue.save_rename_plan(account, &plan)?;
         return Ok(folders);
     }
-    let new_cursor = |cursor: Option<SyncCursor>| {
-        let new = cursor.map(|cursor| paths.cursor(&cursor, &folders));
-        new.transpose()
-    };
+    let settings = crate::local::account(s.store.as_ref(), account)?.settings;
+    let chosen = choice(&settings).map(|c| c.id);
+    plan.archive = folders
+        .iter()
+        .find(|(old, _)| Some(old) == chosen.as_ref())
+        .map(|(_, new)| new.clone());
+    let new_cursor = |cursor: SyncCursor| paths.cursor(cursor, &folders);
     plan.messages = paths.messages(&s.store.remote_ids(account)?, &folders);
-    plan.cursor = new_cursor(s.store.cursor(account)?)?;
-    let full = new_cursor(s.queue.full_sync(account)?.flatten())?;
+    plan.cursor = s.store.cursor(account)?.map(new_cursor);
+    let full = s.queue.full_sync(account)?.flatten().map(new_cursor);
     let ids = paths.messages(&s.queue.message_ids(account)?, &folders);
 
     let tx = s.queue.conn.transaction().db()?;
@@ -132,6 +187,7 @@ pub(crate) fn plan(
     )
     .db()?;
     tx.commit().db()?;
+    s.queue.renames_pending = true;
     Ok(folders)
 }
 
@@ -177,6 +233,44 @@ impl Queue {
         let mut read = self.conn.prepare_cached(&sql).db()?;
         let ids = read.query_map([account.0], |r| r.get(0)).db()?;
         ids.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// A plan that changes no id.
+    fn save_rename_plan(&mut self, account: AccountId, plan: &Plan) -> Result<()> {
+        let sql = "UPDATE folder_renames SET plan = ? WHERE account = ?";
+        self.conn
+            .execute(sql, params![json(plan)?, account.0])
+            .db()?;
+        self.renames_pending = true;
+        Ok(())
+    }
+
+    /// Does the saved plans in the store. Gives what the app has to know.
+    pub(crate) fn recover_renames(&mut self, store: &mut dyn Store) -> Result<Vec<Event>> {
+        if !self.renames_pending {
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        for (account, plan) in self.rename_plans()? {
+            let ends = match plan.apply(store, account) {
+                Ok(record) => {
+                    events.push(Event::ThreadsChanged { account });
+                    events.extend(record.then_some(Event::AccountChanged { account }));
+                    plan.ends
+                }
+                // The Account was removed.
+                Err(Error::NotFound(_)) => true,
+                Err(e) => return Err(e),
+            };
+            let sql = if ends {
+                "DELETE FROM folder_renames WHERE account = ?"
+            } else {
+                "UPDATE folder_renames SET plan = NULL WHERE account = ?"
+            };
+            self.conn.execute(sql, [account.0]).db()?;
+        }
+        self.renames_pending = false;
+        Ok(events)
     }
 
     fn rename_plans(&self) -> Result<Vec<(AccountId, Plan)>> {
