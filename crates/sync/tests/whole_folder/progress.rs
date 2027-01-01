@@ -118,15 +118,14 @@ async fn each_change_ends_with_all_its_emails() {
                 true => FolderChange::DeleteForever,
                 false => FolderChange::Move(world.folder(kind.travel()).await),
             };
-            // One is gone before its turn.
-            world.fake.script().server.remove("m300");
-            world.fake.seed(&[mail(300, &["INBOX"], UNREAD)]);
-            world.fake.script().server.remove("m300");
             let mut events = world.engine.events();
             let changed = world.change(from, change).await;
+            // Another device deletes one before its turn. Over IMAP only a sync knows that.
+            world.fake.script().server.remove("m300").unwrap();
             world.settle().await;
             let last = *news(&mut events).last().unwrap();
             let all = changed.emails;
+            assert_eq!(all, 600);
             assert_eq!(numbers(&last), (all, all, 0), "{kind:?}, {change:?}");
             assert!(last.ended);
             if let Some(undo) = changed.undo {
