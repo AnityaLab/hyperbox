@@ -24,7 +24,7 @@ impl Worker {
     pub(crate) async fn run_changes(&self) {
         let mut source = self.capabilities.subscribe();
         let mut backoff = Backoff::default();
-        let mut offline = false;
+        let mut failed = false;
         let mut batch = Batch::default();
         loop {
             while !self.two_lanes() {
@@ -42,7 +42,7 @@ impl Worker {
                 .store(matches!(sent, Ok(true)), Ordering::SeqCst);
             if let Ok(true) = sent {
                 backoff.reset();
-                offline = false;
+                failed = false;
                 self.report_changes(None);
                 continue;
             }
@@ -50,7 +50,7 @@ impl Worker {
             let deadline = match sent {
                 Ok(_) => {
                     backoff.reset();
-                    offline = false;
+                    failed = false;
                     self.report_changes(None);
                     if self.jobs_ask_for_sync.swap(false, Ordering::SeqCst) {
                         self.signals.wake.notify_one();
@@ -70,7 +70,12 @@ impl Worker {
                     self.signals.wake.notify_one();
                     continue;
                 }
-                Err(e) => self.wait_after_error(e, &mut backoff, &mut offline),
+                Err(e) => {
+                    log::warn!("account {}: actions: {e}", self.account.0);
+                    let first = !std::mem::replace(&mut failed, true);
+                    self.wait_after_error(e, first, &mut backoff).await;
+                    continue;
+                }
             };
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {}
@@ -79,35 +84,49 @@ impl Worker {
         }
     }
 
-    /// The time of the next try. The person sees the error, unless it does not count
-    /// (`Worker::end_group`): then the last sync failed, and the mail loop says why. Its next good
-    /// sync wakes this lane.
-    fn wait_after_error(
-        &self,
-        error: Error,
-        backoff: &mut Backoff,
-        offline: &mut bool,
-    ) -> Instant {
-        log::warn!("account {}: actions: {error}", self.account.0);
+    /// Waits for the next try. The person sees the error, unless it does not count
+    /// (`Worker::end_group`): then the last sync failed, and the mail loop says why. A good sync
+    /// after a failure ends the wait, and so does a new change. `first`: the last try worked.
+    async fn wait_after_error(&self, error: Error, first: bool, backoff: &mut Backoff) {
+        // A change that came while this try failed is no reason for the next one.
+        let kicked = self.signals.kick_changes.notified();
+        tokio::pin!(kicked);
+        if kicked.as_mut().enable() {
+            kicked.set(self.signals.kick_changes.notified());
+        }
+        // The mail looks once now, not at its next poll.
+        let look = || {
+            if self.state() == Some(AccountState::Idle) {
+                self.signals.wake.notify_one();
+            }
+        };
         if !error.is_transient() {
+            // Perhaps the keyring is locked: only the mail loop asks for it, once in a round, and a
+            // good sync says that it is open.
+            self.jobs_wait_for_keyring.store(true, Ordering::SeqCst);
             self.report_changes(Some(AccountState::Failed(error)));
-            return Instant::now() + self.poll;
+            if first {
+                look();
+            }
+            while tokio::time::timeout(self.poll, kicked.as_mut())
+                .await
+                .is_err()
+            {
+                look();
+            }
+            return;
         }
         if !self.jobs_wait_for_sync.load(Ordering::SeqCst) {
             self.report_changes(Some(AccountState::Offline(error.clone())));
         }
-        // The mail looks once now, not at its next poll.
-        if matches!(error, Error::Offline(_))
-            && !std::mem::replace(offline, true)
-            && self.state() == Some(AccountState::Idle)
-        {
-            self.signals.wake.notify_one();
+        if first && matches!(error, Error::Offline(_)) {
+            look();
         }
         let retry_after = match error {
             Error::Server { retry_after, .. } => retry_after,
             _ => None,
         };
-        Instant::now() + backoff.next(retry_after)
+        let _ = tokio::time::timeout(backoff.next(retry_after), kicked).await;
     }
 
     async fn next_send_of_changes(&self) -> Instant {

@@ -338,7 +338,9 @@ impl Worker {
                         jobs_until = Instant::now() + started.elapsed().min(self.poll);
                         sync_at = Instant::now() + self.poll();
                         self.report(AccountState::Idle);
-                        if stopped {
+                        let keyring = self.two_lanes()
+                            && self.jobs_wait_for_keyring.swap(false, Ordering::SeqCst);
+                        if stopped || keyring {
                             self.signals.kick_changes.notify_one();
                         }
                     }
@@ -416,6 +418,7 @@ impl Worker {
         // Connect before the jobs then: a keyring that is still locked asks the person once in
         // this round, not for the job and again for the sync.
         if sync_due
+            && !self.two_lanes()
             && self.jobs_wait_for_keyring.swap(false, Ordering::SeqCst)
             && let Err(e @ Error::Storage(_)) = self.connect().await
         {
@@ -710,6 +713,7 @@ impl Worker {
         if let Some(AccountState::Offline(_) | AccountState::Failed(_)) = reported.mail {
             reported.mail = Some(AccountState::Syncing);
             self.show(&mut reported);
+            self.signals.kick_changes.notify_one();
         }
     }
 

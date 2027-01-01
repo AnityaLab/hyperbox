@@ -952,7 +952,8 @@ async fn legacy_rejected_gmail_actions_recheck_both_fields_on_the_exact_message(
         ];
     }
     t.engine.wake(t.account);
-    run_for(10).await;
+    // The sync that runs began before the refusal: the next one asks.
+    run_for(130).await;
     let verified = t.find(1).await.1;
     assert!(verified.flags.seen && !verified.flags.starred);
     assert_eq!(verified.folders, [t.folder_id("Label_1").await]);

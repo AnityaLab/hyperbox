@@ -74,8 +74,11 @@ pub struct Script {
     /// A Message in the trash keeps its labels, except the Inbox, as on Gmail. A label does not
     /// list what is in the trash or Spam.
     pub trash_keeps_labels: bool,
-    /// `connect` says the server can only diff (`DeltaKind::FullDiff`); else it has a history.
+    /// `connect` says the server can only diff (`DeltaKind::FullDiff`).
     pub full_diff: bool,
+    /// `connect` says that it is an IMAP server (`DeltaKind::Qresync`): `engine::setup` sets it for
+    /// an IMAP Account. Else it has a history.
+    pub imap: bool,
     /// Moves that gave a Message a new id: (old, new).
     pub renames: Vec<(String, String)>,
     next_uid: u32,
@@ -532,6 +535,8 @@ impl MailSource for Fake {
             object_ids: matches!(s.ids, Ids::Stable | Ids::Silent),
             delta: if s.full_diff {
                 DeltaKind::FullDiff
+            } else if s.imap {
+                DeltaKind::Qresync
             } else {
                 DeltaKind::History
             },

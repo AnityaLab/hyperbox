@@ -290,7 +290,9 @@ fn wait_in_queue(t: &Setup, gmail: &FakeMailbox, n: u32, change: fn(String) -> A
     tx.commit().unwrap();
 }
 
-/// The wait for the quota, 50 units at 80 a second, does not keep the groups small.
+/// The wait for the quota, 50 units at 80 a second, does not keep the groups small. The reads that
+/// run at the same time use the quota too, which makes that wait uneven: the groups take some more
+/// requests to grow.
 #[tokio::test(flavor = "multi_thread")]
 async fn thousands_of_changes_are_a_few_requests() {
     let star = |remote_id| Action::SetFlags {
@@ -307,7 +309,7 @@ async fn thousands_of_changes_are_a_few_requests() {
         let sizes = gmail.mailbox().batches.clone();
         // The part of the quota that stays for the person can stop the growth at 768.
         let large = sizes.iter().any(|size| *size >= 500);
-        assert!(sizes.len() <= 20 && large, "{sizes:?}");
+        assert!(sizes.len() <= 30 && large, "{sizes:?}");
         let state = server(&gmail);
         let done = |l: &Vec<String>| l.iter().any(|l| l == "STARRED" || l == "TRASH");
         assert!(state.len() == 5000 && state.values().all(done));
