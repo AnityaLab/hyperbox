@@ -28,7 +28,7 @@ QtObject {
         open: openAccounts[a.id] === true, new: lookedAt.includes(a.id) ? 0 : a.new ?? 0 }))
 
     // The folders that are open: { account id: { a row's key: true } }, where the key of a row is
-    // its folder's id or its mailbox's key (`rowKey`). Kept between runs in the settings file, with
+    // its folder's id or its mailbox's key (`rowKey`), and "hidden" is the block of the hidden ones. Kept between runs in the settings file, with
     // the account's address as the marks are, because it is a choice of this computer's window. An
     // account without a choice shows what is inside its Inbox. Apart from `sidebarAccounts`, so a
     // folder that opens makes no account entry again.
@@ -69,11 +69,23 @@ QtObject {
         saved[markKey(entry)] = Object.keys(now)
         branches.open = JSON.stringify(saved)
     }
-    // Opens the account's group and each folder around this one, so its row shows.
+    // The folder that the person hides or shows, for the panel (`Sidebar.asked`).
+    property var asked: null
+    // Opens what this folder is in, so its row shows: a hidden one is in the block of the hidden ones.
     function reveal(account, folder) {
+        const hidden = nav.accounts.find(a => a.id === account)?.rows.some(row => row.id === folder && row.hidden)
+        if (!hidden) return openAround(account, folder)
+        openGroup(account)
+        if (!openFolders[account]?.hidden) setBranches(account, ["hidden"], true)
+    }
+    function openGroup(account) {
+        if (!openAccounts[account]) openAccounts = Object.assign({}, openAccounts, { [account]: true })
+    }
+    // Opens the account's group and each folder around this one.
+    function openAround(account, folder) {
         const rows = new Map((nav.accounts.find(a => a.id === account)?.rows ?? []).map(row => [rowKey(row), row]))
         if (!rows.has(String(folder))) return
-        if (!openAccounts[account]) openAccounts = Object.assign({}, openAccounts, { [account]: true })
+        openGroup(account)
         const around = []
         for (let key = rows.get(String(folder)).parent; key && !around.includes(key); key = rows.get(key)?.parent)
             around.push(key)
@@ -89,7 +101,7 @@ QtObject {
             const keys = saved[markKey(a)]
             if (!keys) continue
             const rows = new Set((a.rows ?? []).map(rowKey))
-            kept[markKey(a)] = a.listed ? keys.filter(key => rows.has(key)) : keys
+            kept[markKey(a)] = a.listed ? keys.filter(key => key === "hidden" || rows.has(key)) : keys
         }
         const text = JSON.stringify(kept)
         if (text !== branches.open) branches.open = text

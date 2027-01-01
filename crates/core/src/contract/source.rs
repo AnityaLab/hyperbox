@@ -284,6 +284,9 @@ pub struct MailCapabilities {
     pub draft_mirror: bool,
     /// `sync` can give a [`Change::Summary`], and [`MailSource::body`] gives its body later.
     pub body_on_demand: bool,
+    /// The provider keeps which Folders are hidden, and [`MailSource::set_hidden`] changes it
+    /// (contract v28).
+    pub hide_folder: bool,
 }
 
 /// How the server tells what changed since the last sync.
@@ -534,6 +537,22 @@ pub trait MailSource: Send + Sync {
         Box::pin(async {
             Err(super::Error::Rejected(
                 "This account cannot list a folder.".into(),
+            ))
+        })
+    }
+
+    /// Hides `folder` (a `RemoteFolder::remote_id`) at the provider, or shows it (contract v28).
+    /// It changes only this Folder: each other one that [`MailSource::folders`] gave as shown
+    /// stays shown, also when the provider can only say it for all of them together. A Folder
+    /// that already is so is no error. The Inbox and a Folder with a role are `Rejected`; one that
+    /// the server does not have is [`Error::NotFound`](super::Error::NotFound). A call that was cut
+    /// off can have changed other Folders: the engine then compares them and puts them back. The
+    /// default is `Rejected`.
+    fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
+        let _ = (folder, hidden);
+        Box::pin(async {
+            Err(super::Error::Rejected(
+                "This account cannot hide a folder.".into(),
             ))
         })
     }

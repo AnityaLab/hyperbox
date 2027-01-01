@@ -661,6 +661,12 @@ AppFrame {
         function onNotice(text) { compose.notify(text) }
         function onAccountsJsonChanged() { reader.refreshAccounts() }
         function onFilingRefused(filing) { folderToasts.refused(JSON.parse(filing)) }
+        function onFolderRefused(json) {
+            const { account, folder, name, hidden, provider } = JSON.parse(json)
+            const row = root.nav.accounts.find(a => a.id === account)?.rows.find(row => row.id === folder) ?? { id: folder, label: name }
+            sidebarState.asked = { account, key: String(folder), hidden: !hidden }
+            folderToasts.hideRefused(account, row, hidden, provider)
+        }
         function onThreadsMarked(mark, changed, undo) { root.offerUndoMark(mark, changed, undo) }
         function onActionCompleted(text) { compose.showToast({message: text, icon: "check"}) }
     }
@@ -1270,6 +1276,22 @@ AppFrame {
         return [{ label: qsTr("Open all groups"), icon: "chevron-down", run: () => setAll(true) },
                 { label: qsTr("Close all groups"), icon: "chevron-right", run: () => setAll(false) }]
     }
+    // The commands of the folder on screen, for the palette: the same as in its menu.
+    function folderMenuItems() {
+        return FolderCommands.of(folderRow).map(({ label, icon, command }) => ({ label, icon,
+            kbd: Keymap.hint("folders.hide"), run: () => runFolderCommand(scope, folderRow, command) }))
+    }
+    function runFolderCommand(account, row, command) {
+        const hidden = command.id === "hide"
+        hideFolders(account, row, command.folders, hidden)
+        folderToasts.hidden(account, row, command.folders, hidden)
+    }
+    // Hides or shows `folders`, which are the folder of `row` and the ones that go with it.
+    function hideFolders(account, row, folders, hidden) {
+        sidebarState.asked = { account, key: String(row.id), hidden }
+        if (!hidden) sidebarState.openAround(account, row.id)
+        MailService.hideFolders(account, JSON.stringify(folders), hidden)
+    }
 
     KeyAction { action: "mail.goInbox"; enabled: root.mailKeys; onActivated: root.go(-1, "inbox") }
     KeyAction { action: "mail.goStarred"; enabled: root.mailKeys; onActivated: root.goHere("starred") }
@@ -1277,6 +1299,11 @@ AppFrame {
     KeyAction { action: "mail.goDrafts"; enabled: root.mailKeys; onActivated: root.goHere("drafts") }
     KeyAction { action: "mail.goArchive"; enabled: root.mailKeys; onActivated: root.go(root.scope, "archive") }
     KeyAction { action: "mail.goFolders"; enabled: root.mailKeys; onActivated: root.focusFolders() }
+    KeyAction {
+        action: "folders.hide"
+        enabled: root.mailKeys && (root.folderRow?.menu ?? []).length > 0
+        onActivated: root.folderMenuItems()[0].run()
+    }
     Instantiator {
         model: 9
         delegate: KeyAction {
@@ -1885,6 +1912,8 @@ AppFrame {
                 openFolders: root.openFolders
                 panelLeaves: root.compact
                 folderError: inbox.folderError
+                asked: sidebarState.asked
+                onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
                 onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)
                 onAccountToggled: (index, open) => root.setOpen(root.nav.accounts[index].id, open)
             }
@@ -2059,6 +2088,8 @@ AppFrame {
                 openFolders: root.openFolders
                 panelLeaves: true
                 folderError: inbox.folderError
+                asked: sidebarState.asked
+                onFolderCommand: (account, row, command) => root.runFolderCommand(account, row, command)
                 startAt: overlay.scrolled
                 Component.onDestruction: overlay.scrolled = scrolled
                 onBranchToggled: (account, keys, open) => root.setBranches(account, keys, open)

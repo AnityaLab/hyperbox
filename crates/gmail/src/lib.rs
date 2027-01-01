@@ -162,6 +162,16 @@ impl GmailSource {
         Ok(labels::listed(&list.labels))
     }
 
+    async fn set_label_hidden(&self, id: &str, hidden: bool) -> Result<()> {
+        if labels::is_system_id(id) {
+            return Err(Error::Rejected("Gmail keeps its own labels".into()));
+        }
+        let visibility = if hidden { "labelHide" } else { "labelShow" };
+        // Only this field: `messageListVisibility` is about the label on each message.
+        let change = serde_json::json!({ "labelListVisibility": visibility });
+        self.api.patch_unread(&["labels", id], &change).await
+    }
+
     async fn sync_changes(&self, since: Option<&SyncCursor>, limit: usize) -> Result<Changes> {
         // A first sync goes on only in the form it started with: a `full` cursor after a window
         // was set (or the other way round) starts again.
@@ -384,6 +394,7 @@ impl MailSource for GmailSource {
             server_search: true,
             draft_mirror: true,
             body_on_demand: true,
+            hide_folder: true,
         })))
     }
 
@@ -399,6 +410,10 @@ impl MailSource for GmailSource {
 
     fn folders(&self) -> BoxFuture<'_, Result<Vec<RemoteFolder>>> {
         Box::pin(self.list_folders())
+    }
+
+    fn set_hidden<'a>(&'a self, folder: &'a str, hidden: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.set_label_hidden(folder, hidden))
     }
 
     fn sync<'a>(

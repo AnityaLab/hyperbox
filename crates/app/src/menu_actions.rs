@@ -49,6 +49,8 @@ struct Choice {
     /// The names in its path, its own as the last.
     path: Vec<String>,
     role: &'static str,
+    /// The picker names it only when the person types it.
+    hidden: bool,
     /// Why no mail can move to it: `never` for Sent and Drafts, `readOnly`, `unopened`; else empty.
     off: &'static str,
 }
@@ -62,9 +64,9 @@ fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) 
         .flat_map(|(role, _)| folders.iter().filter(|f| f.role == Some(*role)));
     let rows = mailbox::rows(folders);
     // A folder with a role is a top row of the sidebar, wherever the server has it.
-    let levels: HashMap<FolderId, usize> = rows
+    let shown: HashMap<FolderId, &mailbox::Row> = rows
         .iter()
-        .filter_map(|r| Some((r.folder?.id, r.path.len())))
+        .filter_map(|r| Some((r.folder?.id, r)))
         .collect();
     let own = rows.iter().filter_map(|r| r.folder);
     with_role
@@ -81,13 +83,15 @@ fn choices(folders: &[Folder], account: &Account, unopened: &HashSet<FolderId>) 
                 ""
             };
             let names = paths.names(f);
-            let above = names.len() - levels.get(&f.id).copied().unwrap_or(1);
+            let row = shown.get(&f.id);
+            let above = names.len() - row.map_or(1, |r| r.path.len());
             let path = names[above..].iter().map(|n| (*n).to_owned()).collect();
             let id = f.id;
             Some(Choice {
                 id,
                 path,
                 role,
+                hidden: row.is_some_and(|r| r.hidden),
                 off,
             })
         })
@@ -185,8 +189,7 @@ impl AccountFacts {
 
     /// The list of Folders for QML.
     fn choices(&self) -> Value {
-        let choice =
-            |c: &Choice| json!({ "id": c.id, "path": c.path, "role": c.role, "off": c.off });
+        let choice = |c: &Choice| json!({ "id": c.id, "path": c.path, "role": c.role, "hidden": c.hidden, "off": c.off });
         self.choices.iter().map(choice).collect()
     }
 
@@ -645,6 +648,25 @@ mod tests {
     }
 
     #[test]
+    fn a_move_names_the_folders_that_the_sidebar_hides() {
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let mut bills = folder(2, "Bills", None);
+        bills.hidden = true;
+        let mut sent = folder(3, "Sent", Some(FolderRole::Sent));
+        sent.hidden = true;
+        let hidden: Vec<_> = choices(
+            &[folder(1, "Travel", None), bills, sent],
+            &account,
+            &HashSet::new(),
+        )
+        .into_iter()
+        .filter(|c| c.hidden)
+        .map(|c| c.path)
+        .collect();
+        assert_eq!(hidden, [["Bills"]]);
+    }
+
+    #[test]
     fn a_thread_says_where_the_messages_that_can_move_are() {
         let places = [&["INBOX"][..], &["INBOX"], &["Travel"], &["Trash"]];
         let world = World::new(&places.map(|names| (0, names, true, false)));
@@ -949,12 +971,12 @@ mod tests {
         assert_eq!(
             menu["folders"],
             json!([
-                {"id": inbox, "path": ["Inbox"], "role": "inbox", "off": ""},
-                {"id": id("Sent"), "path": ["Sent"], "role": "sent", "off": "never"},
-                {"id": id("Drafts"), "path": ["Drafts"], "role": "drafts", "off": "never"},
-                {"id": id("Bills"), "path": ["Bills"], "role": "", "off": ""},
-                {"id": travel, "path": ["Travel"], "role": "", "off": ""},
-                {"id": id("2026"), "path": ["Travel", "2026"], "role": "", "off": ""}
+                {"id": inbox, "path": ["Inbox"], "role": "inbox", "hidden": false, "off": ""},
+                {"id": id("Sent"), "path": ["Sent"], "role": "sent", "hidden": false, "off": "never"},
+                {"id": id("Drafts"), "path": ["Drafts"], "role": "drafts", "hidden": false, "off": "never"},
+                {"id": id("Bills"), "path": ["Bills"], "role": "", "hidden": false, "off": ""},
+                {"id": travel, "path": ["Travel"], "role": "", "hidden": false, "off": ""},
+                {"id": id("2026"), "path": ["Travel", "2026"], "role": "", "hidden": false, "off": ""}
             ])
         );
         assert_eq!(unread_targets(&before, first).unwrap(), [last]);

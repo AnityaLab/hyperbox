@@ -46,8 +46,10 @@ Item {
     }
     FolderPath {
         id: path
-        anchors { right: sign.left; rightMargin: root.share > 0 ? 0 : root.used - width; verticalCenter: sign.verticalCenter }
+        anchors { right: sign.left; rightMargin: root.share > 0 ? 0 : root.used - width; top: sign.top }
         width: Math.max(0, (root.share > 0 ? root.full : root.given) - root.step)
+        // A path with a sign is as high as the sign: its words stay on the line of the name.
+        height: pieces.length > 1 ? sign.height : implicitHeight
         quietColor: Theme.fgSubtle
         color: Theme.fgSubtle
         parts: root.parts

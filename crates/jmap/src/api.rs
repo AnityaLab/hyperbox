@@ -125,6 +125,12 @@ impl Api {
         })
     }
 
+    /// The server subscribes a user to each new mailbox, as Fastmail does. Another one can give
+    /// `isSubscribed: false` to a mailbox that nobody ever hid (Stalwart).
+    pub(crate) fn subscribes_new_mailboxes(&self) -> bool {
+        self.hosts.of_known_provider()
+    }
+
     /// The session, read again from the server.
     pub(crate) async fn fetch_session(&self) -> Result<Arc<Session>> {
         self.fetch_session_in(Lane::Sync).await
