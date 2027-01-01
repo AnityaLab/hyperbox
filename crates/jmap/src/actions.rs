@@ -1,6 +1,5 @@
-//! Changes to messages: read, flag, answered, move, archive and trash, many of them in one
-//! `Email/set` (RFC 8621 §4.6); the permanent delete of one; and a copy stored in a mailbox
-//! (`Email/import`).
+//! Changes to messages: read, flag, answered, move, archive, trash and permanent delete, many of
+//! them in one `Email/set` (RFC 8621 §4.6); and a copy stored in a mailbox (`Email/import`).
 //!
 //! - The updates of one `Email/set` are independent of each other (RFC 8620 §5.3): the server can
 //!   refuse one Email and change the others, and its answer names each of them.
@@ -32,7 +31,7 @@ use crate::api::{Api, Body, Call};
 use crate::session::is_id;
 use crate::{error, folders, sync};
 
-/// The looks at an Email right before its delete. Each change of mail in the account after a
+/// The looks at some Emails right before their delete. Each change of mail in the account after a
 /// look, also a new message, needs a new one.
 const LOOKS: usize = 5;
 
@@ -69,7 +68,14 @@ async fn change(api: &Api, actions: &[Action], lane: Lane, results: &mut Results
     // Found again for each call: another client can replace the Trash.
     let mut trash_folder = None;
     let mut updates = Vec::new();
+    let mut deletes = Vec::new();
     for (at, action) in actions.iter().enumerate() {
+        // Two changes of one Email keep their order.
+        if matches!(action, Action::Delete { .. }) {
+            update(api, &std::mem::take(&mut updates), lane, results).await?;
+        } else {
+            delete_forever(api, &std::mem::take(&mut deletes), lane, results).await?;
+        }
         let (id, patch) = match action {
             Action::SetFlags { remote_id, changes } => (remote_id, Ok(flags(changes))),
             Action::Move {
@@ -88,8 +94,11 @@ async fn change(api: &Api, actions: &[Action], lane: Lane, results: &mut Results
                 )
             }
             Action::Delete { remote_id } => {
-                update(api, &std::mem::take(&mut updates), lane, results).await?;
-                results[at] = Some(or_stop(delete_forever(api, remote_id).await)?);
+                if is_id(remote_id) {
+                    deletes.push((at, remote_id.as_str()));
+                } else {
+                    results[at] = Some(Err(Error::Invalid("not a JMAP message id".into())));
+                }
                 continue;
             }
         };
@@ -104,7 +113,8 @@ async fn change(api: &Api, actions: &[Action], lane: Lane, results: &mut Results
             Ok(patch) => updates.push(Update { at, id, patch }),
         }
     }
-    update(api, &updates, lane, results).await
+    update(api, &updates, lane, results).await?;
+    delete_forever(api, &deletes, lane, results).await
 }
 
 /// An error that stops the account ends the call; any other one is the action's own.
@@ -191,41 +201,110 @@ fn read(answer: &Value, part: &[Update<'_>], results: &mut Results) {
     }
 }
 
-/// Destroys an Email that is only in the Trash or in Spam. One that is also in another mailbox
-/// only leaves these two, and one that is in neither stays.
+/// Destroys the Emails that are only in the Trash or in Spam. One that is also in another mailbox
+/// only leaves these two, and one that is in neither stays. Each id comes with the place of its
+/// result.
 ///
 /// The change names the state of the look (`ifInState`). When any mail of the account changed after
 /// it, the server refuses the whole change, and Hyperbox looks again. So an Email that leaves the
 /// Trash right before its delete stays.
-async fn delete_forever(api: &Api, id: &str) -> Result<Applied> {
-    if !is_id(id) {
-        return Err(Error::Invalid("not a JMAP message id".into()));
+///
+/// A part that the server refuses goes again in two halves, as in [`update`].
+async fn delete_forever(
+    api: &Api,
+    deletes: &[(usize, &str)],
+    lane: Lane,
+    results: &mut Results,
+) -> Result<()> {
+    if deletes.is_empty() {
+        return Ok(());
     }
-    let bins = folders::trash_and_spam(api).await?;
-    let session = api.session_in(Lane::Now).await?;
-    for _ in 0..LOOKS {
-        let (state, mailboxes) = sync::look(api, &session.account, id).await?;
-        let Some(mailboxes) = mailboxes else {
-            return Ok(Applied::Gone);
-        };
-        let (leaves, stays): (Vec<_>, Vec<_>) =
-            mailboxes.into_iter().partition(|m| bins.contains(m));
-        if leaves.is_empty() {
-            return Ok(Applied::Unchanged);
+    let bins = match or_stop(folders::trash_and_spam(api, lane).await)? {
+        Ok(bins) => bins,
+        Err(error) => {
+            for (at, _) in deletes {
+                results[*at] = Some(Err(error.clone()));
+            }
+            return Ok(());
         }
-        let mut args = if stays.is_empty() {
-            json!({ "destroy": [id] })
-        } else {
-            json!({ "update": { id: moved(&[], &leaves)? } })
-        };
-        args["accountId"] = json!(session.account);
-        args["ifInState"] = json!(state);
+    };
+    // The parts that are left, the first one last.
+    let mut parts = vec![deletes];
+    while let Some(part) = parts.pop() {
+        let session = api.session_in(lane).await?;
+        let fits = session.limits.objects.min(session.limits.set_objects);
+        if part.len() > fits.max(1) {
+            let (now, later) = part.split_at(fits.max(1));
+            parts.extend([later, now]);
+            continue;
+        }
+        match delete_part(api, &session.account, &bins, part, lane, results).await {
+            Ok(()) => {}
+            Err(error) if stops_account(&error) || matches!(error, Error::Server { .. }) => {
+                return Err(error);
+            }
+            Err(error) if part.len() == 1 => results[part[0].0] = Some(Err(error)),
+            Err(_) => {
+                let (first, second) = part.split_at(part.len() / 2);
+                parts.extend([second, first]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One look and one `Email/set`, again while the mail of the account changes between the two.
+async fn delete_part(
+    api: &Api,
+    account: &str,
+    bins: &[String],
+    part: &[(usize, &str)],
+    lane: Lane,
+    results: &mut Results,
+) -> Result<()> {
+    let mut ids: Vec<String> = part.iter().map(|(_, id)| (*id).to_owned()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for _ in 0..LOOKS {
+        let (state, found) = sync::look(api, account, &ids, lane).await?;
+        let mut destroy = Vec::new();
+        let mut update = Map::new();
+        let mut asked = Vec::new();
+        for &(at, id) in part {
+            let Some(mailboxes) = found.get(id) else {
+                results[at] = Some(Ok(Applied::Gone));
+                continue;
+            };
+            let (leaves, stays): (Vec<_>, Vec<_>) =
+                (mailboxes.iter().cloned()).partition(|m| bins.contains(m));
+            if leaves.is_empty() {
+                results[at] = Some(Ok(Applied::Unchanged));
+                continue;
+            }
+            if !stays.is_empty() {
+                update.insert(id.to_owned(), moved(&[], &leaves)?);
+            } else if !destroy.contains(&id) {
+                destroy.push(id);
+            }
+            asked.push((at, id));
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
         let set = Call {
             name: "Email/set",
-            args,
+            args: json!({
+                "accountId": account,
+                "ifInState": state,
+                "destroy": destroy,
+                "update": update,
+            }),
         };
-        if let Some(answer) = api.set_in_state(set, Lane::Now).await? {
-            return deleted(&answer, id);
+        if let Some(answer) = api.set_in_state(set, lane).await? {
+            for (at, id) in asked {
+                results[at] = Some(deleted(&answer, id));
+            }
+            return Ok(());
         }
     }
     Err(Error::Server {

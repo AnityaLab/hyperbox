@@ -1590,12 +1590,8 @@ fn decide_held(
                 released = true;
                 continue;
             }
-            let jobs = s.queue.drop_held(account, marker)?;
             let gone = found.is_some_and(|found| found.is_empty());
-            let after = jobs.iter().rev();
-            dropped += after
-                .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
-                .count();
+            dropped += not_done(&s.queue.drop_held(account, marker, gone)?, gone);
             continue;
         }
         let matches: HashSet<&str> = found
@@ -1607,9 +1603,11 @@ fn decide_held(
             })
             .map(|f| f.remote_id.as_str())
             .collect();
+        // Here the permanent deletes are those of Messages that the store never had.
+        let gone = matches.is_empty();
         let mut matches = matches.into_iter();
         let (Some(one), None) = (matches.next(), matches.next()) else {
-            dropped += s.queue.drop_held(account, marker)?.len();
+            dropped += not_done(&s.queue.drop_held(account, marker, gone)?, gone);
             continue;
         };
         // Not the state of the page that named it: the person can have changed the Message since.
@@ -1639,13 +1637,22 @@ fn decide_held(
     Ok((released, dropped))
 }
 
+/// How many of the dropped `jobs` of one Message to report. When the Message is `gone`, its
+/// permanent delete is done, and so are the changes before it.
+fn not_done(jobs: &[Action], gone: bool) -> usize {
+    let after = jobs.iter().rev();
+    after
+        .take_while(|job| !(gone && matches!(job, Action::Delete { .. })))
+        .count()
+}
+
 /// Drops the held jobs of a Message that has its new id. The store shows them, so it goes back to
 /// what the server has. Returns the number of jobs.
 fn drop_found(s: &mut State, account: AccountId, marker: &Marker) -> Result<usize> {
     let remote = &marker.remote_id;
     let flags = s.queue.base_flags(account, remote)?;
     let folders = s.queue.base_folders(account, remote)?;
-    let dropped = s.queue.drop_held(account, marker)?.len();
+    let dropped = s.queue.drop_held(account, marker, false)?.len();
     if dropped == 0 {
         return Ok(0);
     }

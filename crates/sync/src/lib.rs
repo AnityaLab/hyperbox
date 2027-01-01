@@ -63,7 +63,9 @@ mod outcomes;
 pub use outcomes::{OutboxEnd, OutboxOutcome, SyncedCopy};
 mod pace;
 mod previews;
+mod progress;
 pub use previews::OutboxPreview;
+pub use progress::LargeChange;
 mod queue;
 mod scheduled;
 pub use queue::VERSION as QUEUE_SCHEMA_VERSION;
@@ -292,6 +294,9 @@ pub enum Event {
         account: AccountId,
         messages: Vec<(MessageId, Option<Timestamp>)>,
     },
+    /// How far a change of a whole folder is: after its start, a few times in a second while it
+    /// goes, and once with [`LargeChange::ended`]. Read the others with [`Engine::large_changes`].
+    LargeChange(LargeChange),
     /// The Account's Threads changed in the store: reload the lists that show them.
     ThreadsChanged {
         account: AccountId,
@@ -680,6 +685,7 @@ impl Engine {
             jobs_ask_for_sync: Default::default(),
             jobs_wait_for_keyring: Default::default(),
             pace: Default::default(),
+            told: Default::default(),
             refused: Default::default(),
             unopened: Default::default(),
             new_folders: Default::default(),
@@ -1208,7 +1214,7 @@ impl Engine {
             .db
             .call(move |s| {
                 let db::State { store, queue } = s;
-                queue.delete_forever(store.as_mut(), &messages, &[])
+                queue.delete_forever(store.as_mut(), &messages, &[], None)
             })
             .await?;
         for account in deleted.accounts {
@@ -1245,6 +1251,14 @@ impl Engine {
         let changed = self.worker(id.account)?.undo_folder_change(id).await?;
         self.changed(id.account);
         Ok(changed)
+    }
+
+    /// The changes of whole folders that a server has not finished, of every account, the oldest
+    /// first; also the ones of before a restart. [`Event::LargeChange`] says each news, and the
+    /// end. The Undo of a change ends it here, and is none itself.
+    pub async fn large_changes(&self) -> Result<Vec<LargeChange>> {
+        let changes = self.inner.db.call(|s| s.queue.large_changes(None)).await?;
+        Ok(changes.into_iter().filter(|c| !c.ended).collect())
     }
 
     /// Nobody can undo the change any more: its list goes. The change itself goes on.
@@ -1815,7 +1829,7 @@ impl Engine {
                     s.store.as_mut(),
                     account,
                     &job,
-                    edits::Resolution::Rejected,
+                    edits::Resolution::Rejected { gone: false },
                 )?;
                 Ok((account, reconcile))
             })

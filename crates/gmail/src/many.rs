@@ -30,7 +30,7 @@ use crate::wire::{BatchModify, LabelList, Message, Modify};
 /// The most ids that one `batchModify` takes.
 const MOST: usize = 1000;
 /// Single requests that are on their way at the same time, as many as the sync has.
-const TOGETHER: usize = 8;
+pub(crate) const TOGETHER: usize = 8;
 /// So many Messages at most are read to check a trash, when the first ones are gone.
 const LOOKS: usize = 3;
 /// So many refused parts whose Messages all went to the trash alone show that Gmail does not take
@@ -109,8 +109,8 @@ impl Default for TrashBatch {
 }
 
 /// The Messages of one change, each with the place of its result.
-type Part<'a> = &'a [(usize, &'a str)];
-type Results = [Option<Result<Applied>>];
+pub(crate) type Part<'a> = &'a [(usize, &'a str)];
+pub(crate) type Results = [Option<Result<Applied>>];
 
 impl GmailSource {
     /// One result for each action, in the same order. After an error that stops the account, or
@@ -138,9 +138,12 @@ impl GmailSource {
         let mut groups: Vec<(Change, Vec<(usize, &str)>)> = Vec::new();
         let mut deletes = Vec::new();
         for (at, action) in actions.iter().enumerate() {
-            let Ok((id, change)) = Change::of(action) else {
-                deletes.push(at);
-                continue;
+            let (id, change) = match Change::of(action) {
+                Ok(change) => change,
+                Err(id) => {
+                    deletes.push((at, id));
+                    continue;
+                }
             };
             match groups.iter_mut().find(|(known, _)| *known == change) {
                 Some((_, messages)) => messages.push((at, id)),
@@ -152,9 +155,8 @@ impl GmailSource {
                 self.change_many(change, part, lane, results).await?;
             }
         }
-        for at in deletes {
-            let result = self.apply_action(&actions[at]).await;
-            keep(results, at, result)?;
+        for part in deletes.chunks(MOST) {
+            self.delete_many(part, lane, results).await?;
         }
         Ok(())
     }
@@ -343,7 +345,7 @@ impl GmailSource {
 }
 
 /// An error that stops the account is for all Messages that are left, not for this one only.
-fn keep(results: &mut Results, at: usize, result: Result<Applied>) -> Result<()> {
+pub(crate) fn keep(results: &mut Results, at: usize, result: Result<Applied>) -> Result<()> {
     match result {
         Err(error) if stops_account(&error) => Err(error),
         result => {

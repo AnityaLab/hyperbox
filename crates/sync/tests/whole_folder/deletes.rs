@@ -1,0 +1,176 @@
+//! "Delete forever" of every email of the trash, in groups: what the person did not choose stays,
+//! also after a stop, a lost connection, a refusal and an account that is removed.
+
+use super::*;
+
+/// 100 emails of the trash here, and the others on the server only. The one with the number 9000
+/// is in the Inbox.
+async fn trash(kind: Kind, emails: u32) -> World {
+    let here = pages(1..=100, &[kind.trash()]);
+    let mut others = pages(101..=emails, &[kind.trash()]);
+    others.push(mail(9000, &["INBOX"], UNREAD));
+    World::new(kind, here, others).await
+}
+
+fn left(world: &World) -> usize {
+    world.fake.script().server.len()
+}
+
+async fn until_left(world: &World, wanted: std::ops::Range<usize>) {
+    for _ in 0..60_000 {
+        if wanted.contains(&left(world)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the server never had {wanted:?} emails");
+}
+
+/// Another device takes the last email out of the trash, and a new one comes into it.
+fn meanwhile(kind: Kind, world: &World, last: u32, want: &mut Mail) {
+    {
+        let mut script = world.fake.script();
+        let mut all = script.server.iter();
+        let (id, m) = all.find(|(_, m)| number_of(&m.raw) == last).unwrap();
+        let (id, mut moved) = (id.clone(), m.clone());
+        script.server.remove(&id);
+        moved.folders = vec!["INBOX".into()];
+        // Over IMAP a move gives a new id.
+        let id = if kind == Kind::Imap {
+            "moved".into()
+        } else {
+            id
+        };
+        script.server.insert(id, moved);
+    }
+    let trash = kind.trash();
+    world.fake.seed(&[mail(9001, &[trash], UNREAD)]);
+    want.insert(last, state(&["INBOX"], UNREAD));
+    want.insert(9000, state(&["INBOX"], UNREAD));
+    want.insert(9001, state(&[trash], UNREAD));
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_thousand_deletes_are_a_few_calls() {
+    for kind in KINDS {
+        let world = trash(kind, 5000).await;
+        let changed = world
+            .change(kind.trash(), FolderChange::DeleteForever)
+            .await;
+        assert_eq!((changed.emails, changed.not_here), (5000, 4900));
+        let mut want = Mail::new();
+        meanwhile(kind, &world, 5000, &mut want);
+        world.settle().await;
+        let sizes = world.fake.script().group_sizes.clone();
+        assert!(sizes.len() <= 20, "{kind:?}: {sizes:?}");
+        world.assert_all(&want, &format!("{kind:?}")).await;
+        assert_eq!(world.rows("deletes"), 0, "{kind:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cut {
+    Kill,
+    Restart,
+    Offline,
+    /// The server did the group, and the answer got lost.
+    Lost,
+    /// The server asks to wait.
+    Busy,
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_between_the_groups_deletes_only_the_chosen_ones() {
+    for kind in KINDS {
+        for cut in [Cut::Kill, Cut::Restart, Cut::Offline, Cut::Lost, Cut::Busy] {
+            let what = format!("{kind:?}, {cut:?}");
+            let mut world = trash(kind, 2500).await;
+            {
+                let mut s = world.fake.script();
+                s.apply_delay = Some(Duration::from_millis(200));
+                s.answer_delay = Some(Duration::from_millis(200));
+            }
+            world
+                .change(kind.trash(), FolderChange::DeleteForever)
+                .await;
+            // The server did a large group, and its answer is on the way.
+            until_left(&world, 2..1500).await;
+            let mut want = Mail::new();
+            meanwhile(kind, &world, 2500, &mut want);
+            match cut {
+                Cut::Kill => world.kill().await,
+                Cut::Restart => world.restart().await,
+                Cut::Offline => {
+                    world.fake.script().down = Some(Error::Offline("gone".into()));
+                    run_for(30).await;
+                    world.fake.script().down = None;
+                    world.engine.wake(world.account);
+                }
+                Cut::Lost => world.fake.script().lose_next_answer = true,
+                Cut::Busy => {
+                    let error = Error::Server {
+                        message: "slow down".into(),
+                        retry_after: Some(20),
+                    };
+                    world.fake.script().apply_answers.push_back(Err(error));
+                }
+            }
+            // After a stop, the ids of a group that the server did name nothing any more.
+            let mut events = world.engine.events();
+            world.settle().await;
+            world.assert_all(&want, &what).await;
+            assert_eq!(world.rows("deletes"), 0, "{what}");
+            while let Ok(event) = events.try_recv() {
+                let told = matches!(event, Event::DeleteRefused { .. }) || action_failed(&[event]);
+                assert!(!told, "{what}: every chosen email is gone");
+            }
+        }
+    }
+}
+
+/// The server refuses two emails for good: only these come back, and the person hears it once.
+#[tokio::test(start_paused = true)]
+async fn refused_emails_of_a_group_come_back_alone() {
+    for kind in KINDS {
+        let world = trash(kind, 600).await;
+        let mut events = world.engine.events();
+        for n in [50, 400] {
+            let refused = Error::Rejected("no permission".into());
+            let id = format!("m{n}");
+            world.fake.script().apply_errors.insert(id, refused);
+        }
+        world
+            .change(kind.trash(), FolderChange::DeleteForever)
+            .await;
+        world.settle().await;
+        let mut want = all(50..=50, &[kind.trash()], UNREAD);
+        want.extend(all(400..=400, &[kind.trash()], UNREAD));
+        want.insert(9000, state(&["INBOX"], UNREAD));
+        world.assert_all(&want, &format!("{kind:?}")).await;
+        let mut told = 0;
+        while let Ok(event) = events.try_recv() {
+            told += usize::from(matches!(event, Event::DeleteRefused { .. }));
+        }
+        assert_eq!(told, 1, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_account_ends_its_deletes() {
+    for kind in KINDS {
+        let world = trash(kind, 2500).await;
+        world.fake.script().apply_delay = Some(Duration::from_millis(200));
+        world
+            .change(kind.trash(), FolderChange::DeleteForever)
+            .await;
+        until_left(&world, 2..2400).await;
+        world.engine.remove_account(world.account).await.unwrap();
+        let stays = left(&world);
+        assert!(stays > 1);
+        run_for(600).await;
+        assert_eq!(left(&world), stays, "{kind:?}: nothing goes out any more");
+        for table in ["actions", "deletes", "action_bases"] {
+            assert_eq!(world.rows(table), 0, "{kind:?}: {table}");
+        }
+    }
+}

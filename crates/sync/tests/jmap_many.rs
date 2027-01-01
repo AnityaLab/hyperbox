@@ -185,9 +185,11 @@ async fn the_last_folder_comes_back_when_the_server_refuses() {
     let mut events = Vec::new();
     wait("the email is in Travel again", async || {
         events.extend(t.events());
-        action_failed(&events) && in_travel(&t).await.len() == 1
+        // The next sync brings what the other device did.
+        action_failed(&events)
+            && in_travel(&t).await.len() == 1
+            && inbox(&t).await.len() == EMAILS - 1
     })
     .await;
-    assert_eq!(inbox(&t).await.len(), EMAILS - 1);
     assert_eq!(in_mailbox(&server, "mb-travel"), 1);
 }

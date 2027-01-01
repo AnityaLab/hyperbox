@@ -46,6 +46,8 @@
 //!   `GET /me/mailFolders/{id}/messages` takes `$filter=internetMessageId eq '…'`, and
 //!   without it lists the folder's messages in pages (`$top`, `$skip`), or its unread ones with
 //!   `$filter=receivedDateTime ge {time} and isRead eq false` and `$orderby=receivedDateTime`.
+//! - `POST /$batch`: at most 20 parts, each with its own headers and answer, in any order
+//!   ([`MailState::part_faults`], [`MailState::batches`], [`MailState::lost_batches`]).
 //! - A `POST` without `Content-Length` (and not chunked) is a 411 `LengthRequired`, as Graph
 //!   answers it before it reads the token (checked on graph.microsoft.com, 2026-12-14).
 //! - Faults: queued answers (a 429 with `Retry-After`, a 503) for the next requests, whatever
@@ -56,7 +58,7 @@
 //! Links are written on `graph.microsoft.com`, as Graph writes them; the client sends them to
 //! this server. Every address is example.com and the token is a test value.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
@@ -258,6 +260,12 @@ pub struct MailState {
     pub seen: Vec<Seen>,
     /// The requests for a page of a folder's message list.
     pub lists: ListPages<MailState>,
+    /// The `$batch` requests: each one counts as a page.
+    pub batches: ListPages<MailState>,
+    /// The next this many `$batch` requests do their parts, and then the connection ends.
+    pub lost_batches: usize,
+    /// The answer to every part of a `$batch` about the message with this id.
+    pub part_faults: BTreeMap<String, Fault>,
     rounds: Vec<Round>,
     /// Delta tokens: the folder, the version and the round's received edge.
     deltas: HashMap<String, (String, u64, Option<String>)>,
@@ -545,6 +553,9 @@ impl Respond for Responder {
             return template;
         }
         let path = request.url.path();
+        if path == "/v1.0/$batch" {
+            return batch(&mut state, request, header("authorization"));
+        }
         let lists = request.method.as_str() == "GET"
             && path.contains("/mailFolders/")
             && path.ends_with("/messages");
@@ -572,6 +583,82 @@ impl Respond for Responder {
 }
 
 type Reply = (u16, Vec<(&'static str, String)>, Value);
+
+/// `POST /$batch`: the parts one after the other, and their answers from the last to the first.
+fn batch(
+    state: &mut MailState,
+    request: &Request,
+    authorization: Option<String>,
+) -> ResponseTemplate {
+    let refused = state.batches.ask().map(Refusal::status);
+    match refused {
+        Some(Some((status, wait))) => {
+            let answer = ResponseTemplate::new(status).set_body_json(json!({}));
+            return match wait {
+                Some(seconds) => answer.insert_header("Retry-After", seconds.to_string().as_str()),
+                None => answer,
+            };
+        }
+        Some(None) => return cut(ResponseTemplate::new(200)),
+        None => {}
+    }
+    if let Some((status, headers, body)) = fault_or_no_token(state, authorization) {
+        let answer = ResponseTemplate::new(status).set_body_json(body);
+        return (headers.into_iter()).fold(answer, |answer, (name, value)| {
+            answer.insert_header(name, value.as_str())
+        });
+    }
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+    let parts = body["requests"].as_array().cloned().unwrap_or_default();
+    let ids: HashSet<&str> = parts.iter().filter_map(|p| p["id"].as_str()).collect();
+    if parts.is_empty() || parts.len() > 20 || ids.len() != parts.len() {
+        return ResponseTemplate::new(400).set_body_json(error(400, "BadRequest").2);
+    }
+    let mut responses: Vec<Value> = (parts.iter())
+        .map(|part| {
+            let (status, headers, body) = batch_part(state, request, part);
+            let headers: HashMap<_, _> = headers.into_iter().collect();
+            json!({ "id": part["id"], "status": status, "headers": headers, "body": body })
+        })
+        .collect();
+    responses.reverse();
+    let answer = ResponseTemplate::new(200).set_body_json(json!({ "responses": responses }));
+    let lost = state.lost_batches > 0;
+    state.lost_batches = state.lost_batches.saturating_sub(1);
+    if let Some(change) = state.batches.change() {
+        change(state);
+    }
+    if lost { cut(answer) } else { answer }
+}
+
+fn batch_part(state: &mut MailState, batch: &Request, part: &Value) -> Reply {
+    let mut request = batch.clone();
+    let path = part["url"].as_str().filter(|url| url.starts_with("/me/"));
+    let method = part["method"].as_str().and_then(|m| m.parse().ok());
+    let (Some(path), Some(method)) = (path, method) else {
+        return error(400, "BadRequest");
+    };
+    request.url.set_path(&format!("/v1.0{path}"));
+    request.method = method;
+    request.body = part
+        .get("body")
+        .map_or_else(Vec::new, |b| b.to_string().into_bytes());
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if let Some(fault) = segments.get(4).and_then(|id| state.part_faults.get(*id)) {
+        let (status, _, body) = error(fault.status, fault.code.unwrap_or("Fault"));
+        let wait = fault
+            .retry_after
+            .map(|seconds| ("Retry-After", seconds.into()));
+        return (status, wait.into_iter().collect(), body);
+    }
+    // Outlook gives and takes the ids that stay only with this header, which the batch does not
+    // pass on.
+    if part["headers"]["Prefer"] != r#"IdType="ImmutableId""# {
+        return error(404, "ErrorItemNotFound");
+    }
+    let segments: Vec<&str> = std::iter::once("v1.0").chain(segments).collect();
+    write::answer(state, &request, &segments).unwrap_or_else(|| error(405, "ErrorInvalidRequest"))
+}
 
 fn ok(body: Value) -> Reply {
     (200, Vec::new(), body)

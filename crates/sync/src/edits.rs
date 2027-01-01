@@ -17,6 +17,7 @@ use crate::delta::{self, Places};
 use crate::finished;
 use crate::jobs::{self, Job, Marker, Queued, Target};
 use crate::local::Mailbox;
+use crate::progress::Ended;
 use crate::queue::{Db, Queue, json, parse};
 
 pub const SCHEMA: &str = "
@@ -73,7 +74,21 @@ pub enum AfterMove {
 
 pub enum Resolution {
     Accepted(Option<AfterMove>),
-    Rejected,
+    /// The local change goes back. `gone`: the server refused it because it has no such Message any
+    /// more.
+    Rejected {
+        gone: bool,
+    },
+}
+
+impl Resolution {
+    /// What the large change of the job counts.
+    pub(crate) fn ended(&self) -> Ended {
+        match self {
+            Self::Accepted(_) | Self::Rejected { gone: true } => Ended::Done,
+            Self::Rejected { gone: false } => Ended::Refused,
+        }
+    }
 }
 
 /// A server answer that gave the Message a new identity, in the store.
@@ -118,6 +133,9 @@ pub struct Intent {
 struct Submit {
     header: Option<String>,
     action: Action,
+    /// The large change that it belongs to ([`crate::progress`], which reads this name).
+    #[serde(default)]
+    change: Option<i64>,
     /// What the server has now. `None`: the store does not have the Message, and `folders` are the
     /// ones that Hyperbox knows of.
     flags: Option<Flags>,
@@ -172,6 +190,7 @@ impl Submit {
         let target = Target {
             remote_id,
             header: self.header,
+            change: self.change,
         };
         jobs::add_action(conn, account, &target, self.action)?;
         prune(conn, account, &target.remote_id)
@@ -208,6 +227,7 @@ impl Intent {
             submit: Some(Submit {
                 header: meta.message_id.clone(),
                 action,
+                change: None,
                 flags: Some(meta.flags),
                 folders: meta.folders.clone(),
             }),
@@ -227,6 +247,7 @@ impl Intent {
             submit: Some(Submit {
                 header,
                 action,
+                change: None,
                 flags: Some(state.0),
                 folders: state.1,
             }),
@@ -252,10 +273,19 @@ impl Intent {
             submit: Some(Submit {
                 header: None,
                 action,
+                change: None,
                 flags: None,
                 folders,
             }),
         }
+    }
+
+    /// It is a part of this large change.
+    pub fn of_change(mut self, change: i64) -> Self {
+        if let Some(submit) = &mut self.submit {
+            submit.change = Some(change);
+        }
+        self
     }
 
     pub fn after_send(mut self) -> Self {
@@ -679,15 +709,15 @@ impl Queue {
         job: &Queued,
         resolution: Resolution,
     ) -> Result<bool> {
-        if let Job::Apply(Action::Delete { remote_id }) = &job.job {
-            let (ask, _) = self.settle_delete(store, account, job, remote_id, resolution)?;
-            return Ok(ask);
+        let ended = vec![(job, resolution)];
+        if let Job::Apply(Action::Delete { .. }) = &job.job {
+            return Ok(self.settle_deletes(store, account, ended)?.0);
         }
-        self.settle_actions(store, account, vec![(job, resolution)])
+        self.settle_actions(store, account, ended)
     }
 
-    /// [`Self::settle_action`] for jobs of different Messages, in one transaction. A permanent
-    /// delete ends alone.
+    /// [`Self::settle_action`] for jobs of different Messages, in one transaction. Permanent
+    /// deletes end in [`Self::settle_deletes`].
     pub fn settle_actions(
         &mut self,
         store: &mut dyn Store,
@@ -733,10 +763,7 @@ impl Settling<'_> {
     /// a change for the store.
     fn settle(&mut self, job: &Queued, resolution: Resolution) -> Result<(bool, bool)> {
         let (tx, account) = (self.conn, self.account);
-        tx.prepare_cached("DELETE FROM actions WHERE id = ?")
-            .db()?
-            .execute([job.id])
-            .db()?;
+        jobs::end(tx, job.id, resolution.ended())?;
         let Job::Apply(action) = &job.job else {
             return Ok((false, false));
         };
@@ -745,7 +772,7 @@ impl Settling<'_> {
             | Action::Move { remote_id, .. }
             | Action::Trash { remote_id } => remote_id,
             Action::Delete { .. } => {
-                return Err(Error::Storage("a permanent delete ends alone".into()));
+                return Err(Error::Storage("a permanent delete has its own end".into()));
             }
         };
         let accepted = matches!(resolution, Resolution::Accepted(_));

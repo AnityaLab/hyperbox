@@ -22,7 +22,7 @@
 //!   after the window edge (`after`); `older` gives the mail before it (`before`), page by
 //!   page with the same anchor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use hyperbox_core::contract::source::{Change, Changes, SyncCursor};
 use hyperbox_core::contract::{Error, Result};
@@ -600,22 +600,24 @@ fn got(answer: Value, ids: &[String]) -> Result<Got> {
     reading.done()
 }
 
-/// One look at an Email: the Email state of the account (for `ifInState`), and the mailboxes
-/// that hold the Email, `None` when the server has no such Email.
+/// One look at some Emails, as many as one `Email/get` takes: the Email state of the account (for
+/// `ifInState`), and the mailboxes that hold each Email. One that the server does not have is not
+/// in the answer.
 pub(crate) async fn look(
     api: &Api,
     account: &str,
-    id: &str,
-) -> Result<(String, Option<Vec<String>>)> {
-    let ids = [id.to_owned()];
+    ids: &[String],
+    lane: Lane,
+) -> Result<(String, HashMap<String, Vec<String>>)> {
     let get = Call {
         name: "Email/get",
         args: json!({ "accountId": account, "ids": ids, "properties": ["id", "mailboxIds"] }),
     };
-    let answer = api.call_in(&[get], Lane::Now).await?.remove(0);
+    let answer = api.call_in(&[get], lane).await?.remove(0);
     let state = state_of(&answer, "state")?;
-    let email = got(answer, &ids)?.found.pop();
-    Ok((state, email.map(|email| email.folders()).transpose()?))
+    let found = got(answer, ids)?.found.into_iter();
+    let found = found.map(|email| Ok((email.id.clone(), email.folders()?)));
+    Ok((state, found.collect::<Result<_>>()?))
 }
 
 /// The answers of `Email/get` for a set of asked ids: every one is found or not found, once,

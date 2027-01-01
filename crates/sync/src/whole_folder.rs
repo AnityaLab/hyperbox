@@ -11,7 +11,8 @@
 //!
 //! What the Undo needs is in `folder_changes` and `folder_change_items`: for each Message, what it
 //! left and got. The caller says when nobody can undo any more ([`Queue::forget_folder_change`]),
-//! and a restart says it too. The jobs do not need these rows.
+//! and a restart says it too. The jobs do not need these rows. The row of `folder_changes` also says
+//! how far the change is, until it ended (`progress.rs`).
 //!
 //! The Undo reads the list of the place where the change put the Messages again, for the absent
 //! ones whose job ended: one that is not there any more was changed by another device, and stays
@@ -23,7 +24,7 @@ use std::sync::Arc;
 
 use hyperbox_core::contract::model::{
     AccountId, Address, FlagChanges, Flags, Folder, FolderId, FolderRole, MailBackend, MessageId,
-    MessageMeta, ThreadId,
+    MessageMeta, ThreadId, Timestamp,
 };
 use hyperbox_core::contract::source::{Action, Change, SyncCursor};
 use hyperbox_core::contract::store::Store;
@@ -37,9 +38,10 @@ use crate::db::State;
 use crate::delta::{self, Places};
 use crate::edits::Intent;
 use crate::local::{self, Mailbox, Step};
+use crate::progress;
 use crate::queue::{Db, Queue, json, parse};
 
-/// `undo`: an [`Undo`]. `back`: a [`Back`]; NULL is the one of the change (`undo`), which nearly
+/// `undo`: an [`Undo`] (version 23 makes `folder_changes` again, [`progress::SCHEMA`]). `back`: a [`Back`]; NULL is the one of the change (`undo`), which nearly
 /// every Message has. `message`: the store had it, so its row says its `remote_id` now.
 pub const SCHEMA: &str = "
 CREATE TABLE folder_changes (
@@ -61,7 +63,7 @@ const THREADS: usize = 200;
 const PAGE: usize = 200;
 
 /// What [`crate::Engine::change_folder`] does with every Message of the Folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FolderChange {
     Read,
     Unread,
@@ -80,7 +82,7 @@ pub enum FolderChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FolderChangeId {
     pub account: AccountId,
-    id: i64,
+    pub(crate) id: i64,
 }
 
 /// What [`crate::Engine::change_folder`] did.
@@ -512,7 +514,7 @@ impl Worker {
                 (rule.takes(m)).then(|| (account, m.remote_id.clone(), intent()))
             };
             let others = self.each_absent(others, facts, rules, deletes).await?;
-            return Ok((self.delete_all(chosen, others).await?, Vec::new()));
+            return Ok((self.delete_all(folder, chosen, others).await?, Vec::new()));
         }
 
         let rule = Arc::clone(&rules);
@@ -531,9 +533,10 @@ impl Worker {
             })
             .await?,
         );
+        let since = self.clock.now_ms() / 1000;
         let changed = self
             .db
-            .call(move |s| save(s, account, &rules, plan))
+            .call(move |s| save(s, account, &rules, change, since, plan))
             .await?;
         self.publish().await;
         Ok((changed, if ends { threads } else { Vec::new() }))
@@ -623,8 +626,9 @@ impl Worker {
             let again = |m: &MessageMeta, back| undo.step(&mailbox, m, back, false);
             let plan = fitting(s.store.as_ref(), account, plan, again)?;
             let changed = plan.len();
-            write(s, account, plan)?;
-            // A stop before this row goes ends the Undo too: the next start removes it.
+            write(s, account, plan, None)?;
+            s.queue.leave_large_change(id)?;
+            // A stop before this ends the Undo too: the next start removes it.
             s.queue.forget_folder_change(id)?;
             Ok(changed)
         };
@@ -661,6 +665,7 @@ impl Worker {
             // The journal keeps the rest, and the next call publishes it.
             log::warn!("the jobs of a large change wait: {e}");
         }
+        self.tell_progress(true).await;
     }
 
     /// The ids that the store has, and the others.
@@ -937,15 +942,26 @@ impl Worker {
 
     async fn delete_all(
         &self,
+        folder: FolderId,
         stored: Vec<MessageId>,
         others: Vec<(AccountId, String, Intent)>,
     ) -> Result<FolderChanged> {
         let not_here = others.len();
+        let (account, since) = (self.account, self.clock.now_ms() / 1000);
         let deleted = self
             .db
             .call(move |s| {
                 let State { store, queue } = s;
-                queue.delete_forever(store.as_mut(), &stored, &others)
+                let change = FolderChange::DeleteForever;
+                let id = progress::start(&queue.conn, account, folder, change, since, None)?;
+                let others: Vec<_> = (others.into_iter())
+                    .map(|(account, remote, intent)| (account, remote, intent.of_change(id.id)))
+                    .collect();
+                let deleted = queue.delete_forever(store.as_mut(), &stored, &others, Some(id.id));
+                if deleted.is_err() {
+                    progress::drop_change(&queue.conn, id)?;
+                }
+                deleted
             })
             .await?;
         self.publish().await;
@@ -1116,6 +1132,8 @@ fn save(
     s: &mut State,
     account: AccountId,
     rules: &Rules,
+    change: FolderChange,
+    since: Timestamp,
     plan: Vec<Planned>,
 ) -> Result<FolderChanged> {
     let again = |m: &MessageMeta, _| Ok(rules.change(m, false));
@@ -1123,24 +1141,29 @@ fn save(
     if plan.is_empty() {
         return Ok(FolderChanged::default());
     }
+    let to = rules.undo();
+    let undoes = to.is_some();
+    let id = (s.queue).start_change(account, rules.from.id, change, since, to, &plan)?;
     let changed = FolderChanged {
         emails: plan.len(),
         not_here: plan.iter().filter(|p| p.message.is_none()).count(),
-        undo: match rules.undo() {
-            Some(to) => Some(s.queue.keep_undo(account, rules.from.id, to, &plan)?),
-            None => None,
-        },
+        undo: undoes.then_some(id),
     };
-    if let Err(e) = write(s, account, plan) {
-        if let Some(id) = changed.undo {
-            s.queue.forget_folder_change(id)?;
-        }
+    if let Err(e) = write(s, account, plan, Some(id)) {
+        s.queue.forget_folder_change(id)?;
+        progress::drop_change(&s.queue.conn, id)?;
         return Err(e);
     }
     Ok(changed)
 }
 
-fn write(s: &mut State, account: AccountId, plan: Vec<Planned>) -> Result<()> {
+/// `change`: the large change that these are, which the Undo of one is not.
+fn write(
+    s: &mut State,
+    account: AccountId,
+    plan: Vec<Planned>,
+    change: Option<FolderChangeId>,
+) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
@@ -1148,6 +1171,10 @@ fn write(s: &mut State, account: AccountId, plan: Vec<Planned>) -> Result<()> {
         let intent = match p.message {
             Some(_) => p.step.intent,
             None => p.step.intent.absent(p.on_server),
+        };
+        let intent = match change {
+            Some(change) => intent.of_change(change.id),
+            None => intent,
         };
         (p.step.remote_id, intent)
     });
@@ -1196,23 +1223,24 @@ impl Queue {
             .collect()
     }
 
-    fn keep_undo(
+    /// Notes the change, with what its Undo needs when it has one.
+    fn start_change(
         &mut self,
         account: AccountId,
         from: FolderId,
-        to: Goes,
+        change: FolderChange,
+        since: Timestamp,
+        to: Option<Goes>,
         plan: &[Planned],
     ) -> Result<FolderChangeId> {
+        let Some(to) = to else {
+            return progress::start(&self.conn, account, from, change, since, None);
+        };
         // The Messages that are not here are the most in a large change.
         let back = plan.last().and_then(|p| p.back.clone());
         let undo = Undo { from, to, back };
         let tx = self.conn.transaction().db()?;
-        tx.execute(
-            "INSERT INTO folder_changes (account, undo) VALUES (?, ?)",
-            params![account.0, json(&undo)?],
-        )
-        .db()?;
-        let id = tx.last_insert_rowid();
+        let id = progress::start(&tx, account, from, change, since, Some(json(&undo)?))?;
         {
             let mut insert = tx
                 .prepare_cached("INSERT INTO folder_change_items VALUES (?, ?, ?, ?, ?)")
@@ -1228,7 +1256,7 @@ impl Queue {
                     .execute(params![
                         account.0,
                         planned.step.remote_id,
-                        id,
+                        id.id,
                         planned.message.map(|m| m.0),
                         own.map(json).transpose()?
                     ])
@@ -1236,14 +1264,14 @@ impl Queue {
             }
         }
         tx.commit().db()?;
-        Ok(FolderChangeId { account, id })
+        Ok(id)
     }
 
     fn folder_change(&self, id: FolderChangeId) -> Result<(Undo, Vec<Item>)> {
         let undo: Option<String> = self
             .conn
             .query_row(
-                "SELECT undo FROM folder_changes WHERE id = ? AND account = ?",
+                "SELECT undo FROM folder_changes WHERE id = ? AND account = ? AND undo IS NOT NULL",
                 params![id.id, id.account.0],
                 |r| r.get(0),
             )
@@ -1274,12 +1302,17 @@ impl Queue {
         Ok((undo, items))
     }
 
-    /// Nobody can undo the change any more. Its jobs go on.
+    /// Nobody can undo the change any more. Its jobs go on, and its progress stays until they end.
     pub(crate) fn forget_folder_change(&mut self, id: FolderChangeId) -> Result<()> {
         let tx = self.conn.transaction().db()?;
         tx.execute("DELETE FROM folder_change_items WHERE change = ?", [id.id])
             .db()?;
-        tx.execute("DELETE FROM folder_changes WHERE id = ?", [id.id])
+        tx.execute(
+            "UPDATE folder_changes SET undo = NULL WHERE id = ?",
+            [id.id],
+        )
+        .db()?;
+        tx.execute("DELETE FROM folder_changes WHERE id = ? AND ended", [id.id])
             .db()?;
         tx.commit().db()
     }

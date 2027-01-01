@@ -29,6 +29,7 @@ use crate::edits::{AfterMove, Resolution};
 use crate::jobs::{self, Job, Queued, Taken};
 use crate::new_folders::NewFolders;
 use crate::pace::Pace;
+use crate::progress::Told;
 use crate::renames::Renames;
 use crate::{AccountState, Event, Service, SyncPhase};
 
@@ -201,6 +202,8 @@ pub struct Worker {
     pub(crate) refused: Mutex<Option<Error>>,
     /// How many equal changes go out together.
     pub(crate) pace: Mutex<Pace>,
+    /// What the app heard of the large changes (`progress.rs`).
+    pub(crate) told: Mutex<Told>,
     /// The Folders that the last sync could not open: only a change of it goes to the log.
     pub(crate) unopened: Mutex<Vec<FolderId>>,
     pub(crate) new_folders: NewFolders,
@@ -429,6 +432,8 @@ impl Worker {
             }
         };
         self.set_phase(None);
+        // A sync also says which emails are gone.
+        self.tell_progress(true).await;
         if synced.is_ok() {
             // Also when an action failed: the store has what the server had.
             self.synced.set(self.account, started);
@@ -668,12 +673,17 @@ impl Worker {
             if let Some(error) = refused {
                 self.emit(Event::DeleteRefused { account, error });
             }
+            self.tell_progress(true).await;
         }
         sent
     }
 
     fn refused(&self) -> MutexGuard<'_, Option<Error>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn told(&self) -> MutexGuard<'_, Told> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pace(&self) -> MutexGuard<'_, Pace> {
@@ -711,6 +721,7 @@ impl Worker {
             let failed = results.iter().flatten().count() < size;
             let ended = self.end_group(batch, group, results, now).await;
             (self.pace()).learn(limit, size, failed, server, claimed.elapsed());
+            self.tell_progress(false).await;
             ended?;
         }
         Ok(true)
@@ -963,8 +974,7 @@ impl Worker {
         }
         let mut reconcile = false;
         let mut result = Ok(());
-        let jobs: Vec<Queued> = refused.into_iter().map(|(queued, _)| queued).collect();
-        for part in jobs.chunks(SAVED_TOGETHER) {
+        for part in refused.chunks(SAVED_TOGETHER) {
             let part = part.to_vec();
             match self.db.call(move |s| refuse_jobs(s, account, &part)).await {
                 Ok(ask) => reconcile |= ask,
@@ -1065,13 +1075,15 @@ fn is_delete(job: &Job) -> bool {
 /// Gives back the Messages whose permanent delete can no longer go out: it failed for good, or a
 /// job before it did. Returns the first error, when there was one.
 fn refuse_stuck_deletes(s: &mut State, account: AccountId) -> Result<Option<Error>> {
-    let mut first = None;
-    for (job, error) in s.queue.stuck_deletes(account)? {
-        s.queue
-            .settle_action(s.store.as_mut(), account, &job, Resolution::Rejected)?;
-        first.get_or_insert(error);
+    let stuck = s.queue.stuck_deletes(account)?;
+    if stuck.is_empty() {
+        return Ok(None);
     }
-    Ok(first)
+    let ended = (stuck.iter())
+        .map(|(job, _)| (job, Resolution::Rejected { gone: false }))
+        .collect();
+    (s.queue).settle_deletes(s.store.as_mut(), account, ended)?;
+    Ok(stuck.into_iter().next().map(|(_, error)| error))
 }
 
 fn after_server_error(now: i64) -> i64 {
@@ -1080,13 +1092,19 @@ fn after_server_error(now: i64) -> i64 {
 
 /// The Messages of jobs with one change go back to what the server has. Returns whether a sync has
 /// to ask the server for one.
-fn refuse_jobs(s: &mut State, account: AccountId, jobs: &[Queued]) -> Result<bool> {
-    if let [job] = jobs {
-        let store = s.store.as_mut();
-        return (s.queue).settle_action(store, account, job, Resolution::Rejected);
+fn refuse_jobs(s: &mut State, account: AccountId, jobs: &[(Queued, Error)]) -> Result<bool> {
+    let (queue, store) = (&mut s.queue, s.store.as_mut());
+    let ended = jobs
+        .iter()
+        .map(|(job, error)| {
+            let gone = matches!(error, Error::NotFound(_));
+            (job, Resolution::Rejected { gone })
+        })
+        .collect();
+    if jobs.iter().any(|(queued, _)| is_delete(&queued.job)) {
+        return Ok(queue.settle_deletes(store, account, ended)?.0);
     }
-    let ended = jobs.iter().map(|job| (job, Resolution::Rejected)).collect();
-    s.queue.settle_actions(s.store.as_mut(), account, ended)
+    queue.settle_actions(store, account, ended)
 }
 
 /// The server did these jobs, which make one change. A move that gave the Message a new
@@ -1149,7 +1167,7 @@ fn end_jobs(s: &mut State, ids: &[i64]) -> Result<(bool, bool)> {
         .iter()
         .filter_map(|id| s.queue.taken.get(id).cloned())
         .collect();
-    let mut open = Vec::new();
+    let (mut deletes, mut open) = (Vec::new(), Vec::new());
     for taken in &noted {
         let held = matches!(taken.after, Some(AfterMove::Hold { .. }));
         let renamed = matches!(taken.after, Some(AfterMove::Rename { .. }));
@@ -1157,26 +1175,24 @@ fn end_jobs(s: &mut State, ids: &[i64]) -> Result<(bool, bool)> {
             // An earlier try saved it and failed after that.
             sync |= held || (is_delete(&taken.job.job) && taken.after.is_none());
             changed |= renamed;
-        } else if let Job::Apply(Action::Delete { remote_id }) = &taken.job.job {
-            let (ask, back) = s.queue.settle_delete(
-                s.store.as_mut(),
-                taken.account,
-                &taken.job,
-                remote_id,
-                Resolution::Accepted(taken.after.clone()),
-            )?;
-            sync |= ask;
-            changed |= back;
+        } else if is_delete(&taken.job.job) {
+            deletes.push((&taken.job, Resolution::Accepted(taken.after.clone())));
         } else {
             sync |= held;
             changed |= renamed;
             open.push((&taken.job, Resolution::Accepted(taken.after.clone())));
         }
     }
-    if let Some(account) = noted.first().map(|taken| taken.account)
-        && !open.is_empty()
-    {
-        sync |= (s.queue).settle_actions(s.store.as_mut(), account, open)?;
+    if let Some(account) = noted.first().map(|taken| taken.account) {
+        let (queue, store) = (&mut s.queue, s.store.as_mut());
+        if !deletes.is_empty() {
+            let (ask, back) = queue.settle_deletes(store, account, deletes)?;
+            sync |= ask;
+            changed |= back;
+        }
+        if !open.is_empty() {
+            sync |= queue.settle_actions(store, account, open)?;
+        }
     }
     for id in ids {
         s.queue.taken.remove(id);

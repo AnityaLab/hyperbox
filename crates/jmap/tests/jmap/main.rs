@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod actions;
 mod create;
+mod deletes;
 mod folder_page;
 mod hidden;
 mod listing;
