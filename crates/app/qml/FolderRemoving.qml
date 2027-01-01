@@ -112,13 +112,20 @@ Item {
             danger: !root.failed
             enterConfirms: false
             closeOnConfirm: !root.failed
-            onAccepted: root.failed ? root.request() : root.start()
+            property var confirmed: null
+            onAboutToShow: confirmed = null
+            onAccepted: {
+                if (root.failed) return root.request()
+                confirmed = Object.assign({ ask: root.ask }, root.question)
+            }
+            // The row has the focus again then, and gives it to the next one.
+            onClosed: if (confirmed) root.start(confirmed)
         }
     }
 
     // ---- The work.
-    function start() {
-        const { account, folder, name, via } = question, keys = branchOf(account, folder)
+    function start(yes) {
+        const { ask, account, folder, name, via } = yes, keys = branchOf(account, folder)
         Analytics.count("delete", via)
         const leaves = shell.scope === account && keys.includes(String(shell.folderId))
         starting = starting.concat({ ask, account, folder, name })

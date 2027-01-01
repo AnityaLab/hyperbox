@@ -38,7 +38,7 @@ QtObject {
     // with the keys of the rows that go.
     property var removed: []
     function withoutRemoved(account) {
-        const keys = removed.filter(r => r.account === account.id).flatMap(r => r.keys)
+        const keys = [].concat(...removed.filter(r => r.account === account.id).map(r => r.keys))
         return keys.length ? Object.assign({}, account, { rows: account.rows.filter(row => !keys.includes(rowKey(row))) }) : account
     }
 
