@@ -936,6 +936,7 @@ mod tests {
             json!([
                 { "id": "create", "folders": [travel["id"]] },
                 { "id": "rename", "folders": [travel["id"]] },
+                { "id": "move", "folders": [travel["id"]] },
                 { "id": "hide", "folders": [travel["id"]] }
             ])
         );
@@ -943,6 +944,7 @@ mod tests {
             old["menu"],
             json!([
                 { "id": "rename", "folders": [old["id"]] },
+                { "id": "move", "folders": [old["id"]] },
                 { "id": "show", "folders": [old["id"]] }
             ])
         );
@@ -956,9 +958,13 @@ mod tests {
             (
                 &json!([
                     { "id": "create", "folders": [travel["id"]] },
-                    { "id": "rename", "folders": [travel["id"]] }
+                    { "id": "rename", "folders": [travel["id"]] },
+                    { "id": "move", "folders": [travel["id"]] }
                 ]),
-                &json!([{ "id": "rename", "folders": [old["id"]] }])
+                &json!([
+                    { "id": "rename", "folders": [old["id"]] },
+                    { "id": "move", "folders": [old["id"]] }
+                ])
             )
         );
         let creates = [0, 1].map(|n| &read["accounts"][n]["creates"]);

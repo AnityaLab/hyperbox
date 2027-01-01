@@ -203,7 +203,7 @@ async fn a_refusal_keeps_the_old_name() {
         assert!(result.is_err());
         assert!(paths(&world).contains(&"Clients".into()));
         assert!(
-            moved(&world, &["Clients"], "Clients", "New")
+            moved(&world, &["Clients"], "Clients", PathChange::Name("New"))
                 .await
                 .is_empty()
         );
@@ -312,7 +312,7 @@ async fn a_parent_without_mail_changes_through_the_folders_inside() {
     assert_eq!(paths(&world), ["Clients", "New/A", "New/B", "New/B/C"]);
     let before = ["\u{1}Clients", "Clients/A", "Clients/B", "Clients/B/C"];
     assert_eq!(
-        moved(&world, &before, "\u{1}Clients", "New").await,
+        moved(&world, &before, "\u{1}Clients", PathChange::Name("New")).await,
         pairs(&[
             ("\u{1}Clients", "\u{1}New"),
             ("Clients/A", "New/A"),
@@ -349,7 +349,7 @@ async fn a_cut_inside_goes_on_with_the_next_call() {
     assert_eq!(answer.name, "Clients");
     let before = ["\u{1}Clients", "Clients/A", "Clients/B"];
     assert_eq!(
-        moved(&world, &before, "\u{1}Clients", "New").await,
+        moved(&world, &before, "\u{1}Clients", PathChange::Name("New")).await,
         pairs(&[("Clients/A", "New/A")])
     );
     let answer = source.rename_folder("\u{1}Clients", "New").await.unwrap();
