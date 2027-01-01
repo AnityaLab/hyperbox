@@ -9,7 +9,7 @@ use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::model::{Account, AccountId, Flags, FolderRole};
 use hyperbox_core::contract::session::Session;
-use hyperbox_core::contract::source::{Change, FolderRights, RemoteFolder};
+use hyperbox_core::contract::source::{Change, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_sync::{DEFAULT_POLL, DEFAULT_UNDO_WINDOW, DeletedFolder, Engine, Event};
 

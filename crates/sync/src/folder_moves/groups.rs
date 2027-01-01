@@ -267,7 +267,7 @@ impl Worker {
                     }
                 },
             };
-            let save = move |s: &mut State| match current(s, account, &row)? {
+            let save = move |s: &mut State| match current(&s.queue, account, &row)? {
                 Some(now) => s.queue.save_folder_move(
                     account,
                     &FolderMove {

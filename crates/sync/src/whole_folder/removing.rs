@@ -676,12 +676,11 @@ impl Worker {
 
 impl Mail {
     fn is_in(&mut self, folders: &[FolderId]) {
-        for known in [Some(&mut self.meta.folders), self.on_server.as_mut()] {
-            for list in known {
-                let new = folders.iter().filter(|f| !list.contains(f));
-                let new: Vec<FolderId> = new.copied().collect();
-                list.extend(new);
-            }
+        let known = [Some(&mut self.meta.folders), self.on_server.as_mut()];
+        for list in known.into_iter().flatten() {
+            let new = folders.iter().filter(|f| !list.contains(f));
+            let new: Vec<FolderId> = new.copied().collect();
+            list.extend(new);
         }
     }
 
