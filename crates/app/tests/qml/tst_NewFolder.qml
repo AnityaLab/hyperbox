@@ -92,6 +92,7 @@ Item {
             // Inside a folder, from its menu.
             { what: "its menu", until: () => items().length > 0, then: () => {
                 is(items().map(item => item.text).join(), "New folder inside…,Hide folder", "the menu")
+                check(items().every(item => item.implicitWidth <= item.width), "each row of the menu shows all its words")
                 click(items()[0])
             } },
             { what: "the dialog, with the focus in the name", until: () => ready(), then: () => {
@@ -167,11 +168,11 @@ Item {
                 key(Qt.Key_Escape)
             } },
             { what: "Esc while it waits: the row", until: () => closed() && calm() && row("Offers") !== null, then: () => {
-                is(row("Offers").health, "syncing", "with a spinner")
+                is(row("Offers").health, "syncing", "on its way")
                 is(creation.check(work.id, null, "offers").bad, "“offers” exists already. Choose another name.", "the name is taken")
                 is(shell.mailboxTitle, "Travel", "nothing opens")
-                creation.answer(sent[1].ask, -1, "later", "")
             } },
+            { what: "its spinner stays", until: () => all(row("Offers"), c => c.decorative === true).length === 1, then: () => creation.answer(sent[1].ask, -1, "later", "") },
             { what: "a late refusal", until: () => toast("Gmail did not create Offers") && calm() && row("Offers") === null, then: () => press("Try again") },
             { what: "the dialog again", until: () => ready(), then: () => {
                 is(field().text, "Offers", "with the name")

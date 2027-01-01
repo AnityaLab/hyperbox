@@ -269,10 +269,14 @@ T.Button {
             property bool shown: false
             size: 12
             decorative: true
+            // Not from the timer's `running`: it is false also after the delay.
+            Connections {
+                target: control
+                function onHealthChanged() { spinner.shown = false }
+            }
             Timer {
                 running: control.health === "syncing"
                 interval: Theme.timing.delaySpinner
-                onRunningChanged: if (!running) spinner.shown = false
                 onTriggered: spinner.shown = true
             }
         }
