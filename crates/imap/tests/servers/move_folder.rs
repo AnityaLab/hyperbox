@@ -173,8 +173,8 @@ async fn a_lost_answer_looks_at_the_list_before_a_second_try() {
     {
         let mut s = world.imap.lock();
         s.cut_next("RENAME", 0);
-        // The tree and the delimiter come before the rename.
-        s.fail_after("LIST", 2, "* BYE");
+        // The tree and the delimiter of the two places come before the rename.
+        s.fail_after("LIST", 3, "* BYE");
     }
     let source = world.source();
     for parent in [None, Some("Clients2")] {

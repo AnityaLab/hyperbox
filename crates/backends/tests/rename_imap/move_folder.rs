@@ -268,7 +268,7 @@ async fn a_lost_connection_after_the_request_loses_nothing() {
             let mut s = app.imap.lock();
             s.cut_next("RENAME", 0);
             for _ in 0..lists {
-                s.fail_after("LIST", 2, "* BYE away");
+                s.fail_after("LIST", 3, "* BYE away");
             }
         }
         app.put("Clients", Some("Clients2")).await;
