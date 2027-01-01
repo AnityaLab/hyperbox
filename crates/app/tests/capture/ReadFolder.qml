@@ -39,6 +39,7 @@ Item {
     readonly property var changes: shell?.largeChanges ?? null
     readonly property var work: shell?.nav.accounts.find(a => a.name === "Work") ?? null
     property var asked: []
+    property bool marked: false
 
     function find(item, match) {
         if (!item) return null
@@ -63,9 +64,18 @@ Item {
         ["menu", () => {
             reading.send = (ask, folders) => asked = [ask, folders]
             shell.go(work.id, "inbox")
+        }, () => {
+            // The demo's Inbox of Work has no unread mail.
+            if (shell.mailboxTitle !== "Inbox" || shell.threads.threadCount < 5) return false
+            if (!marked) MailService.markThreads(JSON.stringify([1, 3, 4].map(row => shell.threads.threadId(row))), "unread")
+            marked = true
             const line = find(shell, i => i.line !== undefined && i.turn !== undefined && i.parent.run >= 0 && i.text === "Inbox" && i.visible)
-            if (line) events.mouseClick(line, 60, 15, Qt.RightButton, Qt.NoModifier, -1)
-        }, () => shell.threads.threadCount > 0],
+            if (!line) return true
+            if (row("inbox").unread !== 3) return false
+            shell.toast.dismiss()
+            events.mouseClick(line, 60, 15, Qt.RightButton, Qt.NoModifier, -1)
+            return true
+        }],
         ["start", () => { events.keyClick(Qt.Key_Escape, Qt.NoModifier, -1); reading.start(work.id, row("inbox")) }, () => shell.toast.visible],
         ["done", () => answer(7, [4812]), () => true],
         ["line", () => { shell.toast.dismiss(); tell(job(1, "inbox")) }, () => changes.kind === "runs"],

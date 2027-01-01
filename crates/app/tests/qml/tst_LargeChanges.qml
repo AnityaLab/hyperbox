@@ -124,6 +124,7 @@ Item {
                 tell()
                 end(read)
                 is(list.footerStart, "Marked 1 email as read", "read, at the end")
+                changes.finished = []
 
                 // The end.
                 changes.keepFor = 900

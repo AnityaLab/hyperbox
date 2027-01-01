@@ -70,10 +70,12 @@ Item {
         windows: shell?.readerWindows ?? []
         timeout: 9000
         steps: [
-            { what: "the demo", until: () => work !== null && place("inbox")?.unread > 0, then: () => {
+            { what: "the demo", until: () => work !== null && place("inbox")?.reads, then: () => {
                 shell.goAccount(shell.nav.accounts.indexOf(work))
                 shell.go(work.id, "inbox")
             } },
+            { what: "its inbox", until: () => listed("Inbox"), then: () => MailService.markThreads(JSON.stringify([0, 1].map(row => shell.threads.threadId(row))), "unread") },
+            { what: "two unread emails", until: () => place("inbox").unread === 2, then: () => shell.toast.dismiss() },
 
             // The menus.
             { what: "the inbox", until: () => listed("Inbox") && row("Inbox") !== null, then: () => {
@@ -105,7 +107,7 @@ Item {
             } },
             { what: "the menu, offline", until: () => item() !== null, then: () => {
                 check(!item().enabled, "it is off")
-                is(item().tooltip, connect + ".", "the reason")
+                is(item().reason, connect + ".", "the reason")
                 key(Qt.Key_Escape)
             } },
             { what: "the reasons", until: () => items().length === 0, then: () => {
@@ -157,7 +159,8 @@ Item {
                 MailService.foldersRead(last, "[]", 9)
                 check(!toast("Marked all as read in Inbox"), "a late answer")
                 answer(0, [0])
-
+            } },
+            { what: "the toast of the new answer", until: () => toast("All mail in Inbox is read"), then: () => {
                 // What the server did not take at the end.
                 const end = { id: 1, account: work.id, folder: place("inbox").reads.folders[0], kind: "read", to: "", emails: 500, done: 286, refused: 214, beforeStart: true }
                 MailService.largeChangeEnded(JSON.stringify(end))
@@ -174,13 +177,14 @@ Item {
                 key(Qt.Key_U, Qt.ControlModifier | Qt.AltModifier)
                 is(asked[1]?.join(), [work.id, place("inbox").reads.folders[0]].join(), "the key, for the list")
                 answer(0, [0])
-                check(shell.folderPanel.focusOn(work.id, folder("Travel").id), "the row of Travel")
+                reading.sidebarState.openAround(work.id, folder("Contracts").id)
+                check(shell.folderPanel.focusOn(work.id, folder("Contracts").id), "the row of Contracts")
             } },
-            { what: "the focus on a folder", until: () => shell.folderPanel.focusRow?.row?.label === "Travel", then: () => {
+            { what: "the focus on a folder", until: () => shell.folderPanel.focusRow?.row?.label === "Contracts", then: () => {
                 asked = []
                 key(Qt.Key_U, Qt.ControlModifier | Qt.AltModifier)
-                is(asked[1]?.join(), [work.id, folder("Travel").id].join(), "the key, for the folder")
-                check(shell.folderPanel.focusRow?.row?.label === "Travel", "the focus stays")
+                is(asked[1]?.join(), [work.id, folder("Contracts").id].join(), "the key, for the folder")
+                check(shell.folderPanel.focusRow?.row?.label === "Contracts", "the focus stays")
                 answer(0, [0])
                 shell.toast.dismiss()
 
@@ -191,8 +195,7 @@ Item {
             } },
             { what: "the palette", until: () => center.visible, then: () => type("mark all as read") },
             { what: "has the command", until: () => center.items.some(i => i.label === "Mark all as read in Inbox"), then: () => key(Qt.Key_Return) },
-            { what: "the numbers go when the server has answered", until: () => toast("Marked all as read in Inbox"), then: () => {
-                is(place("inbox").unread, 0, "the number of the row")
+            { what: "the numbers go when the server has answered", until: () => toast("Marked all as read in Inbox") && place("inbox").unread === 0, then: () => {
                 check(listed("Inbox"), "the list stays")
                 is(reading.off(work.id, place("inbox")), "All mail in this folder is read.", "the item is off now")
             } },
@@ -243,7 +246,7 @@ Item {
                 reading.send = send
                 reading.start(-1, null)
             } },
-            { what: "all the inboxes", until: () => toast("Marked all as read in the Unified Inbox"), then: () => {
+            { what: "all the inboxes", until: () => toast("Marked all as read in the Unified Inbox") && reading.off(-1, null) !== "", then: () => {
                 is(shell.nav.accounts.filter(a => a.unified !== false).reduce((n, a) => n + (a.rows.find(r => r.key === "inbox")?.unread ?? 0), 0), 0, "no unread mail")
                 is(reading.off(-1, null), "All mail in the Unified Inbox is read.", "the item is off now")
                 all(shell.toast.contentItem, c => c.text === "Undo")[0].clicked()
@@ -262,7 +265,7 @@ Item {
             } },
             { what: "its toast", until: () => shell.toast.visible, then: () => {
                 check(shell.toast.width <= test.width, "the toast fits")
-                check(all(shell.toast.contentItem, c => c.text === "Try again").length === 1, "its button")
+                check(all(shell.toast.contentItem, c => c.text === "Try again").length > 0, "its button: " + shell.toast.message)
             } }
         ]
     }

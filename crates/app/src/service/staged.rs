@@ -936,10 +936,11 @@ impl MailSource for Staged {
                         let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
                         if changes.seen == Some(true) {
                             read.insert(remote_id.clone());
+                            here(remote_id)
                         } else {
                             read.remove(remote_id);
+                            false
                         }
-                        here(remote_id)
                     }
                     _ => false,
                 };
