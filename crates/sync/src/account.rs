@@ -2,9 +2,10 @@
 //! (when a sync is due) asks the source what the server offers (`connect`) and syncs, then loads
 //! a page of older mail when the app asked; a long sync stops between pages for one slice
 //! (`syncing.rs`). When the source lets changes and reads run together (`two_lanes`), the jobs
-//! are not part of this loop: they have their own task beside it (`change_lane.rs`). A round stops at the first error, and the error kind decides what happens next
-//! (contract `Error`). While the loop waits after a good round, it downloads the bodies of recent
-//! mail (`bodies.rs`). While the mail service is blocked (contract v14d), the loop waits for
+//! are not part of this loop: they have their own task beside it (`change_lane.rs`). A round
+//! stops at the first error, and the error kind decides what happens next (contract `Error`).
+//! While the loop waits after a good round, it downloads the bodies of recent mail (`bodies.rs`).
+//! While the mail service is blocked (contract v14d), the loop waits for
 //! [`Engine::retry_service`](crate::Engine::retry_service).
 //!
 //! The Outbox is not part of this loop: it has its own task beside it (`outbox_lane.rs`).
