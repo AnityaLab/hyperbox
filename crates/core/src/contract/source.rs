@@ -581,6 +581,34 @@ pub trait MailSource: Send + Sync {
         })
     }
 
+    /// Gives `folder` (a `RemoteFolder::remote_id`) the name `name` in the place where it is
+    /// (contract v30). `name` is one level, never a path. The `remote_id` stays the same.
+    /// `rights.rename` says where it is possible.
+    ///
+    /// The answer is the Folder as the server has it now. Most providers rename in one request,
+    /// so its name is the new one. Where the Folders inside change one after another (the labels
+    /// of Gmail) and the work was cut off, the answer still has the old name: the caller calls
+    /// again with the same `name` until the new one is there, and [`MailSource::folders`] gives
+    /// the final paths already. An error means that the Folder has its old name and that this
+    /// call left nothing half done.
+    ///
+    /// A name that another Folder in the place has (the case does not count) or that the server
+    /// does not take is `Rejected` with the reason, and a Folder that the server does not have is
+    /// [`Error::NotFound`](super::Error::NotFound). When the answer of the server is lost, the
+    /// source looks at the Folder before it gives the error. The default is `Rejected`.
+    fn rename_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        let _ = (folder, name);
+        Box::pin(async {
+            Err(super::Error::Rejected(
+                "This account cannot rename a folder.".into(),
+            ))
+        })
+    }
+
     /// Does `action` on the server and says what became of the Message's `remote_id`:
     /// [`Applied::Renamed`] when it changed (an IMAP move: UIDPLUS COPYUID gives the new UID),
     /// [`Applied::Unchanged`] when it did not (a flag change, any action on a source whose ids

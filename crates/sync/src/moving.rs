@@ -326,7 +326,9 @@ fn work(s: &State, account: AccountId) -> Result<Option<&'static str>> {
             Some("a send")
         } else if has("SELECT EXISTS(SELECT 1 FROM draft_mirrors WHERE account = ? AND pending)")? {
             Some("draft copies")
-        } else if has("SELECT EXISTS(SELECT 1 FROM hidden_changes WHERE account = ?)")? {
+        } else if has("SELECT EXISTS(SELECT 1 FROM hidden_changes WHERE account = ?)")?
+            || has("SELECT EXISTS(SELECT 1 FROM folder_renames WHERE account = ?)")?
+        {
             Some("a folder change")
         } else {
             None
@@ -442,6 +444,7 @@ fn finish(s: &mut State, account: AccountId) -> Result<()> {
         "folder_changes",
         "folder_change_items",
         "hidden_changes",
+        "folder_renames",
     ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE account = ?"),

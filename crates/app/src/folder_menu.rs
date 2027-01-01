@@ -10,17 +10,18 @@ use crate::mailbox::{self, Parent, Row};
 /// A command on a Folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Command {
-    /// `create`, `hide`, `show` or `empty`; `FolderCommands.qml` has the words and the icon.
+    /// `create`, `rename`, `hide`, `show` or `empty`; `FolderCommands.qml` has the words and the icon.
     pub id: &'static str,
     /// The Folders that the command changes, or the one that a new Folder goes in. The undo of the
     /// command changes the same ones.
     pub folders: Vec<FolderId>,
 }
 
-/// The commands for the row at `at`. `hides`: the provider can hide a Folder.
-pub fn commands(rows: &[Row], at: usize, hides: bool) -> Vec<Command> {
+/// The commands for the row at `at`. `renames` and `hides`: Hyperbox can do that for this Account.
+pub fn commands(rows: &[Row], at: usize, renames: bool, hides: bool) -> Vec<Command> {
     create(rows, at)
         .into_iter()
+        .chain(rename(&rows[at], renames))
         .chain(visibility(rows, at, hides))
         .collect()
 }
@@ -35,6 +36,15 @@ fn create(rows: &[Row], at: usize) -> Option<Command> {
     (folder.rights.add_folder && !row.hidden && !thrown).then(|| Command {
         id: "create",
         folders: vec![folder.id],
+    })
+}
+
+/// A new name for an own Folder, also for a hidden one.
+fn rename(row: &Row, renames: bool) -> Option<Command> {
+    let own = |f: &&Folder| !mailbox::is_category(f) && f.role.is_none() && f.rights.rename;
+    row.folder.filter(own).filter(|_| renames).map(|f| Command {
+        id: "rename",
+        folders: vec![f.id],
     })
 }
 
@@ -118,8 +128,10 @@ mod tests {
     fn of(folders: &[Folder], id: i64, hides: bool) -> Option<(&'static str, Vec<i64>)> {
         let rows = mailbox::rows(folders);
         let is = |r: &Row| r.folder.is_some_and(|f| f.id.0 == id);
-        let commands = commands(&rows, rows.iter().position(is).unwrap(), hides);
-        let mut others = commands.into_iter().filter(|c| c.id != "create");
+        let commands = commands(&rows, rows.iter().position(is).unwrap(), true, hides);
+        let mut others = commands
+            .into_iter()
+            .filter(|c| !["create", "rename"].contains(&c.id));
         let command = others.next()?;
         assert_eq!(others.next(), None);
         let mut ids: Vec<i64> = command.folders.iter().map(|f| f.0).collect();
@@ -169,7 +181,7 @@ mod tests {
         // Also in Clients, which has no mail, and where the provider cannot hide. Not in the
         // hidden Zen, and not in Receipts, which takes none.
         let places: Vec<_> = (0..rows.len())
-            .filter_map(|at| commands(&rows, at, false).into_iter().next())
+            .filter_map(|at| commands(&rows, at, false, false).into_iter().next())
             .map(|c| (c.id, c.folders[0].0))
             .collect();
         assert_eq!(places, [("create", 1), ("create", 2), ("create", 3)]);
@@ -184,9 +196,26 @@ mod tests {
             let rows = mailbox::rows(&all);
             assert!(rows.iter().any(|row| row.label == "Older"));
             for at in 0..rows.len() {
-                assert_eq!(commands(&rows, at, false), [], "{}", rows[at].label);
+                assert_eq!(commands(&rows, at, false, false), [], "{}", rows[at].label);
             }
         }
+    }
+
+    #[test]
+    fn a_folder_with_the_right_can_get_a_new_name() {
+        let mut all = folders(&[4], &[2]);
+        all[4].rights.rename = false;
+        let rows = mailbox::rows(&all);
+        let renamed = |renames| -> Vec<i64> {
+            (0..rows.len())
+                .flat_map(|at| commands(&rows, at, renames, true))
+                .filter(|c| c.id == "rename")
+                .map(|c| c.folders[0].0)
+                .collect()
+        };
+        // Also Clients, which has no mail, and the hidden Zen. Not Receipts, which has not the right.
+        assert_eq!(renamed(true), [1, 2, 3, 4]);
+        assert!(renamed(false).is_empty());
     }
 
     #[test]
@@ -203,7 +232,7 @@ mod tests {
         let folders = [inbox, promotions];
         let rows = mailbox::rows(&folders);
         for at in 0..rows.len() {
-            assert_eq!(commands(&rows, at, true), [], "{}", rows[at].label);
+            assert_eq!(commands(&rows, at, true, true), [], "{}", rows[at].label);
         }
     }
 

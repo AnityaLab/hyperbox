@@ -87,6 +87,22 @@ pub mod qobject {
             kind: QString,
             reason: QString,
         );
+        /// Gives a Folder another name on the server. The answer is `folderRenamed` with the same
+        /// `ask`.
+        #[qinvokable]
+        #[cxx_name = "renameFolder"]
+        fn rename_folder(self: &MailService, ask: i32, account: f64, folder: f64, name: &QString);
+        /// The renamed Folder, or -1 with why not, as in `folderCreated`. `gone` is the Folder
+        /// itself.
+        #[qsignal]
+        #[cxx_name = "folderRenamed"]
+        fn folder_renamed(
+            self: Pin<&mut MailService>,
+            ask: i32,
+            folder: f64,
+            kind: QString,
+            reason: QString,
+        );
 
         /// How many emails the server would delete with `emptyFolder`. The answer is
         /// `emailsCounted` with the same `ask`.
@@ -502,7 +518,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use hyperbox_core::contract::model::{
-    Account, AccountId, FlagChanges, FolderId, MessageId, ThreadId,
+    Account, AccountId, FlagChanges, Folder, FolderId, MessageId, ThreadId,
 };
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
@@ -824,8 +840,8 @@ fn emails_answer(emails: Result<usize>) -> (f64, QString, QString) {
     }
 }
 
-/// Why a Folder was not created, as `folderCreated` says it.
-fn not_created(error: Error) -> (&'static str, String) {
+/// Why a Folder was not created or renamed, as `folderCreated` and `folderRenamed` say it.
+fn not_done(error: Error) -> (&'static str, String) {
     match error {
         Error::Offline(_) => ("offline", String::new()),
         Error::Auth(_) => ("signIn", String::new()),
@@ -833,6 +849,18 @@ fn not_created(error: Error) -> (&'static str, String) {
         Error::Rejected(reason) if reason == new_folder::EXISTS => ("exists", String::new()),
         Error::Rejected(reason) | Error::Invalid(reason) => ("refused", reason),
         _ => ("later", String::new()),
+    }
+}
+
+/// The words of `folderCreated` and `folderRenamed`: the Folder, the kind and the reason.
+fn folder_answer(answer: Result<Folder>) -> (f64, QString, QString) {
+    match answer {
+        Ok(folder) => (folder.id.0 as f64, QString::default(), QString::default()),
+        Err(e) => {
+            log::info!("a folder was not created or renamed: {e}");
+            let (kind, reason) = not_done(e);
+            (-1.0, QString::from(kind), QString::from(&reason))
+        }
     }
 }
 
@@ -951,17 +979,20 @@ impl qobject::MailService {
         let qt = self.qt_thread();
         service().spawn(async move {
             let made = service().engine.create_folder(account, parent, &name).await;
-            let (folder, kind, reason) = match made {
-                Ok(folder) => (folder.id.0 as f64, "", String::new()),
-                Err(e) => {
-                    log::info!("a folder was not created: {e}");
-                    let (kind, reason) = not_created(e);
-                    (-1.0, kind, reason)
-                }
-            };
-            let _ = qt.queue(move |service| {
-                service.folder_created(ask, folder, QString::from(kind), QString::from(&reason));
-            });
+            let (folder, kind, reason) = folder_answer(made);
+            let _ = qt.queue(move |service| service.folder_created(ask, folder, kind, reason));
+        });
+    }
+
+    fn rename_folder(&self, ask: i32, account: f64, folder: f64, name: &QString) {
+        let (account, name) = (AccountId(account as i64), name.to_string());
+        let folder = FolderId(folder as i64);
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let engine = &service().engine;
+            let renamed = engine.rename_folder(account, folder, &name).await;
+            let (folder, kind, reason) = folder_answer(renamed);
+            let _ = qt.queue(move |service| service.folder_renamed(ask, folder, kind, reason));
         });
     }
 
@@ -1450,18 +1481,18 @@ mod tests {
 
     #[test]
     fn a_folder_that_was_not_created_says_what_to_do() {
-        let of = |error| not_created(error).0;
+        let of = |error| not_done(error).0;
         assert_eq!(of(Error::Offline("x".into())), "offline");
         assert_eq!(of(Error::Auth("x".into())), "signIn");
         assert_eq!(of(Error::NotFound("x".into())), "gone");
         assert_eq!(of(Error::Rejected(new_folder::EXISTS.into())), "exists");
         assert_eq!(
-            not_created(Error::Rejected("Too many folders.".into())),
+            not_done(Error::Rejected("Too many folders.".into())),
             ("refused", "Too many folders.".to_owned())
         );
         // Only a try again helps, and the words of the server do not.
         assert_eq!(
-            not_created(Error::Server {
+            not_done(Error::Server {
                 message: "500".into(),
                 retry_after: None
             }),

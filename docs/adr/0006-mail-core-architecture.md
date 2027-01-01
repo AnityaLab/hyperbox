@@ -427,6 +427,22 @@ Graph, JMAP and Gmail give only a status or a code for a refusal. All other part
 
 The call waits for the server and never goes in the action queue: a folder that only this device has could not take mail. `Engine::create_folder` saves the folder from the answer, and a sync at the same time does not add it again.
 
+## Contract v30 (2026-12-31, owner-approved)
+The person can rename a folder.
+- **`MailSource::rename_folder(folder, name)`** gives one folder a new name at its place and returns it **as the server has it now**. `name` is one level, never a path. The default is `Rejected`. The right `rename` of the folder says where it is possible.
+- An error means that the folder has its old name and that nothing is half done.
+- An answer with the **old** name means that the work began and was cut off. The caller calls again with the same name. Only Gmail gives it.
+
+All sources use `hyperbox_core::new_folder`: a folder beside it with the same name, also with other capitals, is refused before the request. After an error without a clear refusal, the source reads the list before anything else, because the server can have done it.
+
+What each source does:
+- **JMAP: `Mailbox/set update`**, and **Microsoft Graph: `PATCH mailFolders/{id}`**. One request. The id stays, and the folders inside stay where they are.
+- **Gmail API: `PATCH labels/{id}`, one for each label.** Gmail has no folders: "Work/2026" is only a name with "/", so each label inside needs its new path too. All new paths are checked first (225 characters, labels that exist). Then the labels inside change, and **the label itself changes last**. Until the end, the list of Gmail still has the old name and the labels that are left, so a second call finds the rest without a record of its own, and a label that another device made inside meanwhile changes too. With the other order, a stop would leave labels that nothing links to the new name. Each label keeps its id, so there are never two of them. A refusal in the middle puts the labels back.
+- While this runs, `folders()` of Gmail gives the final names, so nobody sees half of a tree.
+- **IMAP** does not have it yet.
+
+The call waits for the server and never goes in the action queue. But a rename that began must end, also after a kill. So `Engine::rename_folder` writes one row in the table `folder_renames` (`crates/sync/src/renames.rs`, queue version 24) before the call, and removes it after the end or an error. Each sync tries to finish the row of its account before it asks for the folders. `NotFound`, `Rejected` and `Invalid` end the row. After a `Server` error, or an answer with the old name, the row stays and the sync goes on, so new mail comes. The next round tries again, but not before the `retry_after` of the server. While the row stands, the folder and the folders inside keep the names and places of the store, so the store never gets half of a rename. A rename of another device in that tree shows only after the end. `Offline`, `Auth` and the other errors stop the sync as always. A list that the server wrote before the rename can come after it: for two minutes the old name in a list becomes the new one. One limit stays: when another device makes a label with one of the new paths while the app is closed in the middle, that label inside keeps its old path. No mail is lost.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.

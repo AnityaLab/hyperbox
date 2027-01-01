@@ -59,7 +59,7 @@ pub struct LabelList {
     pub labels: Vec<Label>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Label {
     pub id: String,
     pub name: String,

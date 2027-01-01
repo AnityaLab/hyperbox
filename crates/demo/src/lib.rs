@@ -69,6 +69,8 @@ pub struct Recorded {
     pub hidden: HashSet<String>,
     /// The Folders that the person made.
     pub made: Vec<RemoteFolder>,
+    /// The Folders with a new name.
+    pub renamed: HashMap<String, String>,
     /// The Messages deleted for good.
     pub gone: HashSet<String>,
 }
@@ -432,14 +434,15 @@ impl MailSource for DemoSource {
     }
 
     fn folders(&self) -> BoxFuture<'_, Result<Vec<RemoteFolder>>> {
-        let Recorded { hidden, made, .. } = &*self.record();
+        let record = &*self.record();
         let folders = self
             .folders
             .iter()
-            .chain(made)
+            .chain(&record.made)
             .cloned()
             .map(|f| RemoteFolder {
-                hidden: hidden.contains(&f.remote_id),
+                hidden: record.hidden.contains(&f.remote_id),
+                name: record.renamed.get(&f.remote_id).cloned().unwrap_or(f.name),
                 ..f
             });
         Box::pin(std::future::ready(Ok(folders.collect())))
@@ -472,6 +475,24 @@ impl MailSource for DemoSource {
         };
         let list = move || self.folders();
         Box::pin(new_folder::create_once(parent, list, is_it, make))
+    }
+
+    fn rename_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        let send = move || async move {
+            let renamed = &mut self.record().renamed;
+            renamed.insert(folder.to_owned(), name.to_owned());
+            Ok(())
+        };
+        Box::pin(new_folder::rename_once(
+            folder,
+            name,
+            || self.folders(),
+            send,
+        ))
     }
 
     /// A first sync serves the mail newest first, `limit` Messages a call. The demo mail never

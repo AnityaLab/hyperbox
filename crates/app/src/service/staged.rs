@@ -588,6 +588,14 @@ impl MailSource for Staged {
         self.demo.create_folder(parent, name)
     }
 
+    fn rename_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        self.demo.rename_folder(folder, name)
+    }
+
     fn sync<'a>(
         &'a self,
         since: Option<&'a SyncCursor>,
