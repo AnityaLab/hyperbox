@@ -22,7 +22,7 @@ Item {
     Component.onCompleted: {
         look.setValue("mode", parts[0])
         look.setValue("theme", "hyperbox")
-        look.setValue("motion", "reduced")
+        look.setValue("motion", "full")
         look.sync()
         mainLoader.active = true
     }
@@ -48,20 +48,20 @@ Item {
     }
     function key(code) { events.keyClick(code, Qt.NoModifier, -1) }
     function open(name) { renaming.start(work.id, folder(name)) }
-    function type(text) { for (const letter of text) events.keyClickChar(letter, Qt.NoModifier, -1) }
+    function type(text) { events.keyClick(Qt.Key_A, Qt.ControlModifier, -1); for (const letter of text) events.keyClickChar(letter, Qt.NoModifier, -1) }
     function save() { key(Qt.Key_Return) }
 
     // [name, what makes it, what must be true]
     readonly property var states: [
         ["rename", () => open("Invoices"), () => true],
         ["rename-exists", () => type("Travel"), () => renaming.field.bad],
-        ["rename-wait", () => { key(Qt.Key_Backspace); renaming.send = ask => asked = ask; type("Travels"); save() }, () => renaming.field.spins],
+        ["rename-wait", () => { renaming.send = ask => asked = ask; type("Bookings"); save() }, () => renaming.field.spins],
         ["rename-slow", () => {}, () => renaming.field.note !== ""],
         ["rename-refuse", () => renaming.answer(asked, -1, "refused", "Too many changes."), () => renaming.field.bad],
         ["rename-left", () => { save(); key(Qt.Key_Escape) }, () => renaming.field === null],
         ["rename-toast", () => { renaming.answer(asked, -1, "later", ""); open("Invoices"); type("Travel"); renaming.save(true) }, () => shell.toast.visible],
         ["rename-offline", () => { shell.toast.dismiss(); open("Invoices"); type("Bills"); renaming.sidebarState.offlineAccounts = [work.id]; save() }, () => renaming.field.note !== ""],
-        ["rename-done", () => { renaming.sidebarState.offlineAccounts = []; renaming.send = real; type("s"); save() }, () => renaming.field === null],
+        ["rename-done", () => { renaming.sidebarState.offlineAccounts = []; renaming.send = real; type("Bills"); save() }, () => renaming.field === null],
         ["rename-gone", () => {
             open("Clients")
             type("Customers")
@@ -73,6 +73,7 @@ Item {
     property int at: 0
     property real since: 0
     property bool made: false
+    property bool settled: false
     Timer {
         interval: 50; repeat: true
         running: test.work !== null && test.shell.threads.threadCount > 0
@@ -94,7 +95,12 @@ Item {
                 make()
                 test.made = true
                 test.since = Date.now()
-            } else if (ready()) {
+            } else if (ready() && !test.settled) {
+                // The fade of the note.
+                test.settled = true
+                test.since = Date.now() - 500
+            } else if (test.settled) {
+                test.settled = false
                 test.since = Date.now() + 1e6
                 test.main.contentItem.grabToImage(r => {
                     r.saveToFile(test.out + "-" + name + ".png")

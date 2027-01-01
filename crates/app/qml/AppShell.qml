@@ -2096,8 +2096,8 @@ AppFrame {
             }
         }
         onOpened: {
-            // MediumOverlay: the focus goes to the selected item.
-            sidebarOver.item?.focusCurrent(focusReason)
+            // MediumOverlay: the focus goes to the selected item. An open name keeps it.
+            if (!folderRenaming.field) sidebarOver.item?.focusCurrent(focusReason)
         }
         onClosed: {
             if (root.mailContentActive && root.visible && restoreOpener) {

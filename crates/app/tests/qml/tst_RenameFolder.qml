@@ -297,7 +297,13 @@ Item {
                 type("Trips")
                 events.mouseClick(test, test.width - 20, test.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
             } },
-            { what: "a press beside the panel saves", until: () => folderRow("Trips") !== null && renaming.field === null && !shell.panelShown, then: () => test.width = 800 },
+            { what: "a press beside the panel saves", until: () => folderRow("Trips") !== null && renaming.field === null && !shell.panelShown, then: () => renaming.start(work.id, folderRow("Trips")) },
+            { what: "the closed panel opens with the field", until: () => ready() && shell.panelShown, then: () => key(Qt.Key_Escape) },
+            { what: "only the field closes", until: () => closed() && focused() === "Trips", then: () => {
+                check(shell.panelShown, "the panel stays")
+                shell.toggleSidebar()
+            } },
+            { what: "the panel closes", until: () => !shell.panelShown, then: () => test.width = 800 },
             { what: "a narrow window", until: () => shell.compact, then: () => shell.focusFolders() },
             { what: "the page of the folders", until: () => shell.page === 0 && calm() && row("Trips") !== null, then: () => rightClick("Trips") },
             { what: "its menu there", until: () => item("Rename") !== null, then: () => click(item("Rename")) },
