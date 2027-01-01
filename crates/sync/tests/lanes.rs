@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyperbox_conformance::engine::*;
-use hyperbox_conformance::lanes::{Lane, Watched};
+use hyperbox_conformance::lanes::{History, Lane, Watched};
 use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
+use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{Account, Flags};
 use hyperbox_core::contract::query::Query;
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::{Changes, SyncCursor};
 use hyperbox_sync::{AccountState, DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine};
+use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::time::Instant;
 
@@ -202,5 +204,70 @@ async fn a_folder_list_from_before_a_hide_does_not_show_the_folder() {
             assert!(folders.iter().find(|f| f.id == travel).unwrap().hidden);
             run_for(1).await;
         }
+    }
+}
+
+/// A full scan spares the email whose change is at the server. When the server then says that it has
+/// no such email, nobody else would say so again.
+#[tokio::test(start_paused = true)]
+async fn a_full_scan_beside_a_change_keeps_no_email_that_is_gone() {
+    for account in apis() {
+        let (t, _) = started(account).await;
+        {
+            let mut script = t.fake.script();
+            script.server.remove("m1");
+            let way = 1..2;
+            let mut history = History::new(&script.server, 50, way, 1);
+            history.expired = true;
+            script.history = Some(history);
+            script.apply_delay = Some(Duration::from_secs(10));
+        }
+        let (thread, _) = t.find(1).await;
+        t.engine.archive(thread).await.unwrap();
+        run_for(1).await;
+        t.engine.wake(t.account);
+        run_for(15).await;
+        t.engine.wake(t.account);
+        run_for(5).await;
+        let stored = stored(&t.engine, t.account).await;
+        assert!(!stored.iter().any(|s| s.starts_with("m1:")), "{stored:?}");
+        assert_eq!(stored.len(), 9);
+    }
+}
+
+/// The server refuses a delete, and the copy of the email is not readable: a full sync brings it
+/// back. The second page of another full sync was on its way. With its cursor, the new one would begin
+/// in the middle, and its end would remove every email before that.
+#[tokio::test(start_paused = true)]
+async fn a_full_sync_that_starts_during_a_page_begins_at_the_start() {
+    for account in apis() {
+        let (t, _) = started(account).await;
+        {
+            let mut script = t.fake.script();
+            script.server.get_mut("m1").unwrap().folders = vec!["Trash".into()];
+            script.history = Some(History::new(&script.server, 3, 1..2, 1));
+        }
+        let trashed = new(1, &["Trash"], Flags::default(), None);
+        t.fake.seed(&[trashed]);
+        t.engine.wake(t.account);
+        run_for(2).await;
+        let (_, message) = t.find(1).await;
+        {
+            let mut script = t.fake.script();
+            script.history.as_mut().unwrap().expired = true;
+            script.apply_delay = Some(Duration::from_secs(25));
+            let no = Error::Rejected("no".into());
+            script.apply_errors.insert("m1".into(), no);
+            script.sync_delay = Some(Duration::from_secs(10));
+        }
+        t.engine.delete_forever(vec![message.id]).await.unwrap();
+        let queue = Connection::open(t.dir.path().join("queue.sqlite3")).unwrap();
+        queue
+            .execute("UPDATE deletes SET message = '?'", [])
+            .unwrap();
+        t.engine.wake(t.account);
+        run_for(200).await;
+        let stored = stored(&t.engine, t.account).await;
+        assert_eq!(stored.len(), 10, "{stored:?}");
     }
 }

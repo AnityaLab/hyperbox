@@ -207,7 +207,7 @@ impl Worker {
                     let current = current_cursor(s, account)? == cursor
                         && s.queue.full_sync(account)?.is_some() == full;
                     let next = current.then_some(&next);
-                    let saved = save(s, account, steps, asked, next, full && current, collect)?;
+                    let saved = save(s, account, steps, asked, next, full, collect)?;
                     Ok((saved, current))
                 })
                 .await?;
