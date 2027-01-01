@@ -14,8 +14,10 @@
 //! place that another one leaves.
 //!
 //! A delete in an account with real folders is a move into Trash, and its undo a move back, so
-//! both are rows here too ([`Kind`], [`trash`]). What is special for labels is in [`labels`].
+//! both are rows here too ([`Kind`], [`trash`]). What is special for labels is in [`labels`], and
+//! for folders whose id is their path (IMAP) in [`by_path`].
 
+mod by_path;
 mod labels;
 mod trash;
 
@@ -38,6 +40,7 @@ use crate::label_deletes::has_labels;
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
 
+pub(crate) use by_path::sent_by_path;
 pub(crate) use labels::is_half;
 pub(crate) use trash::{delete, has_name, restore};
 
@@ -73,14 +76,15 @@ enum Kind {
     Trash,
     /// Out of Trash, with the name from before.
     Restore,
-    /// Of a label whose move to another place went out and is perhaps not finished.
+    /// Of a folder whose move to another place went out and is perhaps not finished, where the
+    /// server can have half of it ([`in_steps`]).
     Detour,
 }
 
 #[derive(Clone, Debug)]
-struct FolderMove {
+pub(crate) struct FolderMove {
     id: i64,
-    remote_id: String,
+    pub(crate) remote_id: String,
     old_parent: Option<String>,
     parent: Option<String>,
     sent: bool,
@@ -285,7 +289,8 @@ pub(crate) fn start(
     match waiting.into_iter().find(|m| m.remote_id == now.remote_id) {
         Some(row) if !row.sent && row.old_parent == place => s.queue.end_folder_move(row.id)?,
         Some(row) => {
-            let row = if has_labels(s, account)? {
+            let goes = matches!(row.kind, Kind::Move | Kind::Detour);
+            let row = if goes && in_steps(s, account)? {
                 row.to(place)
             } else {
                 FolderMove {
@@ -399,7 +404,8 @@ pub(crate) fn next_due(s: &State, account: AccountId) -> Result<Option<i64>> {
 struct Claim {
     /// `sent` is the one from before this request.
     row: FolderMove,
-    labels: bool,
+    /// [`in_steps`].
+    steps: bool,
 }
 
 /// The next move that may go out at `now`, marked as sent. `None` for `now` asks all of them.
@@ -415,11 +421,17 @@ fn claim(s: &State, account: AccountId, now: Option<i64>) -> Result<Option<Claim
     s.queue.save_folder_move(account, &sent)?;
     Ok(Some(Claim {
         row: row.request(),
-        labels: has_labels(s, account)?,
+        steps: in_steps(s, account)?,
     }))
 }
 
-/// Some labels can have their new place, and some the old one.
+/// Whether a move can stop in the middle: some of the labels or of the paths have the new place,
+/// and some the old one.
+fn in_steps(s: &State, account: AccountId) -> Result<bool> {
+    Ok(has_labels(s, account)? || by_path::has_paths(s, account)?)
+}
+
+/// The server can have half of it.
 pub(crate) fn not_finished() -> Error {
     Error::Server {
         message: "The move of a folder is not finished.".into(),
@@ -428,9 +440,24 @@ pub(crate) fn not_finished() -> Error {
 }
 
 /// What the person wants now: the row can have a later place than `sent`, which went out.
-fn current(s: &State, account: AccountId, sent: &FolderMove) -> Result<Option<FolderMove>> {
-    let rows = s.queue.folder_moves(account)?;
+fn current(queue: &Queue, account: AccountId, sent: &FolderMove) -> Result<Option<FolderMove>> {
+    let rows = queue.folder_moves(account)?;
     Ok(rows.into_iter().find(|m| m.id == sent.id))
+}
+
+/// The server has the folder in the place that `sent` asked for. `true`: the person wants it there
+/// still. A later place is a new move.
+pub(crate) fn arrive(queue: &Queue, account: AccountId, sent: &FolderMove) -> Result<bool> {
+    let Some(row) = current(queue, account, sent)? else {
+        return Ok(false);
+    };
+    if row.parent == sent.parent {
+        queue.end_folder_move(row.id)?;
+        return Ok(true);
+    }
+    let old_parent = sent.parent.clone();
+    queue.save_folder_move(account, &again(row, old_parent))?;
+    Ok(false)
 }
 
 /// The server has the folder in the place that `sent` asked for, perhaps under a new id.
@@ -442,16 +469,8 @@ fn finish(
     (done, at): (&DoneMoves, Instant),
 ) -> Result<()> {
     let Answer { folder, was } = answer;
-    if let Some(row) = current(s, account, sent)? {
-        if row.parent == sent.parent {
-            s.queue.end_folder_move(row.id)?;
-            if was.is_some() {
-                show_name(s, account, &sent.remote_id, &folder.name)?;
-            }
-        } else {
-            let old_parent = sent.parent.clone();
-            s.queue.save_folder_move(account, &again(row, old_parent))?;
-        }
+    if arrive(&s.queue, account, sent)? && was.is_some() {
+        show_name(s, account, &sent.remote_id, &folder.name)?;
     }
     if folder.remote_id == sent.remote_id {
         // In the same call as the row: the next list finds one of the two.
@@ -494,7 +513,7 @@ fn again(row: FolderMove, old_parent: Option<String>) -> FolderMove {
 /// The server refused `sent` for good: the folder goes back. Gives it when the person has to hear
 /// of it: not when a later move already took it from that place.
 fn refuse(s: &mut State, account: AccountId, sent: &FolderMove) -> Result<Option<Folder>> {
-    let Some(row) = current(s, account, sent)? else {
+    let Some(row) = current(&s.queue, account, sent)? else {
         return Ok(None);
     };
     if row.parent == row.old_parent {
@@ -574,59 +593,75 @@ impl Worker {
         let _turn = self.move_turn.lock().await;
         loop {
             let claimed = self.db.call(move |s| claim(s, account, now)).await?;
-            let Some(Claim { row: sent, labels }) = claimed else {
+            let Some(claim) = claimed else {
                 return Ok(None);
             };
-            let mut is_half = labels && sent.sent;
-            let error = match self.ask(&sent).await {
-                Ok(Some(answer)) if labels && answer.folder.parent != sent.parent => {
-                    is_half = true;
-                    not_finished()
-                }
-                Ok(Some(answer)) => {
-                    self.finish_folder_move(sent, answer).await?;
-                    continue;
-                }
-                // The next list takes the folder out of the store.
-                Ok(None) => {
-                    self.end_move(&sent).await?;
-                    continue;
-                }
-                Err(error) => error,
-            };
-            if labels && !is_half {
-                let sent = sent.clone();
+            if let Some(waits) = self.send_move(claim).await? {
+                return Ok(Some(waits));
+            }
+        }
+    }
+
+    /// One request and what comes after it. Gives the error when the move has to wait.
+    async fn send_move(&self, Claim { row: sent, steps }: Claim) -> Result<Option<Error>> {
+        let account = self.account;
+        let Some((error, began)) = self.carry_out(&sent, steps).await? else {
+            return Ok(None);
+        };
+        let is_half = steps && (sent.sent || began);
+        if steps && !is_half {
+            let sent = sent.clone();
+            self.db
+                .call(move |s| labels::nothing_began(s, account, &sent))
+                .await?;
+        }
+        // A half is never given up: the count stays below the last one.
+        let attempts = if is_half {
+            sent.attempts.min(MAX_ATTEMPTS - 2)
+        } else {
+            sent.attempts
+        };
+        match self.after(attempts, error)? {
+            (After::Gone, _) => self.end_move(&sent).await?,
+            (After::Refused, error) => self.refuse_folder_move(sent, error).await?,
+            (After::Again { attempts, next_at }, error) => {
+                log::warn!("account {}: the move of a folder waits: {error}", account.0);
                 self.db
-                    .call(move |s| labels::nothing_began(s, account, &sent))
+                    .call(move |s| {
+                        let Some(row) = current(&s.queue, account, &sent)? else {
+                            return Ok(());
+                        };
+                        let row = FolderMove {
+                            attempts,
+                            next_at,
+                            ..row
+                        };
+                        s.queue.save_folder_move(account, &row)
+                    })
                     .await?;
+                return Ok(Some(error));
             }
-            // A half is never given up: the count stays below the last one.
-            let attempts = if is_half {
-                sent.attempts.min(MAX_ATTEMPTS - 2)
-            } else {
-                sent.attempts
-            };
-            match self.after(attempts, error)? {
-                (After::Gone, _) => self.end_move(&sent).await?,
-                (After::Refused, error) => self.refuse_folder_move(sent, error).await?,
-                (After::Again { attempts, next_at }, error) => {
-                    log::warn!("account {}: the move of a folder waits: {error}", account.0);
-                    self.db
-                        .call(move |s| {
-                            let Some(row) = current(s, account, &sent)? else {
-                                return Ok(());
-                            };
-                            let row = FolderMove {
-                                attempts,
-                                next_at,
-                                ..row
-                            };
-                            s.queue.save_folder_move(account, &row)
-                        })
-                        .await?;
-                    return Ok(Some(error));
-                }
+        }
+        Ok(None)
+    }
+
+    /// `None`: the row is done, or the folder is gone. Else the error, and whether the server did
+    /// a part of the move.
+    async fn carry_out(&self, sent: &FolderMove, steps: bool) -> Result<Option<(Error, bool)>> {
+        if let (Some(paths), Kind::Move) = (&self.paths, sent.kind) {
+            return self.move_path(paths, sent).await;
+        }
+        match self.ask(sent).await {
+            Ok(Some(answer)) if steps && answer.folder.parent != sent.parent => {
+                Ok(Some((not_finished(), true)))
             }
+            Ok(Some(answer)) => {
+                self.finish_folder_move(sent.clone(), answer).await?;
+                Ok(None)
+            }
+            // The next list takes the folder out of the store.
+            Ok(None) => self.end_move(sent).await.map(|()| None),
+            Err(error) => Ok(Some((error, false))),
         }
     }
 

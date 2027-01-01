@@ -21,7 +21,7 @@ impl FolderPaths for Paths {
         &'a self,
         _: &'a [String],
         _: &'a str,
-        _: &'a str,
+        _: Change<'a>,
     ) -> BoxFuture<'a, Result<Vec<Pair>>> {
         unreachable!("the plan asks no server")
     }
@@ -51,8 +51,8 @@ fn pairs(all: &[(&str, &str)]) -> Vec<Pair> {
 fn all(moved: Vec<Pair>) -> Progress {
     Progress {
         moved,
-        named: None,
         ends: true,
+        ..Progress::default()
     }
 }
 
@@ -419,6 +419,7 @@ fn a_stop_between_the_two_files_exchanges_the_ids_once() {
         moved: pairs(&[("Work", "Work2")]),
         named: Some((root, "Work2".into())),
         ends: true,
+        ..Progress::default()
     };
     plan(&mut s, account, &Paths, progress).unwrap();
     assert_eq!(stored(&s, account), before);
@@ -458,8 +459,8 @@ fn a_cut_off_rename_keeps_its_row() {
     let (mut s, account, _dir) = world();
     let progress = Progress {
         moved: pairs(&[("Work/A", "Home/A")]),
-        named: None,
         ends: false,
+        ..Progress::default()
     };
     plan(&mut s, account, &Paths, progress).unwrap();
     s.queue.recover_renames(s.store.as_mut()).unwrap();

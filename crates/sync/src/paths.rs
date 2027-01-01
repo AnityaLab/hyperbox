@@ -7,8 +7,9 @@
 //! 1. The row stands from before the request. After a stop the server can have the new paths, so
 //!    nothing of this Account goes to the server before [`FolderPaths::moved`] said it.
 //! 2. [`plan`] gives this file its new ids and saves the new ids of the store in the row of the
-//!    rename, in one transaction. A move has no such row, so its plan makes one. The two never
-//!    wait at the same time.
+//!    rename, in one transaction. A move has no such row, so its plan makes one, and the row of a
+//!    move that is done ends in the same transaction. A rename and a sent move never wait at the
+//!    same time.
 //! 3. [`Queue::recover_renames`] does the plan in the store, before any other use of it.
 //!
 //! When the store has a new id already (a list or a page of the new path came first, or the path
@@ -29,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Event;
 use crate::db::State;
+use crate::folder_moves::{self, FolderMove};
 use crate::jobs::Job;
 use crate::label_deletes::Label;
 use crate::new_folders::as_remote;
@@ -80,6 +82,8 @@ pub(crate) struct Progress {
     pub moved: Vec<Pair>,
     pub named: Option<(FolderId, String)>,
     pub ends: bool,
+    /// The move that the server did.
+    pub arrived: Option<FolderMove>,
 }
 
 impl Plan {
@@ -162,7 +166,10 @@ pub(crate) fn plan(
     };
     let folders = plan.folder_ids();
     if folders.is_empty() {
-        s.queue.save_rename_plan(account, &plan)?;
+        match &progress.arrived {
+            Some(sent) => folder_moves::arrive(&s.queue, account, sent).map(drop)?,
+            None => s.queue.save_rename_plan(account, &plan)?,
+        }
         return Ok(folders);
     }
     let settings = crate::local::account(s.store.as_ref(), account)?.settings;
@@ -177,7 +184,11 @@ pub(crate) fn plan(
     let full = s.queue.full_sync(account)?.flatten().map(new_cursor);
     let ids = paths.messages(&s.queue.message_ids(account)?, &folders);
 
-    let tx = s.queue.conn.transaction().db()?;
+    let tx = s.queue.conn.unchecked_transaction().db()?;
+    if let Some(sent) = &progress.arrived {
+        // Before the new ids: `sent` has the old ones.
+        folder_moves::arrive(&s.queue, account, sent)?;
+    }
     rename_ids(&tx, account, &ids, &folders)?;
     if let Some(cursor) = full {
         tx.execute(

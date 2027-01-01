@@ -3,6 +3,7 @@
 
 use hyperbox_core::contract::source::{Change, MailSource, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::new_folder::Change as PathChange;
 use hyperbox_imap::{new_cursor, new_ids};
 
 use crate::imap::World;
@@ -64,9 +65,14 @@ fn reason(result: Result<RemoteFolder>) -> String {
 }
 
 /// What the server moved, of the Folders in its list before.
-async fn moved(world: &World, before: &[&str], folder: &str, name: &str) -> Vec<(String, String)> {
+async fn moved(
+    world: &World,
+    before: &[&str],
+    folder: &str,
+    change: PathChange<'_>,
+) -> Vec<(String, String)> {
     let before: Vec<String> = before.iter().map(|id| (*id).to_owned()).collect();
-    let moved = world.source().moved_folders(&before, folder, name).await;
+    let moved = world.source().moved_folders(&before, folder, change).await;
     moved.unwrap()
 }
 
@@ -104,7 +110,7 @@ async fn one_command_takes_the_folders_inside_along_and_no_other() {
     );
     assert_eq!(asked(&world), 1);
     assert_eq!(
-        moved(&world, &before, "Clients", "Customers").await,
+        moved(&world, &before, "Clients", PathChange::Name("Customers")).await,
         pairs(&[
             ("Clients", "Customers"),
             ("Clients/Acme", "Customers/Acme"),
@@ -423,7 +429,7 @@ async fn the_sync_after_it_reads_no_mail_again() {
             &world,
             &["Clients", "Clients/Acme", "Clients2"],
             "Clients",
-            "New",
+            PathChange::Name("New"),
         )
         .await;
         let cursor = new_cursor(&page.cursor, &folders).unwrap();
