@@ -219,8 +219,7 @@ Item {
                 list(["Invoices", "Travel"])
                 MailService.folderStays(JSON.stringify({ account: work.id, folder: at("Invoices").id, name: "Invoices", provider: "Outlook", refused: false }))
             } },
-            { what: "it is back", until: () => calmed() && row("Invoices") !== null, then: () => {
-                check(toast("Hyperbox did not delete Invoices"), "the toast: " + shell.toast.message)
+            { what: "it is back, and a toast says it", until: () => calmed() && row("Invoices") !== null && toast("Hyperbox did not delete Invoices"), then: () => {
                 is(shell.mailbox, "inbox", "the view stays")
                 MailService.folderStays(JSON.stringify({ account: work.id, folder: at("Invoices").id, name: "Invoices", provider: "Outlook", refused: true }))
                 check(toast("Outlook did not delete Invoices"), "a refusal: " + shell.toast.message)

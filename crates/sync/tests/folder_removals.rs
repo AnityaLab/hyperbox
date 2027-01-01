@@ -291,6 +291,9 @@ async fn a_new_email_keeps_its_folder() {
             assert_left(&t, &["m1", "m2", "m3", "m900"], &what).await;
             let left = on_server(&t);
             assert!(left.contains(&folder.to_owned()), "{what}: {left:?}");
+            if call != "delete_folder" {
+                assert_eq!(left.len(), 3, "{what}: the empty ones stay too: {left:?}");
+            }
             assert_eq!(shows(&t).await.len(), left.len() + 1, "{what}");
             assert_eq!(stays(&t.events()), ["Old"], "{what}");
             assert_eq!(rows(&t), 0, "{what}");
