@@ -145,7 +145,7 @@ Item {
         if (landed) flash(landed.hidden ? "h:" + landed.account : goal)
         landed = null
         if (focused === "") return
-        // An open menu gives the focus to its line when it closes.
+        // An open menu looks after the focus when it closes.
         if (menu.lineId !== "") menu.lineId = focused
         else focusLine(focused, false, reason)
     }
@@ -646,6 +646,9 @@ Item {
         // The line that the menu is about, "" without one.
         property string lineId
         property bool byKey: false
+        // The line gets the focus when the menu closes. When the mouse opened it while the focus was
+        // outside the tree, Qt gives the focus back: a click in the panel does not take it from the list.
+        property bool focuses: false
         active: false
         sourceComponent: Menu {
             id: card
@@ -654,7 +657,7 @@ Item {
                 const id = menu.lineId
                 menu.lineId = ""
                 tree.menuOpen = false
-                tree.focusLine(id, false, menu.byKey ? Qt.TabFocusReason : Qt.PopupFocusReason)
+                if (menu.focuses) tree.focusLine(id, false, menu.byKey ? Qt.TabFocusReason : Qt.PopupFocusReason)
             }
             Instantiator {
                 model: card.items
@@ -683,6 +686,7 @@ Item {
         menu.item.items = items
         menu.lineId = id
         menu.byKey = !point
+        menu.focuses = menu.byKey || inside
         menuOpen = true
         const row = slots.get(id).face
         if (point) menu.item.popup(row, point.x, point.y)

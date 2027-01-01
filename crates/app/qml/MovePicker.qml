@@ -7,8 +7,8 @@ import Hyperbox
 CommandPalette {
     id: picker
 
-    // The threads, and what is true of all of them: `folders` ({ id, path, role, off }, in
-    // the order of the panel) and `accountName`.
+    // The threads, and what is true of all of them: `folders` ({ id, path, role, hidden,
+    // off }, in the order of the panel) and `accountName`.
     property var rows: []
     property var facts: null
     // The rows are the selection's.

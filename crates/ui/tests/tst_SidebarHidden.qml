@@ -46,7 +46,7 @@ Item {
         hidden = off ? hidden.concat(way) : hidden.filter(other => other !== way)
     }
 
-    TextInput { id: list; objectName: "list"; x: 400; focus: true }
+    TextInput { id: list; objectName: "list"; x: 400 }
     Item {
         id: frame
         width: 250
@@ -110,6 +110,7 @@ Item {
         id: driver
         steps: [
             { what: "the hidden folders are behind one line at the end", until: () => calm() && lines().length > 0, then: () => {
+                list.forceActiveFocus()
                 is(names(), "Inbox Trash Clients Projects Taxes Show 2 hidden folders", "the lines")
                 is(line("Show 2 hidden folders").count, 0, "the line has no number")
                 panel.countUnread = true
@@ -147,7 +148,7 @@ Item {
                 is(commands.join(), "1 Receipts show " + idOf("Receipts"), "the command")
                 is(names("Projects"), "Projects Receipts Taxes Show 1 hidden folder", "the lines")
                 is(folder("Receipts").current, true, "it is still the open folder")
-                is(focused(), "Receipts", "the focus")
+                is(list.activeFocus, true, "the mouse leaves the keys with the list")
                 panel.selectedFolder = idOf("Taxes")
                 rightClick("Receipts")
             } },
@@ -155,10 +156,10 @@ Item {
                 is(menu(), "Hide folder", "the menu")
                 click(items()[0])
             } },
-            { what: "the folder goes and the next one has the focus", until: () => calm() && items().length === 0, then: () => {
+            { what: "the folder goes", until: () => calm() && items().length === 0, then: () => {
                 is(commands[1], "1 Receipts hide " + idOf("Receipts"), "the command")
                 is(names("Projects"), "Projects Taxes Show 2 hidden folders", "the lines, with the block closed")
-                is(focused(), "Taxes", "the focus")
+                is(list.activeFocus, true, "the keys stay with the list")
                 // Undo, from the toast.
                 change("Receipts", false)
             } },
@@ -174,11 +175,14 @@ Item {
             } },
             { what: "it opens the block", until: () => calm() && items().length === 0, then: () => {
                 is(names("Hidden folders"), "Hidden folders Clients/Old deals", "the lines")
-                is(focused(), "Hidden folders", "the focus")
+                is(list.activeFocus, true, "the keys stay with the list")
             } },
 
             // The keys.
             { what: "the menu key on the row with the focus", then: () => {
+                panel.focusCurrent()
+                is(focused(), "Taxes", "the open folder")
+                key(Qt.Key_Down)
                 key(Qt.Key_Down)
                 is(focused(), "Old deals", "the folder in the block")
                 key(Qt.Key_Menu)
@@ -191,6 +195,13 @@ Item {
             { what: "Escape gives the focus back with its ring", until: () => items().length === 0, then: () => {
                 is(focused(), "Old deals", "the focus")
                 is(folder("Old deals").visualFocus, true, "the ring")
+                rightClick("Taxes")
+            } },
+            { what: "a menu of the mouse, with the keys in the panel", until: () => items().length > 0, then: () => key(Qt.Key_Escape) },
+            { what: "takes them to its row", until: () => items().length === 0, then: () => {
+                is(focused(), "Taxes", "the focus")
+                key(Qt.Key_Down)
+                key(Qt.Key_Down)
                 key(Qt.Key_F10, Qt.ShiftModifier)
             } },
             { what: "Shift+F10 and Enter", until: () => items().length > 0, then: () => key(Qt.Key_Return) },
@@ -246,10 +257,32 @@ Item {
                 panel.selectedKey = "inbox"
                 panel.selectedFolder = -1
             } },
-            { what: "at its top", until: () => calm() && folder("Inbox") !== null, then: () => change("Clients/North", false) },
+            { what: "at its top", until: () => calm() && folder("Inbox") !== null, then: () => change("Taxes", true) },
+            { what: "without its last folder", until: calm, then: () => change("Taxes", false) },
             { what: "a folder that is back shows", until: calm, then: () => {
-                const row = folder("North")
-                check(row && row.mapToItem(frame, 0, row.height).y <= frame.height && row.mapToItem(frame, 0, 0).y >= 0, "North is on screen")
+                const row = folder("Taxes")
+                check(row && row.mapToItem(frame, 0, row.height).y <= frame.height && row.mapToItem(frame, 0, 0).y >= 0, "Taxes is on screen")
+            } },
+
+            // A hidden folder around one that shows.
+            { what: "Clients is hidden, North is not", then: () => {
+                frame.height = 900
+                hidden = ["Clients"]
+            } },
+            { what: "it stays around North, and is in the block too", until: () => calm() && folder("Old deals") !== null, then: () => {
+                is(names("Inbox"), "Inbox Trash Clients North Old deals Projects Receipts Taxes Hidden folders Clients", "the lines")
+                hidden = ["Clients/Old deals"]
+                set(1, ["hidden"], false)
+            } },
+
+            // Letters.
+            { what: "a typed name", until: () => calm() && line("Show 1 hidden folder") !== null, then: () => {
+                panel.focusCurrent()
+                for (const letter of [Qt.Key_O, Qt.Key_L, Qt.Key_D]) key(letter)
+            } },
+            { what: "finds a hidden folder and opens the block", until: () => calm() && focused() === "Old deals", then: () => {
+                is(names("Hidden folders"), "Hidden folders Clients/Old deals", "the lines")
+                key(Qt.Key_Escape)
             } },
 
             // A provider that hides nothing.

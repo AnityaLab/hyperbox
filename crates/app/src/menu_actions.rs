@@ -648,6 +648,21 @@ mod tests {
     }
 
     #[test]
+    fn a_move_names_the_folders_that_the_sidebar_hides() {
+        let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
+        let mut bills = folder(2, "Bills", None);
+        bills.hidden = true;
+        let mut sent = folder(3, "Sent", Some(FolderRole::Sent));
+        sent.hidden = true;
+        let hidden: Vec<_> = choices(&[folder(1, "Travel", None), bills, sent], &account, &HashSet::new())
+            .into_iter()
+            .filter(|c| c.hidden)
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(hidden, [["Bills"]]);
+    }
+
+    #[test]
     fn a_thread_says_where_the_messages_that_can_move_are() {
         let places = [&["INBOX"][..], &["INBOX"], &["Travel"], &["Trash"]];
         let world = World::new(&places.map(|names| (0, names, true, false)));
