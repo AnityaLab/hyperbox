@@ -38,7 +38,7 @@ Item {
 
     onWaitingChanged: sidebarState.making = waiting.filter(r => r.left)
         .map(r => ({ account: r.account, parent: r.parent ? sidebarState.rowKey(r.parent) : "", name: r.name, id: -100 - r.ask }))
-    onNavChanged: Qt.callLater(land)
+    onNavChanged: if (landing.length > 0 || waiting.length > 0) Qt.callLater(land)
 
     // ---- The name.
     function accountOf(id) { return nav.accounts.find(a => a.id === id) ?? null }
