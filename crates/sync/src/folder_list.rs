@@ -87,6 +87,27 @@ impl FolderList {
         at.map_or(0, |at| self.threads[at].1)
     }
 
+    /// How many Threads of the list were on this computer.
+    pub fn stored(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// A list for tests: `(message, thread)` of the mail on this computer, and the ids of the
+    /// other emails.
+    #[doc(hidden)]
+    pub fn of(
+        account: AccountId,
+        folder: FolderId,
+        stored: &[(i64, i64)],
+        others: Vec<String>,
+    ) -> Self {
+        let stored = stored.iter().map(|(message, thread)| {
+            let id = format!("stored-{message}");
+            (id, MessageId(*message), ThreadId(*thread))
+        });
+        Self::new(account, folder, stored.collect(), others)
+    }
+
     /// [`crate::Engine::listed`].
     pub(crate) fn count(
         &self,

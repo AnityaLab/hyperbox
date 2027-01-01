@@ -95,6 +95,21 @@ impl Selection {
         self.drag = None;
     }
 
+    /// Rows of a selected folder that loaded: they count as checked before every other one, and a
+    /// running range or drag keeps them.
+    pub(super) fn add(&mut self, rows: &[ThreadId]) {
+        if rows.is_empty() {
+            return;
+        }
+        let before = |list: &mut Vec<ThreadId>| {
+            list.splice(0..0, rows.iter().rev().copied());
+        };
+        before(&mut self.checked);
+        self.base.as_mut().map(before);
+        self.drag.as_mut().map(|drag| before(&mut drag.base));
+        self.set.extend(rows);
+    }
+
     /// A press on the checkbox of `order[from]` starts to drag. The drag checks rows when that
     /// row was not checked, and unchecks them when it was. The row becomes the anchor.
     pub(super) fn begin_drag(&mut self, order: &[ThreadId], from: usize) {

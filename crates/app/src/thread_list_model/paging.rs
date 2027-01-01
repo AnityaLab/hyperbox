@@ -13,7 +13,7 @@ use hyperbox_core::contract::store::Page;
 use hyperbox_sync::AccountState;
 
 use super::rows::{Row, rows};
-use super::{PAGE, display, qobject};
+use super::{Hidden, PAGE, display, qobject};
 use crate::mail_service::account_state::request_failure;
 use crate::mailbox::Mailbox;
 use crate::service::service;
@@ -458,6 +458,10 @@ impl qobject::ThreadListModel {
         if self.fill_to == 0 || self.fetching || self.local_error.is_some() {
             return;
         }
+        // The server still has the mail of a folder that an action takes out.
+        if (self.away.iter()).any(|(_, until)| matches!(until, Hidden::Pending)) {
+            return;
+        }
         let remaining = self.fill_to.saturating_sub(self.rows.len());
         match next_fill(remaining, self.more, &self.folders) {
             Fill::Done => self.as_mut().rust_mut().fill_to = 0,
@@ -525,15 +529,10 @@ impl qobject::ThreadListModel {
 
     fn append(mut self: Pin<&mut Self>, page: Vec<Row>) {
         let full = page.len() >= PAGE as usize;
-        let skip: HashSet<ThreadId> = self
-            .rows
-            .iter()
-            .map(|r| r.thread.id)
-            .chain(self.hidden.keys().copied())
-            .collect();
+        let skip: HashSet<ThreadId> = self.rows.iter().map(|r| r.thread.id).collect();
         let fresh: Vec<Row> = page
             .into_iter()
-            .filter(|r| !skip.contains(&r.thread.id))
+            .filter(|r| !skip.contains(&r.thread.id) && !self.is_out(r.thread.id))
             .collect();
         self.as_mut().rust_mut().more = full
             && !fresh.is_empty()
