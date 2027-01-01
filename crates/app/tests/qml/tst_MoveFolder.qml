@@ -171,7 +171,11 @@ Item {
                 check(!offered().startsWith("Top"), "not the top level")
                 choose("invoices")
             } },
-            { what: "it is in Invoices", until: () => done() && at("Invoices/2026") !== null && shell.toast.visible, then: () => undoFirst() },
+            { what: "it is in Invoices", until: () => done() && at("Invoices/2026") !== null && shell.toast.visible, then: () => {
+                // The button closes its toast after its action: the answer has to stay.
+                shell.compose.toastAction = undoFirst
+                press("Undo")
+            } },
             { what: "no Undo", until: () => toast("Invoices › 2026 stays in its new place: Invoices has a folder with this name already"), then: () => {
                 check(at("2026") !== null, "the folder stays")
                 hold()

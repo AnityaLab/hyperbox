@@ -101,7 +101,8 @@ Item {
         if (!row) return
         const parent = parentOf(entry, move.from.key)
         if ((parent || move.from.key === "") && creation.inside(entry, parent).some(r => r.id !== row.id && !r.category && creation.same(r.label, row.label)))
-            return sayNo(staysText({ name: move.name, to: move.from }))
+            // The button of a toast closes its toast after this, so the answer comes after that.
+            return Qt.callLater(sayNo, staysText({ name: move.name, to: move.from }))
         start(move.account, move.folder, move.from, move)
     }
 
