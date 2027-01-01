@@ -362,9 +362,11 @@ Item {
         if (keyboard && menu.navigable().length) menu.makeCurrent(menu.navigable()[0])
     }
     // The folder that the person looks at, or -1 where the list is not one folder: the engine then
-    // finds what each message leaves. A search in an open folder lists only that folder.
+    // finds what each message leaves. A search in an open folder lists only that folder. A label is
+    // no such folder: mail moves out of its real folder and keeps the label.
     function viewFolder(c) {
         const holds = f => c.in.includes(f.id)
+        if (c.folders.some(f => f.label && f.id === shell.folderId)) return -1
         // The reader can keep a thread that left the open folder (KeptThread).
         if (shell.folderId >= 0) return c.in.includes(shell.folderId) ? shell.folderId : -1
         if (shell.threads.searching) return -1
@@ -405,8 +407,10 @@ Item {
         const open = !windowed && (shell.folderId >= 0 ? shell.folderId === folder.id
             : !shell.threads.searching && folder.role !== "" && folder.role === shell.mailbox && (folder.role !== "archive" || shell.scope >= 0))
         if (open) shell.keepOpen(thread)
-        const path = folder.path.length > 3 ? [folder.path[0], "…", folder.path[folder.path.length - 1]] : folder.path
-        file([thread], shell.thread.account.id, folder.id, path.join(" › "), false, open)
+        // `name` is the own name, or the whole path when another folder has that name.
+        const last = folder.path[folder.path.length - 1]
+        const name = folder.name !== last && folder.path.length > 3 ? [folder.path[0], "…", last].join(" › ") : folder.name
+        file([thread], shell.thread.account.id, folder.id, name, false, open)
     }
     function file(threads, account, folder, name, added, leaves = false) {
         shell.threads.fileThreads(JSON.stringify({ threads, account, folder, name, added, leaves }))

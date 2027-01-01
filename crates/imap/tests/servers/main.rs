@@ -7,6 +7,7 @@ mod deletes_many;
 mod hardening;
 mod imap;
 mod kept;
+mod labels;
 mod limits;
 mod listing;
 mod long_sets;

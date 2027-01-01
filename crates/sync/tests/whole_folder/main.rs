@@ -11,7 +11,7 @@ use hyperbox_conformance::engine::*;
 use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::Error;
-use hyperbox_core::contract::model::{AccountId, Flags, FolderId, FolderRole};
+use hyperbox_core::contract::model::{Account, AccountId, Flags, FolderId, FolderRole, ProfileId};
 use hyperbox_core::contract::query::{Query, Term};
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::{
@@ -34,6 +34,8 @@ enum Kind {
     Gmail,
     /// A Message can be in many Folders.
     Fastmail,
+    /// `Labels/…` are the labels of an email beside its one Folder.
+    Proton,
 }
 
 const KINDS: [Kind; 3] = [Kind::Imap, Kind::Gmail, Kind::Fastmail];
@@ -143,9 +145,20 @@ impl World {
             Kind::Imap => (imap_account(), imap_folders()),
             Kind::Gmail => (gmail_account(), gmail_folders()),
             Kind::Fastmail => (fastmail_account(), imap_folders()),
+            Kind::Proton => {
+                let profile = ProfileId::Proton;
+                let account = Account {
+                    profile,
+                    ..imap_account()
+                };
+                (account, imap_folders())
+            }
         };
         if kind == Kind::Gmail {
             folders.push(folder("STARRED", "Starred", Some(FolderRole::Starred)));
+        }
+        if kind == Kind::Proton {
+            folders.push(folder("Labels/Blue", "Labels/Blue", None));
         }
         let fake = Fake::new(folders);
         {
@@ -153,7 +166,7 @@ impl World {
             s.groups = true;
             s.labels = kind == Kind::Gmail;
             s.trash_keeps_labels = s.labels;
-            if kind == Kind::Imap {
+            if matches!(kind, Kind::Imap | Kind::Proton) {
                 s.ids = Ids::Copyuid;
             }
         }
@@ -606,6 +619,42 @@ async fn the_undo_in_gmails_trash_knows_the_labels() {
         };
         assert_eq!(sorted(labels()), sorted(before.clone()), "{change:?}");
     }
+}
+
+/// The mail of a label leaves the folder that it is in, and keeps the label. A label as the
+/// target is one more label.
+#[tokio::test(start_paused = true)]
+async fn all_mail_of_a_label_moves_and_all_mail_of_a_folder_gets_one() {
+    let blue = "Labels/Blue";
+    let here = pages(1..=10, &["INBOX", blue]);
+    let world = World::new(Kind::Proton, here, pages(11..=20, &["Travel", blue])).await;
+    let mut before = all(1..=10, &["INBOX", blue], UNREAD);
+    let archive = world.folder("Archive").await;
+    let changed = world.change(blue, FolderChange::Move(archive)).await;
+    world.settle().await;
+    // Proton has one folder for an email, so the new one replaces a folder that only it knows.
+    for m in world.fake.script().server.values_mut() {
+        m.folders.retain(|f| f != "Travel");
+    }
+    let want = all(1..=20, &["Archive", blue], UNREAD);
+    world.assert_all(&want, "moved").await;
+    // An email never has only labels: the ones from that folder stay where they are.
+    assert_eq!(world.undo(changed).await, 10);
+    world.settle().await;
+    before.extend(all(11..=20, &["Archive", blue], UNREAD));
+    world.assert_all(&before, "back").await;
+
+    let here = pages(1..=10, &["INBOX"]);
+    let world = World::new(Kind::Proton, here, pages(11..=20, &["INBOX"])).await;
+    let label = world.folder(blue).await;
+    let changed = world.change("INBOX", FolderChange::Move(label)).await;
+    world.settle().await;
+    let want = all(1..=20, &["INBOX", blue], UNREAD);
+    world.assert_all(&want, "labelled").await;
+    world.undo(changed).await;
+    world.settle().await;
+    let before = all(1..=20, &["INBOX"], UNREAD);
+    world.assert_all(&before, "without the label").await;
 }
 
 #[tokio::test(start_paused = true)]

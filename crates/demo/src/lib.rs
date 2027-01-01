@@ -141,6 +141,42 @@ fn folders(tone: u8) -> Vec<RemoteFolder> {
     list
 }
 
+/// The folders and labels of [`DemoSource::bridge`], with the label of the third demo Account
+/// whose mail each one has.
+const BRIDGE: [(&str, Option<&str>); 9] = [
+    ("Folders/Clients", None),
+    ("Folders/Clients/North", Some(mail::CONTRACTS)),
+    ("Folders/Receipts", None),
+    ("Labels/Invoices", None),
+    ("Labels/Launch", Some("Label_11")),
+    ("Labels/Legal", Some("Label_3")),
+    ("Labels/Team", Some("Label_12")),
+    ("Labels/Travel", Some(mail::TRAVEL)),
+    ("Archive", None),
+];
+
+fn bridge_folders() -> Vec<RemoteFolder> {
+    let mut list = folders(0);
+    list.retain(|f| {
+        !matches!(
+            f.role,
+            None | Some(FolderRole::Starred | FolderRole::Important)
+        )
+    });
+    let parents = ["Folders", "Labels"].map(|name| RemoteFolder {
+        holds_mail: false,
+        ..RemoteFolder::new(name, name, None)
+    });
+    let from = list.len();
+    list.extend(parents);
+    list.extend(BRIDGE.iter().map(|(path, _)| {
+        let role = (*path == "Archive").then_some(FolderRole::Archive);
+        RemoteFolder::new(*path, *path, role)
+    }));
+    folder_path::nest(&mut list[from..]);
+    list
+}
+
 impl DemoSource {
     /// The source of the demo Account with `tone` (1 … 3). Panics for another tone: the demo
     /// has no such Account.
@@ -167,6 +203,29 @@ impl DemoSource {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         mail.insert(0, mail::code(&owner.unwrap_or_default()));
+        source
+    }
+
+    /// The mail of the third Account as Proton Mail Bridge gives it: an email is in one folder,
+    /// and also in the mailbox of each of its labels.
+    pub fn bridge() -> Self {
+        let mut source = Self::new(3);
+        source.folders = bridge_folders();
+        let mail = source
+            .mail
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for m in mail {
+            for folder in &mut m.folders {
+                let path = BRIDGE.iter().find(|(_, was)| *was == Some(folder.as_str()));
+                if let Some((path, _)) = path {
+                    *folder = (*path).into();
+                }
+            }
+            if m.folders.iter().all(|f| f.starts_with("Labels/")) {
+                m.folders.insert(0, "Archive".into());
+            }
+        }
         source
     }
 

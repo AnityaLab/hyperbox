@@ -23,6 +23,10 @@ Item {
         folder(13, ["Clients", "Globex"]), folder(14, ["Clients", "Globex", "2026"]),
         folder(15, ["Board"], "", "readOnly"), folder(16, ["Old press"], "", "unopened"),
         folder(17, ["Folder 2"]), folder(18, ["Folder 10"]), folder(19, ["Legal"])] })
+    // An account where mail is in one folder and can have labels.
+    readonly property var labeled: ({ accountId: 1, accountName: "Proton", folders: [
+        folder(1, ["Inbox"], "inbox"), folder(4, ["Trash"], "trash"), folder(6, ["Archive"], "archive"), folder(10, ["Clients"]),
+        folder(20, ["Labels", "Legal"]), folder(21, ["Labels", "Travel"])].map(f => Object.assign({ label: f.id >= 20 }, f)) })
     readonly property var odd: ({ accountId: 1, accountName: "<b>Work</b> & %1", folders: [
         folder(1, ["<b>Bold</b> & <img src=x>"]), folder(2, ["   "]), folder(3, ["R/D"]), folder(4, ["100%", "%1 %2"]),
         folder(5, ["مشاريع", "٢٠٢٦"]), folder(6, ["x".repeat(4000)]), folder(7, ["Line\nbreak"]),
@@ -168,6 +172,18 @@ Item {
                 key(Qt.Key_Down)
                 key(Qt.Key_Return)
                 same(picked, [12, 4, 12], "a folder in it")
+            } },
+            { what: "it closed again", until: () => !picker.visible, then: () => picker.show([{ id: 7 }], test.labeled, false, [10, 21], [20, 10], true) },
+            { what: "a label", until: () => picker.opened && test.rowOf(20) !== null, then: () => {
+                same(groups(), [["Recent", [20]], ["Proton", [21]]], "only labels come to mail")
+                check(!rowOf(21).enabled && rowOf(21).current, "the label that it has")
+                key(Qt.Key_Escape)
+            } },
+            { what: "no label", until: () => !picker.visible, then: () => picker.show([{ id: 7 }], test.labeled, false, [10, 21], [20]) },
+            { what: "a move", until: () => picker.opened && test.rowOf(6) !== null, then: () => {
+                same(groups(), [["Proton", [1, 6, 10]], ["Spam and Trash", [4]]], "mail moves only to folders")
+                type("legal")
+                check(picker.items.length === 0, "nor by its name")
             } }
         ]
     }
