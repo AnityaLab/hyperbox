@@ -856,15 +856,14 @@ mod tests {
             (imap, proton, "Labels/Travel", false),
         ] {
             let mut store = SqliteStore::in_memory().unwrap();
-            let mut account =
-                crate::service::google_account("me@example.com".into(), "Work".into(), 1);
-            account.mail.backend = backend.clone();
-            account.profile = profile;
+            let account = crate::service::google_account("me@example.com".into(), "Work".into(), 1);
             let id = store.add_account(&account).unwrap();
             let mut travel = RemoteFolder::new(path, "Travel", None);
             travel.rights.rename = true;
             store.set_folders(id, &[travel]).unwrap();
-            let accounts = store.accounts().unwrap();
+            let mut accounts = store.accounts().unwrap();
+            accounts[0].mail.backend = backend.clone();
+            accounts[0].profile = profile;
             let can = Can {
                 hides: HashSet::new(),
                 creates: HashSet::new(),
