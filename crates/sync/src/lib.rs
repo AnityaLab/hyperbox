@@ -37,6 +37,7 @@ mod codes;
 mod db;
 mod deletes;
 mod delta;
+pub use delta::bins;
 mod departed;
 mod draft_mirror;
 mod drafts;
@@ -386,11 +387,12 @@ pub enum Event {
     },
     /// The Folder with this `name` is shown again after [`Engine::delete_folder_forever`], with what
     /// is left in it: the server refused, an email or a Folder came into it, or another device took
-    /// it out of Trash.
+    /// it out of Trash. `refused`: it was the server.
     FolderStays {
         account: AccountId,
         folder: FolderId,
         name: String,
+        refused: bool,
     },
     /// The server refused for good to take the Folder with this `name` out of Trash and into
     /// `parent` (`None`: the top level), so it stays there. `taken`: a Folder in `parent` has the

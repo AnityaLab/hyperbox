@@ -630,6 +630,7 @@ impl Worker {
     /// The folders that are left are shown again.
     async fn stop_removal(&self, row: Removal, refusal: Option<Error>) -> Result<()> {
         let account = self.account;
+        let refused = refusal.is_some();
         match refusal {
             Some(error) => log::warn!(
                 "account {}: the server refused to delete a folder: {error}",
@@ -651,6 +652,7 @@ impl Worker {
                 account,
                 folder: folder.id,
                 name: folder.name,
+                refused,
             });
         }
         // Another device can have changed them.

@@ -74,6 +74,12 @@ pub struct Places {
     bins: Bins,
 }
 
+/// The Folders of an Account that [`crate::Engine::delete_forever`] takes Messages out of, by remote
+/// id.
+pub fn bins(folders: &[Folder]) -> Bins {
+    Bins::of(&as_remote(folders))
+}
+
 impl Places {
     /// `labels`: the Account has labels (`MailSemantics::no_folder`).
     pub fn new(folders: &[Folder], labels: bool) -> Self {
@@ -88,7 +94,7 @@ impl Places {
                 .collect(),
             trash: with(FolderRole::Trash).next(),
             labels: labels.then(|| with(FolderRole::Inbox).collect()),
-            bins: Bins::of(&as_remote(folders)),
+            bins: bins(folders),
         }
     }
 
