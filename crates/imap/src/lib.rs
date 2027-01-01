@@ -43,6 +43,7 @@ mod clock;
 mod create;
 mod cursor;
 mod delete;
+mod delete_folder;
 mod drafts;
 mod folders;
 mod gmail;
@@ -96,6 +97,7 @@ pub use settings::{Credentials, ImapSettings, PasswordSource, Sasl, Security, Se
 pub use smtp::SmtpSubmission;
 
 use actions::Content;
+use delete_folder::keep_from_delete;
 use limits::Limits;
 use marks::CopyMarks;
 use rights::KnownRights;
@@ -406,10 +408,14 @@ impl ImapSource {
             asked
         };
         known.apply(&mut tree.mailboxes);
+        tree.mailboxes.append(&mut tree.no_mail);
+        let asked = match asked {
+            Ok(()) => keep_from_delete(&mut c, &mut tree.mailboxes).await,
+            failed => failed,
+        };
         if let Err(e) = Self::settle(&mut slot, c, asked) {
             log::warn!("IMAP: the rights of the folders are not known: {e}");
         }
-        tree.mailboxes.append(&mut tree.no_mail);
         if let Some(root) = self.folder_root {
             for folder in &mut tree.mailboxes {
                 let path = format!("{}/", folders::path_of(&folder.remote_id));
@@ -417,6 +423,7 @@ impl ImapSource {
                 // The places themselves ("Folders", "Labels") are of the server.
                 let level = path.trim_end_matches('/').contains('/');
                 folder.rights.rename &= level;
+                folder.rights.delete &= level;
             }
         }
         Ok(tree.mailboxes)
@@ -896,6 +903,14 @@ impl MailSource for ImapSource {
         parent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<RemoteFolder>> {
         Box::pin(self.change_path(folder, FolderChange::Parent(parent)))
+    }
+
+    fn trash_folder<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<Option<RemoteFolder>>> {
+        Box::pin(self.throw_folder(folder))
+    }
+
+    fn delete_folder<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.remove_folder(folder))
     }
 
     fn body<'a>(&'a self, remote_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {

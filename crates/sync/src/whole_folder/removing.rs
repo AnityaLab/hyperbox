@@ -25,7 +25,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::Event;
-use crate::folder_moves::After;
+use crate::folder_moves::{After, check_not_in_groups};
 use crate::new_folders::as_remote;
 
 /// Version 28. `folders`: the `remote_id`s, the one that the person deleted first. `change`: the
@@ -428,16 +428,25 @@ fn finish(s: &mut State, account: AccountId, row: &Removal) -> Result<()> {
     }
     crate::departed::note(s, account, &before, &list)?;
     s.store.set_folders(account, &list)?;
+    // Where the id is the path, the next folder with the same name has it too.
+    if !crate::folder_moves::has_paths(s, account)? {
+        remember_gone(&mut s.queue, account, row);
+    }
+    s.queue.end_folder_removal(row.id)
+}
+
+fn remember_gone(queue: &mut Queue, account: AccountId, row: &Removal) {
     let now = Instant::now();
     let gone = row.folders.iter().map(|id| (account, now, id.clone()));
-    s.queue.removed.0.extend(gone);
-    s.queue.end_folder_removal(row.id)
+    queue.removed.0.extend(gone);
 }
 
 impl Worker {
     async fn tree(&self, folder: FolderId) -> Result<Tree> {
         let account = self.account;
         self.reachable("Sign in to refresh this folder.")?;
+        let check = move |s: &mut State| check_not_in_groups(s, account, folder);
+        self.db.call(check).await?;
         // The server deletes an email only while its Folder is in Trash there.
         self.finish_folder_moves().await?;
         self.refresh_folders().await?;
@@ -518,7 +527,7 @@ impl Worker {
     /// [`crate::Engine::folder_contents`].
     pub(crate) async fn folder_contents(&self, folder: FolderId) -> Result<FolderContents> {
         // An email that a job deletes between the list and the store is in neither.
-        let _reads = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await?;
         let _changes = self.changes_too().await;
         Ok(self.tree(folder).await?.contents())
     }
@@ -526,7 +535,7 @@ impl Worker {
     /// [`crate::Engine::delete_folder_forever`].
     pub(crate) async fn delete_folder_forever(&self, contents: &FolderContents) -> Result<()> {
         let account = self.account;
-        let _reads = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await?;
         let _changes = self.changes_too().await;
         let mut tree = self.tree(contents.folder).await?;
         let Seen { folders, emails } = &*contents.seen;
@@ -561,6 +570,10 @@ impl Worker {
                 Ok(true) => {
                     self.db.call(move |s| finish(s, account, &row)).await?;
                     self.emit(Event::ThreadsChanged { account });
+                    if self.paths.is_some() {
+                        // `finish` does not guard against a late list there: the next one is right.
+                        self.signals.wake.notify_one();
+                    }
                     continue;
                 }
                 Ok(false) => None,
@@ -663,8 +676,8 @@ impl Worker {
 
 impl Mail {
     fn is_in(&mut self, folders: &[FolderId]) {
-        let lists = std::iter::once(&mut self.meta.folders).chain(&mut self.on_server);
-        for list in lists {
+        let known = [Some(&mut self.meta.folders), self.on_server.as_mut()];
+        for list in known.into_iter().flatten() {
             let new = folders.iter().filter(|f| !list.contains(f));
             let new: Vec<FolderId> = new.copied().collect();
             list.extend(new);
