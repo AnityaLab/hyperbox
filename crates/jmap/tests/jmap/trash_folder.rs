@@ -119,7 +119,10 @@ async fn a_folder_with_mail_or_a_folder_inside_stays() {
     fake.state().emails = vec![json!({ "id": "new", "mailboxIds": { "june": true } })];
     for id in ["june", "2026", "inbox", "trash", "closed"] {
         let refused = client(&fake).delete_folder(id).await;
-        assert!(matches!(refused, Err(Error::Rejected(_))), "{id}: {refused:?}");
+        assert!(
+            matches!(refused, Err(Error::Rejected(_))),
+            "{id}: {refused:?}"
+        );
     }
     // Only the server knows about the mail.
     assert_eq!(requests(&fake), 1);

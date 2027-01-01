@@ -795,8 +795,7 @@ fn answer(
                 Some(f) => {
                     let inside = |m: &&FakeMessage| !m.deleted && m.folder == f.id;
                     let mut row = folder_row(state, f);
-                    row["totalItemCount"] =
-                        state.messages.values().filter(inside).count().into();
+                    row["totalItemCount"] = state.messages.values().filter(inside).count().into();
                     ok(selected(row, &query))
                 }
                 None => error(404, "ErrorItemNotFound"),

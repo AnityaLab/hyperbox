@@ -467,7 +467,12 @@ async fn a_message_of_a_folder_that_left_deleted_items_stays() {
     let below = FakeFolder::new("f-below", "Old", Some(TRASH));
     fake.state().folders.push(below);
     for n in 0..30 {
-        fake.deliver("f-below", &format!("m{n:03}"), "Hello", "2026-11-20T09:00:00Z");
+        fake.deliver(
+            "f-below",
+            &format!("m{n:03}"),
+            "Hello",
+            "2026-11-20T09:00:00Z",
+        );
     }
     let mail = source(&fake);
     mail.folders().await.unwrap();
