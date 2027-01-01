@@ -221,6 +221,14 @@ impl Worker {
                 return;
             }
         };
+        // The refusal comes before the end of its change: what the app hears after an end is not
+        // about that change.
+        if changes.iter().any(|change| change.ended) {
+            let refused = self.refused().take();
+            if let Some(error) = refused {
+                self.emit(Event::DeleteRefused { account, error });
+            }
+        }
         let mut told = self.told();
         for change in changes {
             let numbers = (change.emails, change.done, change.refused);

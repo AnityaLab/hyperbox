@@ -17,9 +17,6 @@ pub struct LargeChanges {
     /// Deletes that a provider refused while it empties a folder of the account. The end of that
     /// change says it, or [`LargeChanges::untold`] gives it back.
     refused: HashMap<AccountId, Error>,
-    /// The end of a change said how many emails the provider kept, and the engine has not given
-    /// the refusal itself yet.
-    said: HashSet<AccountId>,
     read: bool,
 }
 
@@ -44,9 +41,6 @@ impl LargeChanges {
 
     /// The provider refused to delete mail. `None`: the end of a change says it.
     pub fn refused(&mut self, account: AccountId, error: Error) -> Option<Error> {
-        if self.said.remove(&account) {
-            return None;
-        }
         if !self.deletes(account) {
             return Some(error);
         }
@@ -61,15 +55,13 @@ impl LargeChanges {
         if change.change != FolderChange::DeleteForever {
             return None;
         }
-        if change.refused > 0 && !self.refused.contains_key(&account) {
-            self.said.insert(account);
+        if change.refused > 0 {
+            self.refused.remove(&account);
         }
         if self.deletes(account) {
             return None;
         }
-        self.refused
-            .remove(&account)
-            .filter(|_| change.refused == 0)
+        self.refused.remove(&account)
     }
 
     fn deletes(&self, account: AccountId) -> bool {
@@ -167,18 +159,39 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_after_the_end_of_its_folder_has_no_second_message() {
+    fn the_end_of_a_folder_hides_no_later_refusal() {
         let mut all = LargeChanges::default();
-        all.set(delete(1, 5));
-        let end = LargeChange {
+        // The provider refused a part before the start of Hyperbox.
+        let waits = LargeChange {
             refused: 3,
-            ended: true,
             ..delete(1, 5)
+        };
+        all.read(vec![waits]);
+        let end = LargeChange {
+            ended: true,
+            ..waits
         };
         all.set(end);
         assert_eq!(all.untold(&end), None);
-        assert_eq!(all.refused(AccountId(1), refusal()), None);
+        // One more email, without its folder.
         assert_eq!(all.refused(AccountId(1), refusal()), Some(refusal()));
+    }
+
+    #[test]
+    fn the_end_of_the_next_folder_does_not_say_it_again() {
+        let mut all = LargeChanges::default();
+        all.set(delete(1, 5));
+        all.set(delete(1, 6));
+        assert_eq!(all.refused(AccountId(1), refusal()), None);
+        let end = |id, refused| LargeChange {
+            refused,
+            ended: true,
+            ..delete(1, id)
+        };
+        all.set(end(5, 3));
+        assert_eq!(all.untold(&end(5, 3)), None);
+        all.set(end(6, 0));
+        assert_eq!(all.untold(&end(6, 0)), None);
     }
 
     #[test]
