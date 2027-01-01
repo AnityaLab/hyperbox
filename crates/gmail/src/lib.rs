@@ -177,7 +177,9 @@ impl GmailSource {
         let visibility = if hidden { "labelHide" } else { "labelShow" };
         // Only this field: `messageListVisibility` is about the label on each message.
         let change = serde_json::json!({ "labelListVisibility": visibility });
-        self.api.patch_unread(&["labels", id], &change).await
+        self.api
+            .patch_unread(Lane::Now, &["labels", id], &change)
+            .await
     }
 
     async fn create_label(&self, parent: Option<&str>, name: &str) -> Result<RemoteFolder> {

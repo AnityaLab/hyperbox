@@ -323,6 +323,8 @@ pub(crate) fn keep_places(
     list: &mut [RemoteFolder],
 ) -> Result<()> {
     labels::gather(s, account, list)?;
+    // `list` then has the places of the store, which say nothing about the server.
+    let is_renamed = s.queue.folder_rename(account)?.is_some();
     done.apply(now, list);
     let mut waiting = Vec::new();
     for mut row in s.queue.folder_moves(account)? {
@@ -331,7 +333,7 @@ pub(crate) fn keep_places(
         };
         let other_name = row.kind == Kind::Restore && row.name.as_ref() != Some(&folder.name);
         if folder.parent == row.parent && !other_name {
-            if !row.sent {
+            if !row.sent && !is_renamed {
                 // Another device did the same.
                 s.queue.end_folder_move(row.id)?;
             }

@@ -64,6 +64,8 @@ async fn synced(inside: usize) -> App {
     app.start();
     until(async || app.has("m1").await).await;
     check_names(app.shown().await, "Work");
+    // The list and the text: the first sync reads the email two times.
+    until(async || app.gmail.mailbox().count("GET messages/m1") == 2).await;
     app.gmail.mailbox().count_from_now();
     app
 }
@@ -243,6 +245,23 @@ async fn a_refusal_in_the_middle_puts_all_labels_back() {
     assert_eq!(app.refusals(), 1);
 }
 
+/// After a restart nobody knows which labels had the old place, so a refusal leaves them where they
+/// are. The app then has what Gmail has, and not a mix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_after_a_restart_shows_what_gmail_has() {
+    let mut app = synced(12).await;
+    app.half().await;
+    app.restart().await;
+    let refused = (6..30).map(|n| (n, REFUSED)).collect();
+    app.gmail.mailbox().trouble = refused;
+    app.start();
+    until(async || app.waiting() == 0).await;
+    app.new_mail("last").await;
+    assert_eq!(app.refusals(), 1);
+    assert_eq!(moved(&app.gmail, "Clients/Work"), 5);
+    assert_eq!(app.shown().await, names(&app.gmail));
+}
+
 /// A server that fails for a long time never ends a move that began.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_half_is_never_given_up() {
@@ -291,17 +310,24 @@ async fn a_rename_waits_for_the_end_of_the_move() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_waits_for_the_end_of_a_rename() {
-    let app = synced(12).await;
-    app.fail_from(5);
-    app.rename("Work", "Projects").await.unwrap();
-    app.put("Work", Some("Clients")).await;
-    check_names(app.shown().await, "Clients/Projects");
-    app.new_mail("m2").await;
-    check_names(app.shown().await, "Clients/Projects");
-    assert_eq!(moved(&app.gmail, "Projects"), 5);
-    app.works();
-    app.engine.wake(app.account);
-    app.settled("Clients/Projects").await;
+    for works in [false, true] {
+        let app = synced(12).await;
+        app.fail_from(5);
+        app.rename("Work", "Projects").await.unwrap();
+        // The next sync tries it once more, and then the rename waits.
+        until(async || patches(&app.gmail) >= 7).await;
+        assert_eq!(moved(&app.gmail, "Projects"), 5);
+        if works {
+            app.works();
+        }
+        app.put("Work", Some("Clients")).await;
+        check_names(app.shown().await, "Clients/Projects");
+        app.new_mail("m2").await;
+        check_names(app.shown().await, "Clients/Projects");
+        app.works();
+        app.engine.wake(app.account);
+        app.settled("Clients/Projects").await;
+    }
 }
 
 /// The labels that Gmail has in the end, without the ones of the system.
@@ -364,7 +390,9 @@ async fn a_refused_move_keeps_the_deleted_label_around_it() {
     app.put("Work", None).await;
     until(async || patches(&app.gmail) >= 6).await;
     app.delete("Clients").await;
-    app.gmail.mailbox().trouble = (6..8).map(|n| (n, REFUSED)).collect();
+    // Only the next change: the labels that moved can go back.
+    let next = patches(&app.gmail);
+    app.gmail.mailbox().trouble = [(next, REFUSED)].into();
     app.settled("Clients/Work").await;
     assert_eq!(app.gmail.mailbox().count("DELETE labels/*"), 0);
     assert_eq!(app.refusals(), 1);
