@@ -14,8 +14,9 @@
 //! place that another one leaves.
 //!
 //! A delete in an account with real folders is a move into Trash, and its undo a move back, so
-//! both are rows here too ([`Kind`], [`trash`]).
+//! both are rows here too ([`Kind`], [`trash`]). What is special for labels is in [`labels`].
 
+mod labels;
 mod trash;
 
 use std::sync::atomic::Ordering;
@@ -33,9 +34,11 @@ use crate::Event;
 use crate::account::Worker;
 use crate::db::State;
 use crate::jobs::{MAX_ATTEMPTS, wait_after};
+use crate::label_deletes::has_labels;
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
 
+pub(crate) use labels::is_half;
 pub(crate) use trash::{delete, has_name, restore};
 
 /// `old_parent`: the place on the server. A parent is a `remote_id`, and NULL is the top level.
@@ -52,7 +55,8 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE folder_moves (
 );";
 
 /// Version 26. `kind`: a [`Kind`]. `name`: what a folder that is deleted was called before. `back`:
-/// where the person saw it then, which can be a place that the server never had.
+/// where the person saw it then, which can be a place that the server never had. For a detour: the
+/// place that went out.
 pub(crate) const SCHEMA_26: &str = "
 ALTER TABLE folder_moves ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE folder_moves ADD COLUMN name TEXT;
@@ -69,6 +73,8 @@ enum Kind {
     Trash,
     /// Out of Trash, with the name from before.
     Restore,
+    /// Of a label whose move to another place went out and is perhaps not finished.
+    Detour,
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +104,8 @@ impl FolderMove {
             kind: match row.get(7)? {
                 0 => Kind::Move,
                 1 => Kind::Trash,
-                _ => Kind::Restore,
+                2 => Kind::Restore,
+                _ => Kind::Detour,
             },
             name: row.get(8)?,
             back: row.get(9)?,
@@ -277,13 +284,17 @@ pub(crate) fn start(
     let waiting = s.queue.folder_moves(account)?;
     match waiting.into_iter().find(|m| m.remote_id == now.remote_id) {
         Some(row) if !row.sent && row.old_parent == place => s.queue.end_folder_move(row.id)?,
-        Some(row) => s.queue.save_folder_move(
-            account,
-            &FolderMove {
-                parent: place,
-                ..row.away()
-            },
-        )?,
+        Some(row) => {
+            let row = if has_labels(s, account)? {
+                row.to(place)
+            } else {
+                FolderMove {
+                    parent: place,
+                    ..row.away()
+                }
+            };
+            s.queue.save_folder_move(account, &row)?;
+        }
         None => s
             .queue
             .conn
@@ -306,6 +317,9 @@ pub(crate) fn keep_places(
     now: Instant,
     list: &mut [RemoteFolder],
 ) -> Result<()> {
+    labels::gather(s, account, list)?;
+    // `list` then has the places of the store, which say nothing about the server.
+    let is_renamed = s.queue.folder_rename(account)?.is_some();
     done.apply(now, list);
     let mut waiting = Vec::new();
     for mut row in s.queue.folder_moves(account)? {
@@ -314,13 +328,15 @@ pub(crate) fn keep_places(
         };
         let other_name = row.kind == Kind::Restore && row.name.as_ref() != Some(&folder.name);
         if folder.parent == row.parent && !other_name {
-            if !row.sent {
+            if !row.sent && !is_renamed {
                 // Another device did the same.
                 s.queue.end_folder_move(row.id)?;
             }
             continue;
         }
-        if folder.parent != row.old_parent {
+        // The source shows a move that is not finished at its end.
+        let at_detour = row.kind == Kind::Detour && folder.parent == row.back;
+        if folder.parent != row.old_parent && !at_detour {
             row.old_parent.clone_from(&folder.parent);
             s.queue.save_folder_move(account, &row)?;
         }
@@ -371,6 +387,7 @@ fn next(s: &State, account: AccountId) -> Result<Option<FolderMove>> {
     if waiting.is_empty() {
         return Ok(None);
     }
+    let waiting = labels::ready(s, account, waiting)?;
     let possible = possible(&s.store.folders(account)?, waiting);
     Ok(possible.into_iter().min_by_key(|m| m.next_at))
 }
@@ -380,15 +397,36 @@ pub(crate) fn next_due(s: &State, account: AccountId) -> Result<Option<i64>> {
     Ok(next(s, account)?.map(|m| m.next_at))
 }
 
+/// What to ask the server for now.
+struct Claim {
+    /// `sent` is the one from before this request.
+    row: FolderMove,
+    labels: bool,
+}
+
 /// The next move that may go out at `now`, marked as sent. `None` for `now` asks all of them.
-fn claim(s: &State, account: AccountId, now: Option<i64>) -> Result<Option<FolderMove>> {
+fn claim(s: &State, account: AccountId, now: Option<i64>) -> Result<Option<Claim>> {
     let due = |m: &FolderMove| now.is_none_or(|now| m.next_at <= now);
-    let Some(mut row) = next(s, account)?.filter(due) else {
+    let Some(row) = next(s, account)?.filter(due) else {
         return Ok(None);
     };
-    row.sent = true;
-    s.queue.save_folder_move(account, &row)?;
-    Ok(Some(row))
+    let sent = FolderMove {
+        sent: true,
+        ..row.clone()
+    };
+    s.queue.save_folder_move(account, &sent)?;
+    Ok(Some(Claim {
+        row: row.request(),
+        labels: has_labels(s, account)?,
+    }))
+}
+
+/// Some labels can have their new place, and some the old one.
+pub(crate) fn not_finished() -> Error {
+    Error::Server {
+        message: "The move of a folder is not finished.".into(),
+        retry_after: None,
+    }
 }
 
 /// What the person wants now: the row can have a later place than `sent`, which went out.
@@ -438,6 +476,14 @@ fn show_name(s: &mut State, account: AccountId, remote_id: &str, name: &str) -> 
 
 /// The later place of `row` is a new move from `old_parent`.
 fn again(row: FolderMove, old_parent: Option<String>) -> FolderMove {
+    let row = match row.kind {
+        Kind::Detour => FolderMove {
+            kind: Kind::Move,
+            back: None,
+            ..row
+        },
+        _ => row,
+    };
     FolderMove {
         old_parent,
         sent: false,
@@ -530,10 +576,15 @@ impl Worker {
         let _turn = self.move_turn.lock().await;
         loop {
             let claimed = self.db.call(move |s| claim(s, account, now)).await?;
-            let Some(sent) = claimed else {
+            let Some(Claim { row: sent, labels }) = claimed else {
                 return Ok(None);
             };
+            let mut is_half = labels && sent.sent;
             let error = match self.ask(&sent).await {
+                Ok(Some(answer)) if labels && answer.folder.parent != sent.parent => {
+                    is_half = true;
+                    not_finished()
+                }
                 Ok(Some(answer)) => {
                     self.finish_folder_move(sent, answer).await?;
                     continue;
@@ -545,7 +596,19 @@ impl Worker {
                 }
                 Err(error) => error,
             };
-            match self.after(sent.attempts, error)? {
+            if labels && !is_half {
+                let sent = sent.clone();
+                self.db
+                    .call(move |s| labels::nothing_began(s, account, &sent))
+                    .await?;
+            }
+            // A half is never given up: the count stays below the last one.
+            let attempts = if is_half {
+                sent.attempts.min(MAX_ATTEMPTS - 2)
+            } else {
+                sent.attempts
+            };
+            match self.after(attempts, error)? {
                 (After::Gone, _) => self.end_move(&sent).await?,
                 (After::Refused, error) => self.refuse_folder_move(sent, error).await?,
                 (After::Again { attempts, next_at }, error) => {
@@ -578,7 +641,7 @@ impl Worker {
     async fn ask(&self, sent: &FolderMove) -> Result<Option<Answer>> {
         let (id, parent) = (&sent.remote_id, sent.parent.as_deref());
         match sent.kind {
-            Kind::Move => {
+            Kind::Move | Kind::Detour => {
                 let folder = self.source.move_folder(id, parent).await?;
                 Ok(Some(Answer { folder, was: None }))
             }
@@ -639,7 +702,13 @@ impl Worker {
             "account {}: the server refused to move a folder: {error}",
             account.0
         );
-        let kind = sent.kind;
+        let (kind, row) = (sent.kind, sent.clone());
+        let deletes = self
+            .db
+            .call(move |s| labels::deletes_after(s, account, &row));
+        for id in deletes.await? {
+            self.refuse_label_delete(id, &error).await?;
+        }
         let told = self
             .db
             .call(move |s| {
@@ -657,7 +726,7 @@ impl Worker {
         if let Some((folder, parent)) = told {
             let (folder, name) = (folder.id, folder.name);
             self.emit(match kind {
-                Kind::Move => Event::FolderMoveRefused {
+                Kind::Move | Kind::Detour => Event::FolderMoveRefused {
                     account,
                     folder,
                     name,

@@ -66,6 +66,9 @@ mod outbox_lane;
 mod outcomes;
 pub use outcomes::{OutboxEnd, OutboxOutcome, SyncedCopy};
 mod pace;
+mod path_renames;
+mod paths;
+pub use paths::{FolderPaths, Pair as IdPair};
 mod previews;
 mod progress;
 pub use previews::OutboxPreview;
@@ -99,7 +102,7 @@ use hyperbox_core::contract::model::{
     Timestamp,
 };
 use hyperbox_core::contract::session::Session;
-use hyperbox_core::contract::source::SyncCursor;
+use hyperbox_core::contract::source::{MailSource, SyncCursor};
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Blocked, Error, Result};
 use hyperbox_core::debug_fetch;
@@ -313,6 +316,11 @@ pub enum Event {
     /// How far a change of a whole folder is: after its start, a few times in a second while it
     /// goes, and once with [`LargeChange::ended`]. Read the others with [`Engine::large_changes`].
     LargeChange(LargeChange),
+    /// The engine changed the record of the Account in the store: the Folder that the person chose
+    /// for Archive has a new id. Read it again.
+    AccountChanged {
+        account: AccountId,
+    },
     /// The Account's Threads changed in the store: reload the lists that show them.
     ThreadsChanged {
         account: AccountId,
@@ -428,6 +436,8 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+type PathsOf = Box<dyn Fn(&Arc<dyn MailSource>) -> Option<Arc<dyn FolderPaths>> + Send + Sync>;
+
 struct Inner {
     metered: tokio::sync::watch::Sender<bool>,
     power_saver: tokio::sync::watch::Sender<bool>,
@@ -448,6 +458,8 @@ struct Inner {
     files: std::sync::OnceLock<Arc<files::Files>>,
     /// The Outbox Messages of the newest sends as the reader shows them.
     previews: Arc<previews::Previews>,
+    /// [`Engine::set_folder_paths`].
+    paths: std::sync::OnceLock<PathsOf>,
     /// When each Account last synced, for the reply watches.
     synced: Arc<replies::Synced>,
     /// The task that checks the reply watches ([`replies`]).
@@ -587,6 +599,7 @@ impl Engine {
             preload_slot: tokio::sync::Semaphore::new(1),
             files: std::sync::OnceLock::new(),
             previews: Arc::default(),
+            paths: std::sync::OnceLock::new(),
             synced,
             watcher: Mutex::new(Some(watcher)),
         });
@@ -675,6 +688,16 @@ impl Engine {
         Ok(())
     }
 
+    /// For the sources whose Folder ids are paths (IMAP): `of` gives the one that knows the new ids
+    /// after a rename, `None` for a source with constant ids. Call it once, before the first
+    /// [`Engine::start`].
+    pub fn set_folder_paths(
+        &self,
+        of: impl Fn(&Arc<dyn MailSource>) -> Option<Arc<dyn FolderPaths>> + Send + Sync + 'static,
+    ) {
+        let _ = self.inner.paths.set(Box::new(of));
+    }
+
     /// Starts the Account's loop with its services (contract v14a): it syncs `session.mail`, now
     /// and every `poll`, and sends the queued actions. The Outbox lane beside it sends the due
     /// Messages with `session.submit`. The calendar
@@ -695,6 +718,9 @@ impl Engine {
             return Err(Error::Invalid("The account syncs already.".into()));
         }
         let signals = Arc::new(Signals::default());
+        let paths = self.inner.paths.get().and_then(|of| of(&session.mail));
+        // A stop can have cut a rename off.
+        let paths_unsure = AtomicBool::new(paths.is_some());
         let started = session.clone();
         let Session {
             mail,
@@ -732,6 +758,8 @@ impl Engine {
             new_folders: Default::default(),
             done_hides: Default::default(),
             renames: Default::default(),
+            paths,
+            paths_unsure,
             rename_turn: Default::default(),
             done_moves: Default::default(),
             move_turn: Default::default(),
@@ -1986,7 +2014,7 @@ impl Engine {
         self.worker(account)?.create_folder(parent, name).await
     }
 
-    /// Gives a Folder a new name on the server and saves it; its id stays. An error says that it
+    /// Gives a Folder a new name on the server and saves it; its [`FolderId`] stays. An error says that it
     /// has its old name (offline too).
     pub async fn rename_folder(
         &self,
