@@ -61,8 +61,11 @@ T.Pane {
 
     // The account the panel shows, or null for all accounts.
     readonly property var account: single ? accounts[0] : accounts.find(a => a.id === scopeAccount) ?? null
-    // Kept for the shell's menu check: the folders are in the panel now, with no menu.
-    readonly property bool folderMenuOpen: false
+    // A menu of the panel is open.
+    readonly property bool folderMenuOpen: tree.menuOpen
+    // The person hides or shows a folder: { account, key, hidden }, its key as in `openFolders`. A
+    // new object for each time. The folder list that comes for it does not wait for the pointer.
+    property var asked: null
 
     signal composeClicked()
     // `folder` is the folder's row, or null for a mailbox.
@@ -70,6 +73,8 @@ T.Pane {
     signal accountToggled(int index, bool open)
     // Folders open or close: their keys in `openFolders`.
     signal branchToggled(real account, var keys, bool open)
+    // A command from the menu of a folder: one of `row.menu`.
+    signal folderCommand(real account, var row, var command)
 
     // The mailbox list's one Tab stop takes the focus (F6), else Compose.
     function focusCurrent(reason = Qt.TabFocusReason) {
@@ -221,6 +226,7 @@ T.Pane {
                 problem: root.folderError
                 startAt: root.startAt
                 onBranchToggled: (account, keys, open) => root.branchToggled(account, keys, open)
+                onFolderCommand: (account, row, command) => root.folderCommand(account, row, command)
             }
         }
     }

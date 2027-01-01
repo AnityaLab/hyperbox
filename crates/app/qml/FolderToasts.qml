@@ -2,8 +2,8 @@ import QtQml
 import Hyperbox
 import Hyperbox.Ui
 
-// The toasts of a thread that got a folder or left one (board Folders, states add-done and
-// remove-done).
+// The toasts of a thread that got a folder or left one, and of a folder that is hidden or shows
+// again (board Folders, states add-done, remove-done, hide and show).
 QtObject {
     id: root
 
@@ -39,6 +39,27 @@ QtObject {
         return items.length === 1 ? qsTr("Removed %1 from %2").arg(one).arg(items[0].name)
             : items.length === 2 ? qsTr("Removed %1 from %2 and %3").arg(one).replace(/%[23]/g, n => items[n[1] - 2].name)
             : qsTr("Removed %1 from %2 folders").arg(one).arg(items.length)
+    }
+    // A folder's own name, with the folders around it while another one of the account has that name.
+    function nameOf(account, row) {
+        const same = (shell.nav.accounts.find(a => a.id === account)?.rows ?? [])
+            .filter(other => other.folder !== "" && other.label.toLowerCase() === row.label.toLowerCase())
+        const path = row.path ?? []
+        if (same.length < 2 || path.length < 2) return row.label
+        return (path.length > 3 ? [path[0], "…", path[path.length - 1]] : path).join(" › ")
+    }
+    // The person hid these folders, or they show again: `row` and the ones that went with it.
+    function hidden(account, row, folders, hidden) {
+        show((hidden ? qsTr("%1 is hidden. Other mail apps can hide it too.") : qsTr("%1 is back in the list")).arg(nameOf(account, row)),
+             () => shell.hideFolders(account, row, folders, !hidden), true)
+    }
+    // `folderRefused` of MailService: the folder is where it was.
+    function hideRefused(account, row, hidden, provider) {
+        const names = [provider, nameOf(account, row)]
+        compose.showToast({
+            message: (hidden ? qsTr("%1 did not hide %2") : qsTr("%1 did not show %2")).replace(/%[12]/g, n => names[n[1] - 1]),
+            tone: "error", action: qsTr("Try again")
+        }, () => shell.hideFolders(account, row, [row.id], hidden))
     }
     function show(message, undo, replaces) {
         compose.showToast({ message, icon: "check", action: qsTr("Undo"), kbd: Keymap.hint("app.undo"), undo: true, replaces }, undo)
