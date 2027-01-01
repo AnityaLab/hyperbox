@@ -8,10 +8,10 @@ use hyperbox_imap::{new_cursor, new_ids};
 
 use crate::imap::World;
 
-const PLAIN: &[&str] = &["UIDPLUS", "MOVE"];
+pub(crate) const PLAIN: &[&str] = &["UIDPLUS", "MOVE"];
 
 /// "Clients" with two Folders inside, "Clients2" and "Old/Clients", next to the special ones.
-async fn world() -> World {
+pub(crate) async fn world() -> World {
     let world = World::new(PLAIN).await;
     let mut s = world.imap.lock();
     for (n, path) in [
@@ -32,7 +32,7 @@ async fn world() -> World {
 }
 
 /// "Clients" is no mailbox and the server does not rename it. `A`, `B` and `B/C` are inside.
-async fn closed_parent() -> World {
+pub(crate) async fn closed_parent() -> World {
     let world = World::new(PLAIN).await;
     let mut s = world.imap.lock();
     s.fixed_parents = true;
@@ -47,17 +47,17 @@ async fn closed_parent() -> World {
     world
 }
 
-fn paths(world: &World) -> Vec<String> {
+pub(crate) fn paths(world: &World) -> Vec<String> {
     let s = world.imap.lock();
     let own = s.mailboxes.iter().filter(|m| m.uidvalidity >= 200);
     own.map(|m| m.path.clone()).collect()
 }
 
-fn asked(world: &World) -> usize {
+pub(crate) fn asked(world: &World) -> usize {
     world.imap.lock().logged("RENAME").len()
 }
 
-fn reason(result: Result<RemoteFolder>) -> String {
+pub(crate) fn reason(result: Result<RemoteFolder>) -> String {
     match result {
         Err(Error::Rejected(reason)) => reason,
         other => panic!("{other:?}"),
@@ -65,7 +65,7 @@ fn reason(result: Result<RemoteFolder>) -> String {
 }
 
 /// What the server moved, of the Folders in its list before.
-async fn moved(
+pub(crate) async fn moved(
     world: &World,
     before: &[&str],
     folder: &str,
@@ -76,7 +76,7 @@ async fn moved(
     moved.unwrap()
 }
 
-fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(crate) fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     let pair = |(old, new): &(&str, &str)| ((*old).to_owned(), (*new).to_owned());
     pairs.iter().map(pair).collect()
 }
