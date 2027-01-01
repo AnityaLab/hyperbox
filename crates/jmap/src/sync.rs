@@ -7,9 +7,10 @@
 //!   sync does not move the pages, and the changes since the saved state give it later. When
 //!   the query ends, `more` stays true: the changes since that state come next, in the same
 //!   round.
-//! - **Changes.** `Email/changes` since the saved state, at most `limit`, and the Emails it
-//!   names by result reference, in one request; `hasMoreChanges` is `more`. `created` gives a `Summary` (`arrived` when it is in the Inbox); `updated` gives
-//!   `Flags` and `Folders` (JMAP does not say which property changed).
+//! - **Changes.** `Email/changes` since the saved state, at most `limit` or [`CHANGES`], and the
+//!   Emails it names by result reference, in one request; `hasMoreChanges` is `more`. `created`
+//!   gives a `Summary` (`arrived` when it is in the Inbox); `updated` gives `Flags` and `Folders`
+//!   (JMAP does not say which property changed).
 //! - **A delete is checked.** An Email keeps its id when it moves (§4.1.1: `id` is immutable,
 //!   and a move is an update of `mailboxIds`), so `destroyed` names Emails that left the
 //!   account. Still, each destroyed id is asked for again, and only the server's own
@@ -40,6 +41,9 @@ const OLDER_TAG: &str = "jmap-older1";
 const FOLDER_TAG: &str = "jmap-folder1";
 /// The most Emails in one page: headers only, a few KB each.
 const PAGE: usize = 200;
+/// The changes that one sync asks for at least. Most of them are only flags and Mailboxes: after a
+/// move of 5,000 Emails, pages of the engine's size keep the new mail behind them waiting.
+const CHANGES: usize = 250;
 /// The longest state string kept in a cursor.
 const MAX_STATE: usize = 1024;
 const DAY: i64 = 86_400;
@@ -206,7 +210,7 @@ async fn changes(api: &Api, mut state: State, limit: usize) -> Result<Changes> {
             args: json!({
                 "accountId": state.account,
                 "sinceState": state.email,
-                "maxChanges": limit.clamp(1, objects),
+                "maxChanges": limit.max(CHANGES).clamp(1, objects),
             }),
         },
         of("/created", email::SUMMARY),

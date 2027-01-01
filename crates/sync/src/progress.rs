@@ -205,13 +205,32 @@ impl Worker {
     /// Tells the app how far the large changes of the account are, when it is not too soon after
     /// the last time. `now`: also when it is, because perhaps nothing more comes.
     pub(crate) async fn tell_progress(&self, now: bool) {
-        {
-            let mut told = self.told();
-            if !now && told.at.is_some_and(|at| at.elapsed() < EVERY) {
-                return;
-            }
-            told.at = Some(Instant::now());
+        // Until the last event: else the numbers of one lane, read before the end of a change,
+        // come after the end that the other lane told, and nothing ends the change again.
+        let mut told = self.told.lock().await;
+        self.tell(&mut told, now).await;
+    }
+
+    /// No more job is ready: the deletes that did not happen give one message, then the progress.
+    pub(crate) async fn tell_end_of_queue(&self) {
+        let mut told = self.told.lock().await;
+        self.tell_refused_deletes();
+        self.tell(&mut told, true).await;
+    }
+
+    fn tell_refused_deletes(&self) {
+        let refused = self.refused().take();
+        if let Some(error) = refused {
+            let account = self.account;
+            self.emit(Event::DeleteRefused { account, error });
         }
+    }
+
+    async fn tell(&self, told: &mut Told, now: bool) {
+        if !now && told.at.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        told.at = Some(Instant::now());
         let account = self.account;
         let changes = (self.db).call(move |s| s.queue.end_large_changes(account));
         let changes = match changes.await {
@@ -224,12 +243,8 @@ impl Worker {
         // The refusal comes before the end of its change: what the app hears after an end is not
         // about that change.
         if changes.iter().any(|change| change.ended) {
-            let refused = self.refused().take();
-            if let Some(error) = refused {
-                self.emit(Event::DeleteRefused { account, error });
-            }
+            self.tell_refused_deletes();
         }
-        let mut told = self.told();
         for change in changes {
             let numbers = (change.emails, change.done, change.refused);
             let before = match change.ended {
@@ -247,3 +262,6 @@ impl Worker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

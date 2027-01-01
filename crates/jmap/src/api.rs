@@ -522,6 +522,8 @@ impl Api {
             .acquire_many(permits as u32)
             .await
             .expect("the semaphore stays open");
+        // The request that had the slot can have met the limit.
+        self.http.limiter().wait_for_hold().await;
         let mut tries = 0;
         loop {
             let req = self.http.request(method.clone(), self.routed(url));

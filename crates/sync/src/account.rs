@@ -1,9 +1,11 @@
-//! One Account's mail loop. Each round sends the queued jobs, in slices (`local_work`), then
+//! One Account's mail loop. Each round sends the queued jobs, in slices (`slice`), then
 //! (when a sync is due) asks the source what the server offers (`connect`) and syncs, then loads
 //! a page of older mail when the app asked; a long sync stops between pages for one slice
-//! (`syncing.rs`). A round stops at the first error, and the error kind decides what happens next
-//! (contract `Error`). While the loop waits after a good round, it downloads the bodies of recent
-//! mail (`bodies.rs`). While the mail service is blocked (contract v14d), the loop waits for
+//! (`syncing.rs`). When the source lets changes and reads run together (`two_lanes`), the jobs
+//! are not part of this loop: they have their own task beside it (`change_lane.rs`). A round
+//! stops at the first error, and the error kind decides what happens next (contract `Error`).
+//! While the loop waits after a good round, it downloads the bodies of recent mail (`bodies.rs`).
+//! While the mail service is blocked (contract v14d), the loop waits for
 //! [`Engine::retry_service`](crate::Engine::retry_service).
 //!
 //! The Outbox is not part of this loop: it has its own task beside it (`outbox_lane.rs`).
@@ -19,7 +21,7 @@ use hyperbox_core::contract::source::{
 };
 use hyperbox_core::contract::{Blocked, Error, Result};
 use hyperbox_core::groups::stops_account;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast};
 use tokio::time::Instant;
 
 use crate::bodies::InFlight;
@@ -27,6 +29,7 @@ use crate::clock::{Backoff, Clock};
 use crate::db::{Db, State};
 use crate::edits::{AfterMove, Resolution};
 use crate::folder_moves::DoneMoves;
+use crate::hidden_changes::DoneHides;
 use crate::jobs::{self, Job, Queued, Taken};
 use crate::new_folders::NewFolders;
 use crate::pace::Pace;
@@ -73,10 +76,14 @@ pub type States = Arc<Mutex<HashMap<AccountId, AccountState>>>;
 #[derive(Default)]
 pub struct Signals {
     pub phase: tokio::sync::watch::Sender<Option<SyncPhase>>,
-    /// One piece of mail work at a time: a slice of the local work, a page of a sync, a Folder
-    /// that opens or a search on the server. The first in the line is the next one, so whoever
-    /// has more to do asks again and never keeps it.
-    pub page_gate: Arc<tokio::sync::Mutex<()>>,
+    /// One read of the mail at a time: a page of a sync, a Folder that opens, the list of a whole
+    /// Folder or a search on the server. With one lane ([`Worker::two_lanes`]) also a slice of the
+    /// local work. The first in the line is the next one, so whoever has more to do asks again and
+    /// never keeps it.
+    pub reads: Arc<tokio::sync::Mutex<()>>,
+    /// One slice of the queue at a time, when it does not wait for the reads. Whoever needs both
+    /// takes `reads` first.
+    changes: Arc<tokio::sync::Mutex<()>>,
     selected: tokio::sync::watch::Sender<Option<(String, Instant)>>,
     pub foreground_waiting: Notify,
     pub ready_folder: tokio::sync::watch::Sender<Option<(String, Instant)>>,
@@ -89,6 +96,10 @@ pub struct Signals {
     /// New local work of the mail loop (an action, a draft, the Sent copy): do it now, without
     /// a sync.
     pub kick: Notify,
+    /// The same for the lane of the changes, and when what it waited for is there.
+    pub kick_changes: Notify,
+    /// The lane of the changes has more to send now.
+    pub changing: AtomicBool,
     /// The Outbox changed, or what it waited for is there: look at it now (`outbox_lane.rs`).
     pub outbox: Notify,
     /// An Outbox Message waits for the end of a sync, which then sets `outbox`.
@@ -124,6 +135,7 @@ impl Signals {
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::SeqCst);
         self.kick.notify_one();
+        self.kick_changes.notify_one();
     }
 
     pub fn take_kick(&self) -> bool {
@@ -140,10 +152,12 @@ impl Signals {
     }
 }
 
-/// What the mail loop and the Outbox lane say of the Account, and what the app heard last.
+/// What the lanes say of the Account, and what the app heard last.
 #[derive(Default)]
 pub(crate) struct Reported {
     mail: Option<AccountState>,
+    /// Why the queue does not leave, when it has its own lane.
+    changes: Option<AccountState>,
     /// Why the Outbox does not leave: `Offline`, `SignInNeeded` or `Failed`, also while the mail
     /// still syncs.
     send: Option<AccountState>,
@@ -204,10 +218,12 @@ pub struct Worker {
     /// How many equal changes go out together.
     pub(crate) pace: Mutex<Pace>,
     /// What the app heard of the large changes (`progress.rs`).
-    pub(crate) told: Mutex<Told>,
+    /// Held from the read of the numbers until the app heard them: both lanes tell them.
+    pub(crate) told: tokio::sync::Mutex<Told>,
     /// The Folders that the last sync could not open: only a change of it goes to the log.
     pub(crate) unopened: Mutex<Vec<FolderId>>,
     pub(crate) new_folders: NewFolders,
+    pub(crate) done_hides: DoneHides,
     pub(crate) renames: Renames,
     /// Held while a rename of a Folder runs.
     pub(crate) rename_turn: tokio::sync::Mutex<()>,
@@ -308,6 +324,11 @@ impl Worker {
                 before,
                 Some(AccountState::Offline(_) | AccountState::Failed(_))
             );
+            let stopped = failed
+                || matches!(
+                    before,
+                    Some(AccountState::SignInNeeded | AccountState::Blocked { .. })
+                );
             if sync_due && !failed {
                 self.report(AccountState::Syncing);
             }
@@ -327,6 +348,11 @@ impl Worker {
                         jobs_until = Instant::now() + started.elapsed().min(self.poll);
                         sync_at = Instant::now() + self.poll();
                         self.report(AccountState::Idle);
+                        let keyring = self.two_lanes()
+                            && self.jobs_wait_for_keyring.swap(false, Ordering::SeqCst);
+                        if stopped || keyring {
+                            self.signals.kick_changes.notify_one();
+                        }
                     }
                     if more {
                         Instant::now()
@@ -378,6 +404,7 @@ impl Worker {
                 biased;
                 () = self.signals.wake.notified() => {
                     let now = Instant::now();
+                    let busy = busy || self.signals.changing.load(Ordering::SeqCst);
                     sync_at = sync_at.min(if busy { now.max(jobs_until) } else { now });
                 }
                 () = self.signals.kick.notified() => {}
@@ -395,10 +422,13 @@ impl Worker {
     /// [`Engine::failed_actions`](crate::Engine::failed_actions) when it fails for good. A
     /// refused sign-in or a blocked mail service stops everything.
     async fn round(&self, sync_due: bool, batch: &mut Batch) -> Result<bool> {
-        self.jobs_wait_for_sync.store(false, Ordering::SeqCst);
+        if !self.two_lanes() {
+            self.jobs_wait_for_sync.store(false, Ordering::SeqCst);
+        }
         // Connect before the jobs then: a keyring that is still locked asks the person once in
         // this round, not for the job and again for the sync.
         if sync_due
+            && !self.two_lanes()
             && self.jobs_wait_for_keyring.swap(false, Ordering::SeqCst)
             && let Err(e @ Error::Storage(_)) = self.connect().await
         {
@@ -422,6 +452,7 @@ impl Worker {
         }
         // A sync that works after this error shows that the server works.
         let forgiven = matches!(local, Err(Error::Server { .. }))
+            && !self.two_lanes()
             && self.jobs_wait_for_sync.load(Ordering::SeqCst);
         batch.failed = local.is_err() && !forgiven;
         let started = self.clock.now_ms();
@@ -500,14 +531,36 @@ impl Worker {
             .unwrap_or(self.poll)
     }
 
-    /// One slice of the local work. `true` when it stopped at a limit: more jobs can be ready.
+    /// Whether the changes of the queue and the reads of the server run together. Only here, and
+    /// only from what the source can do:
+    /// - a change gives no Message a new id. Else a read between the server's move and the end of
+    ///   the job has an id that nothing links to the Message, and it shows two times.
+    /// - the server tells what changed from a log, so the next sync has each change that a read
+    ///   missed. A source that compares Folders gives a wrong answer for good.
+    ///
+    /// IMAP has neither. One lane until the source said it.
+    pub(crate) fn two_lanes(&self) -> bool {
+        let known = self.capabilities.borrow();
+        known
+            .as_ref()
+            .is_some_and(|c| c.object_ids && c.delta == DeltaKind::History)
+    }
+
+    /// The lock of the reads, for work that no change may run beside either.
+    pub(crate) async fn changes_too(&self) -> OwnedMutexGuard<()> {
+        self.signals.changes.clone().lock_owned().await
+    }
+
+    /// One slice of the local work of this loop. `true` when it stopped at a limit: more jobs can
+    /// be ready.
     pub(crate) async fn slice(&self, batch: &mut Batch) -> Result<bool> {
         self.signals.take_kick();
-        let _guard = self.signals.page_gate.lock().await;
-        self.retire_drafts().await?;
-        self.send_hidden_changes().await?;
-        self.send_folder_moves().await?;
-        let more = self.flush_queue(batch).await?;
+        if self.two_lanes() {
+            self.slice_of_drafts().await?;
+            return Ok(false);
+        }
+        let _guard = self.signals.reads.lock().await;
+        let more = self.slice_of_jobs(batch).await?;
         if more && batch.draft_failed {
             return Ok(more);
         }
@@ -526,6 +579,32 @@ impl Worker {
             result => result?,
         }
         Ok(more)
+    }
+
+    /// The server drafts, when the queue has its own lane. Each upload can give the draft a new id,
+    /// and a page that has it before the queue does would show the draft two times. So no read and
+    /// no change runs beside it.
+    async fn slice_of_drafts(&self) -> Result<()> {
+        let due = self.next_draft().await?;
+        if due.is_none_or(|ms| ms > self.clock.now_ms()) {
+            return Ok(());
+        }
+        let _reads = self.signals.reads.lock().await;
+        let _changes = self.changes_too().await;
+        self.flush_drafts().await
+    }
+
+    /// One slice of the lane of the changes.
+    pub(crate) async fn slice_of_changes(&self, batch: &mut Batch) -> Result<bool> {
+        let _guard = self.changes_too().await;
+        self.slice_of_jobs(batch).await
+    }
+
+    async fn slice_of_jobs(&self, batch: &mut Batch) -> Result<bool> {
+        self.retire_drafts().await?;
+        self.send_hidden_changes().await?;
+        self.send_folder_moves().await?;
+        self.flush_queue(batch).await
     }
 
     /// The turn of the local work between two pages, and after a page of an open Folder. The sync
@@ -571,24 +650,40 @@ impl Worker {
         }
     }
 
-    /// The next due server draft, folder change or queued job, while the mail service is not blocked.
+    /// The next due local work of this loop, while the mail service is not blocked.
     pub(crate) async fn next_local_work(&self) -> Result<Option<i64>> {
-        let account = self.account;
         if self.is_blocked(Service::Mail) {
             return Ok(None);
         }
-        let drafts = self.mirrors_drafts() == Some(true);
+        let drafts = self.next_draft().await?;
+        if self.two_lanes() {
+            return Ok(drafts);
+        }
+        let jobs = self.next_change().await?;
+        Ok([jobs, drafts].into_iter().flatten().min())
+    }
+
+    /// The next due server draft.
+    async fn next_draft(&self) -> Result<Option<i64>> {
+        let account = self.account;
+        match self.mirrors_drafts() {
+            Some(true) => {}
+            // None will ever be due: `flush_drafts` drops them.
+            Some(false) if self.two_lanes() => return self.flush_drafts().await.map(|()| None),
+            _ => return Ok(None),
+        }
+        self.db.call(move |s| s.queue.next_draft_due(account)).await
+    }
+
+    /// The next due folder change or queued job.
+    pub(crate) async fn next_change(&self) -> Result<Option<i64>> {
+        let account = self.account;
         self.db
             .call(move |s| {
                 let jobs = s.queue.next_job_due(account)?;
                 let folders = s.queue.next_hidden_change_due(account)?;
                 let places = crate::folder_moves::next_due(s, account)?;
-                let drafts = if drafts {
-                    s.queue.next_draft_due(account)?
-                } else {
-                    None
-                };
-                Ok([jobs, folders, places, drafts].into_iter().flatten().min())
+                Ok([jobs, folders, places].into_iter().flatten().min())
             })
             .await
     }
@@ -600,12 +695,35 @@ impl Worker {
         self.show(&mut reported);
     }
 
+    /// Why the lane of the changes does not send; `None` when it does.
+    pub(crate) fn report_changes(&self, stopped: Option<AccountState>) {
+        let mut reported = self.lock_reported();
+        reported.changes = stopped;
+        self.show(&mut reported);
+    }
+
+    /// What one lane met stops the other too: nothing leaves before the person helped (a sign-in,
+    /// a blocked service).
+    pub(crate) fn person_must_help(&self) -> bool {
+        let reported = self.lock_reported();
+        let stops = |state: &AccountState| {
+            matches!(
+                state,
+                AccountState::SignInNeeded | AccountState::Blocked { .. }
+            )
+        };
+        self.is_blocked(Service::Mail)
+            || reported.mail.as_ref().is_some_and(stops)
+            || reported.changes == Some(AccountState::SignInNeeded)
+    }
+
     /// The server answered while the account shows a failure, and the sync goes on.
     pub(crate) fn report_answer(&self) {
         let mut reported = self.lock_reported();
         if let Some(AccountState::Offline(_) | AccountState::Failed(_)) = reported.mail {
             reported.mail = Some(AccountState::Syncing);
             self.show(&mut reported);
+            self.signals.kick_changes.notify_one();
         }
     }
 
@@ -616,21 +734,29 @@ impl Worker {
         self.show(&mut reported);
     }
 
-    /// The person may have signed in: a refused sign-in of a send no longer shows. An Outbox
-    /// that is offline stays so until a send works.
-    pub(crate) fn forget_refused_send(&self) {
+    /// The person may have signed in: a refused sign-in of a send or a change no longer shows. An
+    /// Outbox that is offline stays so until a send works.
+    pub(crate) fn forget_refused_sign_in(&self) {
         let mut reported = self.lock_reported();
         reported.send.take_if(|s| *s == AccountState::SignInNeeded);
+        reported
+            .changes
+            .take_if(|s| *s == AccountState::SignInNeeded);
         self.show(&mut reported);
     }
 
     /// Tells the app the Account's state when it changed.
     fn show(&self, reported: &mut Reported) {
         // What the person must do comes first, then what the mail says when it does not work.
-        let state = match (&reported.mail, &reported.send) {
+        let sign_in = Some(AccountState::SignInNeeded);
+        let other = match &reported.changes {
+            Some(_) if reported.send != sign_in => &reported.changes,
+            _ => &reported.send,
+        };
+        let state = match (&reported.mail, other) {
             (mail @ Some(AccountState::Blocked { .. }), _) => mail,
-            (_, send @ Some(AccountState::SignInNeeded)) => send,
-            (None | Some(AccountState::Idle | AccountState::Syncing), send @ Some(_)) => send,
+            (_, other) if *other == sign_in => other,
+            (None | Some(AccountState::Idle | AccountState::Syncing), other @ Some(_)) => other,
             (mail, _) => mail,
         }
         .clone();
@@ -675,21 +801,13 @@ impl Worker {
             self.emit(Event::ThreadsChanged { account });
         }
         if !matches!(sent, Ok(true)) {
-            let refused = self.refused().take();
-            if let Some(error) = refused {
-                self.emit(Event::DeleteRefused { account, error });
-            }
-            self.tell_progress(true).await;
+            self.tell_end_of_queue().await;
         }
         sent
     }
 
     pub(crate) fn refused(&self) -> MutexGuard<'_, Option<Error>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn told(&self) -> MutexGuard<'_, Told> {
-        self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pace(&self) -> MutexGuard<'_, Pace> {
@@ -1060,6 +1178,8 @@ impl Worker {
             }
             Err(e) => log::warn!("account {}: the changes that were cut: {e}", account.0),
         }
+        // Their change can end here, and nobody tells the end before the refusal is noted.
+        let _told = self.told.lock().await;
         match (self.db)
             .call(move |s| refuse_stuck_deletes(s, account))
             .await

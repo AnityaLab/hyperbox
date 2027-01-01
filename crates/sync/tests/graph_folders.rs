@@ -248,7 +248,15 @@ async fn sync_ended(t: &Setup, server: &FakeGraphMail) {
 /// done, and the next sync reads the folder again.
 #[tokio::test]
 async fn a_move_that_gives_a_new_id_loses_nothing() {
+    // With the slow server, a list and a page from before the move come after it.
+    for slow in [0, 150] {
+        a_move_gives_a_new_id(Duration::from_millis(slow)).await;
+    }
+}
+
+async fn a_move_gives_a_new_id(slow: Duration) {
     let (mut t, server) = synced().await;
+    server.state().delay = slow;
     t.events();
     let unread = Query::default().and(Term::Is(State::Unread));
     let (inbox, _) = t.find_remote("in").await;
@@ -274,6 +282,8 @@ async fn a_move_that_gives_a_new_id_loses_nothing() {
 
     server.state().new_ids_for_moves = true;
     server.take_seen();
+    t.engine.wake(t.account);
+    tokio::time::sleep(slow / 2).await;
     move_folder(&t, "f-travel-2026", Some("f-work-2026")).await;
     let new_id = || {
         let state = server.state();

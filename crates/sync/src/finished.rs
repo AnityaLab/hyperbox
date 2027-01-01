@@ -14,7 +14,7 @@
 //! What a finished change covers can also be a newer change of another device. So the Message is
 //! asked for at the end of the next sync ([`Queue::rechecks`]).
 //!
-//! The reads of one Account run one after another (`Signals::page_gate`), so no answer from before
+//! The reads of one Account run one after another (`Signals::reads`), so no answer from before
 //! a change is still on its way when a sync that began after the change ends.
 
 use std::collections::{HashMap, HashSet};
@@ -177,6 +177,14 @@ pub(crate) fn ask(
 }
 
 impl Queue {
+    /// [`ask`] for those of these Messages that have a change which is not done.
+    pub(crate) fn ask_for_pending(&self, account: AccountId, remotes: &[String]) -> Result<()> {
+        for remote in self.pending(account, remotes)? {
+            ask(&self.conn, account, &remote, "folders", true)?;
+        }
+        Ok(())
+    }
+
     /// The start of a read: call it before the request goes out.
     pub(crate) fn asked(&self) -> Result<Asked> {
         let after = self.last_finished()?;

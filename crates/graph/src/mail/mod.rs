@@ -20,6 +20,7 @@ mod keys;
 mod listing;
 mod message;
 mod outgoing;
+mod own_moves;
 mod sync;
 
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,7 @@ pub struct GraphMail {
     well_known: Mutex<Option<folders::WellKnown>>,
     folders: Mutex<folders::Memory>,
     last_mime: body::LastMime,
+    own_moves: own_moves::OwnMoves,
     /// The id of the hidden folder of outgoing drafts (`outgoing.rs`), once found.
     outgoing: Mutex<Option<String>>,
     /// The sync window in days (`with_window`); `None`: a full sync brings all mail.
@@ -101,6 +103,7 @@ impl GraphMail {
             well_known: Mutex::default(),
             folders: Mutex::default(),
             last_mime: body::LastMime::default(),
+            own_moves: own_moves::OwnMoves::default(),
             outgoing: Mutex::default(),
             window: None,
             consent_page: None,

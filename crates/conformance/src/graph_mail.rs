@@ -204,6 +204,10 @@ pub struct MailState {
     pub faults: VecDeque<Fault>,
     /// Messages per delta page at most, whatever the client asks for.
     pub max_page: Option<usize>,
+    /// This folder says nothing of its messages in a later round.
+    pub silent: Option<&'static str>,
+    /// Every answer needs this long.
+    pub delay: std::time::Duration,
     /// The next this many GETs of one message fail.
     pub failed_message_reads: usize,
     /// The status and Graph code of a failed message read; `None`: 503.
@@ -389,6 +393,33 @@ impl FakeGraphMail {
         self.state.lock().unwrap()
     }
 
+    /// The most requests at the server at once, of `others` (when each one came) too, when it has
+    /// [`MailState::delay`]. A `$batch` counts for the four that Graph takes of its parts. One that
+    /// comes again before its answer was given up.
+    pub fn peak_in_flight(&self, others: &[std::time::Instant]) -> usize {
+        let state = self.state();
+        // A timer can be a little early.
+        let delay = state
+            .delay
+            .saturating_sub(std::time::Duration::from_millis(5));
+        let of_mail = state.seen.iter().enumerate().map(|(i, seen)| {
+            let end = seen.arrived + delay;
+            let again = (state.seen[i + 1..].iter()).find(|s| {
+                (&s.method, &s.path, &s.query) == (&seen.method, &seen.path, &seen.query)
+            });
+            let end = again.map_or(end, |again| end.min(again.arrived));
+            let batch = seen.path.ends_with("$batch");
+            (seen.arrived, end, if batch { 4 } else { 1 })
+        });
+        let others = others.iter().map(|at| (*at, *at + delay, 1));
+        let all: Vec<_> = of_mail.chain(others).collect();
+        let at = |now: std::time::Instant| {
+            let there = all.iter().filter(|(at, end, _)| *at <= now && now < *end);
+            there.map(|(.., weight)| weight).sum()
+        };
+        all.iter().map(|(now, ..)| at(*now)).max().unwrap_or(0)
+    }
+
     /// The state, for a hook that outlives this borrow (a fault set from inside a test source).
     pub fn state_handle(&self) -> Arc<Mutex<MailState>> {
         Arc::clone(&self.state)
@@ -541,6 +572,13 @@ struct Responder(Arc<Mutex<MailState>>);
 
 impl Respond for Responder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        let answer = self.answer(request);
+        answer.set_delay(self.0.lock().unwrap().delay)
+    }
+}
+
+impl Responder {
+    fn answer(&self, request: &Request) -> ResponseTemplate {
         let mut state = self.0.lock().unwrap();
         let header = |name: &str| {
             request
@@ -1303,6 +1341,9 @@ fn delta(
         let newest_first =
             query.get("$orderby").map(String::as_str) == Some("receivedDateTime desc");
         let mut entries = entries(state, folder, since, newest_first);
+        if since.is_some() && state.silent == Some(folder) {
+            entries.clear();
+        }
         if let Some(from) = &from {
             entries.retain(|e| {
                 e.get("@removed").is_some()

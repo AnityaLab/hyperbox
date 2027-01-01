@@ -159,12 +159,7 @@ impl Limiter {
                         tokio::time::sleep(wait).await;
                         // The units are paid. A response from another request may have
                         // installed or extended a hold while this reservation slept.
-                        loop {
-                            let bucket = self.bucket.lock().await;
-                            let Some(wait) = held(&bucket) else { return };
-                            drop(bucket);
-                            tokio::time::sleep(wait).await;
-                        }
+                        return self.wait_for_hold().await;
                     }
                     None => match self.spend_if_there(&mut bucket, cost, lane) {
                         None => return,
@@ -220,6 +215,17 @@ impl Limiter {
         bucket.rate = (bucket.rate / 2.0).max(self.budget.min_rate);
         bucket.units = bucket.units.min(0.0);
         bucket.changed = Instant::now();
+    }
+
+    /// Waits for the end of a hold. For a request that has its units and waited for something else
+    /// since: a hold that came meanwhile counts for it too.
+    pub async fn wait_for_hold(&self) {
+        while let Some(wait) = {
+            let bucket = self.bucket.lock().await;
+            held(&bucket)
+        } {
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// Holds every lane until `until`. A hold that ends later already stays.
@@ -317,6 +323,21 @@ mod tests {
             limiter.throttle(start + Duration::from_secs(30)).await;
         };
         tokio::join!(limiter.take(180, Lane::Now), install_hold);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_that_grows_is_waited_for_to_its_end() {
+        let limiter = limiter();
+        let start = Instant::now();
+        limiter.wait_for_hold().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        limiter.throttle(start + Duration::from_secs(10)).await;
+        let longer = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            limiter.throttle(start + Duration::from_secs(30)).await;
+        };
+        tokio::join!(limiter.wait_for_hold(), longer);
         assert_eq!(start.elapsed(), Duration::from_secs(30));
     }
 

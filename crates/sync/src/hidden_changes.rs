@@ -7,8 +7,8 @@
 //! - A row goes out as `sent`, one at a time, in the order of the clicks. When it is still here
 //!   later (no connection, a restart), nobody knows what the server did, so the next try asks for
 //!   the folder list first. The opposite click on a sent row waits for its answer.
-//! - The list of a sync does not undo a change that waits ([`Queue::keep_hidden_changes`]). A list
-//!   request and a change never run together: both hold `Signals::page_gate`.
+//! - The list of a sync does not undo a change that waits ([`Queue::keep_hidden_changes`]), nor
+//!   one that ended while the server wrote the list ([`DoneHides`]).
 //!
 //! The first hide of an account that has no hidden folder is special on some servers: the adapter
 //! then marks all the other folders as shown (IMAP: one subscription for each). Cut in the middle,
@@ -22,6 +22,7 @@ use hyperbox_core::groups::stops_account;
 use rusqlite::{OptionalExtension, Row, params};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::Event;
 use crate::account::Worker;
@@ -46,7 +47,7 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE hidden_changes (
 CREATE INDEX hidden_changes_by_account ON hidden_changes (account, id);";
 
 #[derive(Clone, Debug)]
-struct HiddenChange {
+pub(crate) struct HiddenChange {
     id: i64,
     remote_id: String,
     hidden: bool,
@@ -55,6 +56,27 @@ struct HiddenChange {
     alone: bool,
     attempts: u32,
     next_at: i64,
+}
+
+/// The changes that the server did since the last folder list was asked for. In memory: a list
+/// that a stop cut off is asked for again.
+#[derive(Default, Clone)]
+pub(crate) struct DoneHides(Arc<Mutex<Vec<HiddenChange>>>);
+
+impl DoneHides {
+    fn lock(&self) -> MutexGuard<'_, Vec<HiddenChange>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before a list is asked for. One list at a time: the reads of an Account run one after
+    /// another.
+    pub fn forget(&self) {
+        self.lock().clear();
+    }
+
+    pub fn list(&self) -> Vec<HiddenChange> {
+        self.lock().clone()
+    }
 }
 
 impl HiddenChange {
@@ -186,15 +208,18 @@ impl Queue {
             .map(drop)
     }
 
-    /// Puts the changes that wait on top of a folder list of the server. `before`: the stored
-    /// list, for the folders that a cut first hide took out of the list.
+    /// Puts the changes that wait on top of a folder list of the server, and the ones that were
+    /// `done` since it was asked for. `before`: the stored list, for the folders that a cut first
+    /// hide took out of the list.
     pub(crate) fn keep_hidden_changes(
         &self,
         account: AccountId,
+        done: Vec<HiddenChange>,
         before: &[Folder],
         now: &mut [RemoteFolder],
     ) -> Result<()> {
-        let changes = self.hidden_changes(account)?;
+        let mut changes = done;
+        changes.extend(self.hidden_changes(account)?);
         if changes.is_empty() {
             return Ok(());
         }
@@ -333,7 +358,15 @@ impl Worker {
             let id = change.id;
             match self.send_hidden_change(&change).await {
                 Ok(()) | Err(Error::NotFound(_)) => {
-                    self.db.call(move |s| s.queue.end_hidden_change(id)).await?;
+                    let done = self.done_hides.clone();
+                    self.db
+                        .call(move |s| {
+                            let sent = s.queue.hidden_changes(account)?;
+                            s.queue.end_hidden_change(id)?;
+                            done.lock().extend(sent.into_iter().filter(|c| c.id == id));
+                            Ok(())
+                        })
+                        .await?;
                 }
                 Err(error) if stops_account(&error) => {
                     if matches!(error, Error::Storage(_)) {
