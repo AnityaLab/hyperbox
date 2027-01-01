@@ -223,7 +223,7 @@ AppFrame {
     readonly property alias problem: status.problem
     readonly property alias fixStatus: status.fixStatus
     readonly property bool listEmpty: draftsView ? draftRows.count === 0 : outboxView ? outboxRows.count === 0 : inbox.threadCount === 0
-    readonly property bool firstLoad: listEmpty && !inbox.searching && inbox.folderLoading && !problem && !inbox.folderError
+    readonly property bool firstLoad: listEmpty && !inbox.searching && inbox.folderLoading && !problem && !inbox.folderError && !folderEmptying.here
     // In a first load the reader says mail is on its way (artboard ImapFirstSync). With no
     // thread at all it stays empty (artboards InboxClear, SearchEmpty).
     readonly property bool showPick: !showAdded && firstLoad
@@ -2431,7 +2431,7 @@ AppFrame {
         }
         currentIndex: -1
         serverGroup: inbox.searching && root.searchState.remote > 0
-        listEnd: !root.draftsView && !root.outboxView && !inbox.searching ? listEndLine : null
+        listEnd: !root.draftsView && !root.outboxView && !inbox.searching && !folderEmptying.here ? listEndLine : null
         resultsFooter: inbox.searching && !inbox.queryError
             && (root.searchState.busy || mailSearch.failedSearch.length || root.searchState.prepareError || root.searchState.more) ? searchFeedback : null
         cleared: folderEmptying.covers
@@ -2462,6 +2462,7 @@ AppFrame {
         // The unread count is in the header; the footer counts threads ("1 of 16 threads" while
         // a Show only filter is on).
         footerEnd: changeKind === "runs" || changeKind === "paused" ? largeChanges.end
+            : cleared ? ""
             : root.scheduledView ? qsTr("%n scheduled", "", outboxRows.count)
             : root.outboxView ? qsTr("%n waiting", "", outboxRows.count)
             : inbox.searching || root.draftsView ? qsTr("Newest first")
@@ -2470,7 +2471,7 @@ AppFrame {
             : listOptions.filtering
             ? qsTr("%1 of %2 threads").arg(inbox.shownCount.toLocaleString(Format.locale, "f", 0)).arg(inbox.threadCount.toLocaleString(Format.locale, "f", 0))
             : inbox.threadCount === 1 ? qsTr("1 thread") : qsTr("%1 threads").arg(inbox.threadCount.toLocaleString(Format.locale, "f", 0))
-        count: inbox.searching || root.draftsView || root.outboxView || inbox.unreadCount === 0 ? ""
+        count: cleared || inbox.searching || root.draftsView || root.outboxView || inbox.unreadCount === 0 ? ""
             : qsTr("%1 unread").arg(inbox.unreadCount.toLocaleString(Format.locale, "f", 0))
         // View options. The Drafts list is its own model: no options there yet.
         viewOptions: !root.draftsView && !root.outboxView

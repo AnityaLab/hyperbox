@@ -182,6 +182,7 @@ Item {
             { what: "the bar", until: () => !dialog.visible, then: () => click(bar()) },
             { what: "the question with the number", until: () => opened() && first().includes("forever"), then: () => {
                 click(button("Empty Trash"))
+                is([list.count, list.footerEnd].join("|"), "|", "no old numbers over an empty list")
             } },
 
             // The work.
@@ -196,6 +197,7 @@ Item {
                 check(list.footerEnd.endsWith(" done"), "how far: " + list.footerEnd)
                 check(all(list, c => c.objectName === "footerProgress").length === 1, "the line")
                 check(says("Emptying Trash…"), "the list stays empty")
+                is(list.listEnd, null, "no older mail is on its way")
                 is(emptying.off(work.id, placeRow("trash")), "Hyperbox is emptying Trash.", "why it is off")
                 shell.go(work.id, "spam")
             } },
