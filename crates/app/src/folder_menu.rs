@@ -10,7 +10,7 @@ use crate::mailbox::{self, Parent, Row};
 /// A command on a Folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Command {
-    /// `read`, `create`, `rename`, `hide`, `show` or `empty`; `FolderCommands.qml` has the words and the icon.
+    /// `create`, `rename`, `hide`, `show` or `empty`; `FolderCommands.qml` has the words and the icon.
     pub id: &'static str,
     /// The Folders that the command changes, or the one that a new Folder goes in. The undo of the
     /// command changes the same ones.
