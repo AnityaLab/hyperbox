@@ -45,7 +45,8 @@ use crate::queue::{Db as _, Queue, json};
 pub(crate) use by_path::{has_paths, sent_by_path};
 pub use groups::{DeleteWay, way};
 pub(crate) use groups::{
-    RELEASE_ALL, SCHEMA as SCHEMA_29, next_due as next_round_due, release, release_name,
+    RELEASE_ALL, SCHEMA as SCHEMA_29, check_not_in_groups, next_due as next_round_due, release,
+    release_name,
 };
 pub(crate) use labels::is_half;
 pub(crate) use trash::{delete, has_name, restore};

@@ -25,7 +25,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::Event;
-use crate::folder_moves::After;
+use crate::folder_moves::{After, check_not_in_groups};
 use crate::new_folders::as_remote;
 
 /// Version 28. `folders`: the `remote_id`s, the one that the person deleted first. `change`: the
@@ -445,6 +445,8 @@ impl Worker {
     async fn tree(&self, folder: FolderId) -> Result<Tree> {
         let account = self.account;
         self.reachable("Sign in to refresh this folder.")?;
+        let check = move |s: &mut State| check_not_in_groups(s, account, folder);
+        self.db.call(check).await?;
         // The server deletes an email only while its Folder is in Trash there.
         self.finish_folder_moves().await?;
         self.refresh_folders().await?;
@@ -637,6 +639,7 @@ impl Worker {
     /// The folders that are left are shown again.
     async fn stop_removal(&self, row: Removal, refusal: Option<Error>) -> Result<()> {
         let account = self.account;
+        let refused = refusal.is_some();
         match refusal {
             Some(error) => log::warn!(
                 "account {}: the server refused to delete a folder: {error}",
@@ -658,6 +661,7 @@ impl Worker {
                 account,
                 folder: folder.id,
                 name: folder.name,
+                refused,
             });
         }
         // Another device can have changed them.

@@ -474,3 +474,44 @@ async fn a_gmail_label_goes_and_every_email_stays_in_all_mail() {
     assert_eq!(app.imap.lock().uids(gmail::ALL).len(), 3);
     assert_eq!(app.rows().await.len(), rows.len());
 }
+
+/// "Delete forever" of a folder inside Trash, and then another folder with the same path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_in_trash_goes_for_good_and_a_new_one_has_its_path() {
+    let app = App::new(2).await;
+    let rows = app.rows().await;
+    app.delete("Clients").await;
+    app.settled().await;
+    let there = app.folder(THERE).await.id;
+    let contents = app.engine.folder_contents(app.id, there).await.unwrap();
+    assert_eq!((contents.folders, contents.emails), (4, 8));
+    let deleted = app.engine.delete_folder_forever(app.id, &contents).await;
+    deleted.unwrap();
+    let end = Instant::now() + WAIT;
+    loop {
+        let sql = "SELECT count(*) FROM folder_removals";
+        let waiting: i64 = app.queue().query_row(sql, [], |r| r.get(0)).unwrap();
+        if waiting == 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "no end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    app.settled().await;
+    let (gone, left): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|r| is_ours(&r.folders[0]));
+    for row in &gone {
+        assert_eq!(app.places(&row.subject), [] as [&str; 0]);
+    }
+    assert_eq!(app.rows().await, left);
+
+    {
+        let mut s = app.imap.lock();
+        s.add_mailbox("Clients", &[], 400);
+        let raw = message("again@example.com", "again");
+        s.append("Clients", &raw, "09-Nov-2026 10:00:00 +0000", &[]);
+    }
+    app.settled().await;
+    app.delete("Clients").await;
+    app.settled().await;
+    assert_eq!(app.row("again").await.folders, [THERE]);
+}

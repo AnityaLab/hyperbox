@@ -576,6 +576,24 @@ async fn another_device_changes_the_same_folder() {
     }
 }
 
+/// The person sees the folder in Trash, where "Delete forever" is, and its emails are not there.
+#[tokio::test(start_paused = true)]
+async fn nothing_goes_for_good_while_the_delete_waits() {
+    let t = synced().await;
+    let deleted = delete(&t, "Work").await;
+    for id in TREE {
+        let folder = t.folder_id(id).await;
+        let answer = t.engine.folder_contents(t.account, folder).await;
+        assert!(
+            matches!(answer, Err(Error::Rejected(_))),
+            "{id}: {answer:?}"
+        );
+    }
+    end_undo(&t, &deleted).await;
+    run_for(60).await;
+    assert_all_in_trash(&t.fake, 60);
+}
+
 /// The server says only at the first delete that it takes no folder: the folder is back, and the
 /// next delete goes the other way, also after a restart.
 #[tokio::test(start_paused = true)]

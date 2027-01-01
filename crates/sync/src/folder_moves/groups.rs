@@ -19,7 +19,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use hyperbox_core::contract::model::{Account, AccountId, Folder, FolderRole, MailBackend};
+use hyperbox_core::contract::model::{
+    Account, AccountId, Folder, FolderId, FolderRole, MailBackend,
+};
 use hyperbox_core::contract::source::RemoteFolder;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::new_folder::{is_inside, not_empty, same};
@@ -30,6 +32,7 @@ use super::{After, FolderMove, Kind, current};
 use crate::account::Worker;
 use crate::db::State;
 use crate::jobs::MAX_ATTEMPTS;
+use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
 use crate::whole_folder::FolderChange;
 
@@ -135,6 +138,24 @@ pub(super) fn remember(s: &State, account: AccountId, error: &Error) -> Result<(
 /// Why the folder can go to no other place now.
 pub(super) fn goes() -> Error {
     Error::Rejected("The emails of this folder go to Trash now.".into())
+}
+
+/// Refuses a question about a folder that the person sees in Trash and that the server has in its
+/// old place: this delete keeps the emails, and one for good would not.
+pub(crate) fn check_not_in_groups(s: &State, account: AccountId, folder: FolderId) -> Result<()> {
+    let folders = s.store.folders(account)?;
+    let list = as_remote(&folders);
+    let rows = s.queue.folder_moves(account)?;
+    let goes_with = |f: &Folder| {
+        let is_around = |row: &FolderMove| {
+            row.kind.is_in_groups() && is_inside(&list, &f.remote_id, &row.remote_id)
+        };
+        rows.iter().any(is_around)
+    };
+    match folders.iter().find(|f| f.id == folder) {
+        Some(f) if goes_with(f) => Err(goes()),
+        _ => Ok(()),
+    }
 }
 
 /// Undo is over: the first email can go.
