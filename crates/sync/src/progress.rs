@@ -205,13 +205,13 @@ impl Worker {
     /// Tells the app how far the large changes of the account are, when it is not too soon after
     /// the last time. `now`: also when it is, because perhaps nothing more comes.
     pub(crate) async fn tell_progress(&self, now: bool) {
-        {
-            let mut told = self.told();
-            if !now && told.at.is_some_and(|at| at.elapsed() < EVERY) {
-                return;
-            }
-            told.at = Some(Instant::now());
+        // Until the last event: else the numbers of one lane, read before the end of a change,
+        // come after the end that the other lane told, and nothing ends the change again.
+        let mut told = self.told.lock().await;
+        if !now && told.at.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
         }
+        told.at = Some(Instant::now());
         let account = self.account;
         let changes = (self.db).call(move |s| s.queue.end_large_changes(account));
         let changes = match changes.await {
@@ -221,7 +221,6 @@ impl Worker {
                 return;
             }
         };
-        let mut told = self.told();
         for change in changes {
             let numbers = (change.emails, change.done, change.refused);
             let before = match change.ended {
@@ -239,3 +238,6 @@ impl Worker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

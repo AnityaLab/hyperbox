@@ -217,7 +217,8 @@ pub struct Worker {
     /// How many equal changes go out together.
     pub(crate) pace: Mutex<Pace>,
     /// What the app heard of the large changes (`progress.rs`).
-    pub(crate) told: Mutex<Told>,
+    /// Held from the read of the numbers until the app heard them: both lanes tell them.
+    pub(crate) told: tokio::sync::Mutex<Told>,
     /// The Folders that the last sync could not open: only a change of it goes to the log.
     pub(crate) unopened: Mutex<Vec<FolderId>>,
     pub(crate) new_folders: NewFolders,
@@ -805,10 +806,6 @@ impl Worker {
 
     fn refused(&self) -> MutexGuard<'_, Option<Error>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn told(&self) -> MutexGuard<'_, Told> {
-        self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pace(&self) -> MutexGuard<'_, Pace> {
