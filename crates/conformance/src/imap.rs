@@ -817,6 +817,22 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
             server.subscribed.retain(|p| *p != path);
             out += &ok("unsubscribed");
         }
+        "CREATE" => {
+            let path = rest[0].text();
+            if server.mailboxes.iter().any(|m| m.path == path) {
+                return (
+                    format!("{tag} NO [ALREADYEXISTS] exists\r\n"),
+                    Next::Continue,
+                );
+            }
+            let uidvalidity = 900 + server.mailboxes.len() as u32;
+            server.add_mailbox(&path, &[], uidvalidity);
+            out += &ok("created");
+        }
+        "LIST" if rest.get(1).is_some_and(|pattern| pattern.text().is_empty()) => {
+            out += &format!("* LIST (\\Noselect) {} \"\"\r\n", server.delimiter_of(""));
+            out += &ok("listed");
+        }
         "LIST" => {
             for m in &server.mailboxes {
                 let name = if server.list_literals {

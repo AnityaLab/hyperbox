@@ -550,6 +550,14 @@ impl MailSource for Staged {
         self.demo.set_hidden(folder, hidden)
     }
 
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        self.demo.create_folder(parent, name)
+    }
+
     fn sync<'a>(
         &'a self,
         since: Option<&'a SyncCursor>,

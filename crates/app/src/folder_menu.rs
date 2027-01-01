@@ -10,21 +10,41 @@ use crate::mailbox::{self, Parent, Row};
 /// A command on a Folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Command {
-    /// `hide` or `show`; `FolderCommands.qml` has the words and the icon.
+    /// `create`, `hide` or `show`; `FolderCommands.qml` has the words and the icon.
     pub id: &'static str,
-    /// The Folders that the command changes. The undo of the command changes the same ones.
+    /// The Folders that the command changes, or the one that a new Folder goes in. The undo of the
+    /// command changes the same ones.
     pub folders: Vec<FolderId>,
 }
 
 /// The commands for the row at `at`. `hides`: the provider can hide a Folder.
-///
+pub fn commands(rows: &[Row], at: usize, hides: bool) -> Vec<Command> {
+    create(rows, at)
+        .into_iter()
+        .chain(visibility(rows, at, hides))
+        .collect()
+}
+
+/// A new Folder inside this one. Not in a hidden one, where the new row would not show, and not in
+/// Trash or Spam.
+fn create(rows: &[Row], at: usize) -> Option<Command> {
+    let row = &rows[at];
+    let folder = row.folder.filter(|f| !mailbox::is_category(f))?;
+    let top = rows[..=at].iter().rfind(|r| r.depth == 0);
+    let thrown = top.is_some_and(|r| ["trash", "spam"].contains(&r.key));
+    (folder.rights.add_folder && !row.hidden && !thrown).then(|| Command {
+        id: "create",
+        folders: vec![folder.id],
+    })
+}
+
 /// A hidden Folder is out of the list with the Folders inside it, and a shown one can be reached:
 /// "hide" takes all those inside that still show, and "show" brings the ones inside and the
 /// hidden ones around it. A Folder without mail has no state of its own, so it is never a part.
-pub fn commands(rows: &[Row], at: usize, hides: bool) -> Vec<Command> {
+fn visibility(rows: &[Row], at: usize, hides: bool) -> Option<Command> {
     let row = &rows[at];
     if !hides || row.folder.is_none_or(mailbox::is_category) {
-        return Vec::new();
+        return None;
     }
     let block = at..=at + mailbox::inside(rows, at).len();
     let mut parts: Vec<&Row> = block.map(|i| &rows[i]).collect();
@@ -44,11 +64,8 @@ pub fn commands(rows: &[Row], at: usize, hides: bool) -> Vec<Command> {
         .filter(|f| f.holds_mail && f.hidden == row.hidden)
         .map(|f| f.id)
         .collect();
-    if folders.is_empty() {
-        return Vec::new();
-    }
     let id = if row.hidden { "show" } else { "hide" };
-    vec![Command { id, folders }]
+    (!folders.is_empty()).then_some(Command { id, folders })
 }
 
 #[cfg(test)]
@@ -91,9 +108,10 @@ mod tests {
     fn of(folders: &[Folder], id: i64, hides: bool) -> Option<(&'static str, Vec<i64>)> {
         let rows = mailbox::rows(folders);
         let is = |r: &Row| r.folder.is_some_and(|f| f.id.0 == id);
-        let mut commands = commands(&rows, rows.iter().position(is).unwrap(), hides);
-        assert!(commands.len() < 2);
-        let command = commands.pop()?;
+        let commands = commands(&rows, rows.iter().position(is).unwrap(), hides);
+        let mut others = commands.into_iter().filter(|c| c.id != "create");
+        let command = others.next()?;
+        assert_eq!(others.next(), None);
         let mut ids: Vec<i64> = command.folders.iter().map(|f| f.0).collect();
         ids.sort_unstable();
         Some((command.id, ids))
@@ -131,6 +149,34 @@ mod tests {
             of(&folders(&[3, 4], &[2]), 2, true),
             Some(("show", vec![3, 4]))
         );
+    }
+
+    #[test]
+    fn a_new_folder_goes_in_a_folder_that_shows_and_takes_one() {
+        let mut all = folders(&[4], &[2]);
+        all[4].rights.add_folder = false;
+        let rows = mailbox::rows(&all);
+        // Also in Clients, which has no mail, and where the provider cannot hide. Not in the
+        // hidden Zen, and not in Receipts, which takes none.
+        let places: Vec<_> = (0..rows.len())
+            .filter_map(|at| commands(&rows, at, false).into_iter().next())
+            .map(|c| (c.id, c.folders[0].0))
+            .collect();
+        assert_eq!(places, [("create", 1), ("create", 2), ("create", 3)]);
+    }
+
+    #[test]
+    fn no_new_folder_in_trash_or_spam() {
+        for (role, name) in [(FolderRole::Trash, "Trash"), (FolderRole::Spam, "Spam")] {
+            let mut top = folder(1, None, name);
+            top.role = Some(role);
+            let all = [top, folder(2, Some(1), "Old"), folder(3, Some(2), "Older")];
+            let rows = mailbox::rows(&all);
+            assert!(rows.iter().any(|row| row.label == "Older"));
+            for at in 0..rows.len() {
+                assert_eq!(commands(&rows, at, false), [], "{}", rows[at].label);
+            }
+        }
     }
 
     #[test]

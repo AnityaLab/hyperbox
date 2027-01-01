@@ -15,6 +15,7 @@ use hyperbox_jmap::{Jmap, Limits, SignIn};
 use serde_json::{Value, json};
 
 mod actions;
+mod create;
 mod folder_page;
 mod hidden;
 mod listing;

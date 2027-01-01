@@ -580,13 +580,14 @@ Item {
         id: picker
         objectName: "movePicker"
         onShortcutsRequested: { close(); shell.openShortcutSheet("palette") }
-        onActivated: item => {
+        creation: shell.folderCreation ?? null
+        onChosen: (folder, name) => {
             const picked = facts.accountId
             if (adding) {
-                actions.file(rows.map(c => c.id), picked, item.folderId, nameOf(item), true)
+                actions.file(rows.map(c => c.id), picked, folder, name, true)
                 return
             }
-            actions.runMoves(rows.map(c => Object.assign(actions.move(c, item.folderId), { picked })), nameOf(item), bulk)
+            actions.runMoves(rows.map(c => Object.assign(actions.move(c, folder), { picked })), name, bulk)
         }
     }
 }

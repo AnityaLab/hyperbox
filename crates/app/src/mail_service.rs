@@ -62,6 +62,23 @@ pub mod qobject {
         #[cxx_name = "hideFolders"]
         fn hide_folders(self: &MailService, account: f64, folders: &QString, hidden: bool);
 
+        /// Makes a Folder on the server, inside `parent` or at the top (-1). The answer is
+        /// `folderCreated` with the same `ask`.
+        #[qinvokable]
+        #[cxx_name = "createFolder"]
+        fn create_folder(self: &MailService, ask: i32, account: f64, parent: f64, name: &QString);
+        /// The new Folder, or -1 with why not. `kind`: `offline`, `exists`, `gone` (the Folder
+        /// around it), `signIn`, `later` (the same can work again) or `refused` with the `reason`.
+        #[qsignal]
+        #[cxx_name = "folderCreated"]
+        fn folder_created(
+            self: Pin<&mut MailService>,
+            ask: i32,
+            folder: f64,
+            kind: QString,
+            reason: QString,
+        );
+
         /// Syncs every Account that is synced, offline or failed now, without the wait ("Check for
         /// new mail"): a person's refresh, with the IMAP full check (contract v14c).
         #[qinvokable]
@@ -443,6 +460,7 @@ use hyperbox_core::contract::model::{
 };
 use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::new_folder;
 use hyperbox_sync::{AccountState, Event, OutboxState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -702,6 +720,18 @@ fn delete_refused(error: &Error) -> String {
         .to_owned()
 }
 
+/// Why a Folder was not created, as `folderCreated` says it.
+fn not_created(error: Error) -> (&'static str, String) {
+    match error {
+        Error::Offline(_) => ("offline", String::new()),
+        Error::Auth(_) => ("signIn", String::new()),
+        Error::NotFound(_) => ("gone", String::new()),
+        Error::Rejected(reason) if reason == new_folder::EXISTS => ("exists", String::new()),
+        Error::Rejected(reason) | Error::Invalid(reason) => ("refused", reason),
+        _ => ("later", String::new()),
+    }
+}
+
 impl qobject::MailService {
     fn set_offline(mut self: Pin<&mut Self>, json: String) {
         let json = QString::from(json.as_str());
@@ -800,6 +830,26 @@ impl qobject::MailService {
                 .map_err(|e| Error::Invalid(format!("folders: {e}")))?;
             let engine = &service().engine;
             engine.set_hidden(account, folders, hidden).await.map(drop)
+        });
+    }
+
+    fn create_folder(&self, ask: i32, account: f64, parent: f64, name: &QString) {
+        let (account, name) = (AccountId(account as i64), name.to_string());
+        let parent = (parent >= 0.0).then_some(FolderId(parent as i64));
+        let qt = self.qt_thread();
+        service().spawn(async move {
+            let made = service().engine.create_folder(account, parent, &name).await;
+            let (folder, kind, reason) = match made {
+                Ok(folder) => (folder.id.0 as f64, "", String::new()),
+                Err(e) => {
+                    log::info!("a folder was not created: {e}");
+                    let (kind, reason) = not_created(e);
+                    (-1.0, kind, reason)
+                }
+            };
+            let _ = qt.queue(move |service| {
+                service.folder_created(ask, folder, QString::from(kind), QString::from(&reason));
+            });
         });
     }
 
@@ -1252,6 +1302,27 @@ impl qobject::MailService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_was_not_created_says_what_to_do() {
+        let of = |error| not_created(error).0;
+        assert_eq!(of(Error::Offline("x".into())), "offline");
+        assert_eq!(of(Error::Auth("x".into())), "signIn");
+        assert_eq!(of(Error::NotFound("x".into())), "gone");
+        assert_eq!(of(Error::Rejected(new_folder::EXISTS.into())), "exists");
+        assert_eq!(
+            not_created(Error::Rejected("Too many folders.".into())),
+            ("refused", "Too many folders.".to_owned())
+        );
+        // Only a try again helps, and the words of the server do not.
+        assert_eq!(
+            not_created(Error::Server {
+                message: "500".into(),
+                retry_after: None
+            }),
+            ("later", String::new())
+        );
+    }
 
     #[test]
     fn a_refused_permanent_delete_says_why_in_a_sentence() {

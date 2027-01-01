@@ -25,6 +25,11 @@ pub(crate) fn is_no_mailbox(id: &str) -> bool {
     id.starts_with(NO_MAILBOX)
 }
 
+/// The path on the server of a row, also of one without mail.
+pub(crate) fn path_of(id: &str) -> &str {
+    id.strip_prefix(NO_MAILBOX).unwrap_or(id)
+}
+
 /// The Folders of an account. Only `mailboxes` hold mail.
 #[derive(Debug, Default)]
 pub(crate) struct Tree {
@@ -274,6 +279,41 @@ fn decoded(name: &str) -> String {
     decode_utf7(name).unwrap_or_else(|| name.to_owned())
 }
 
+/// The inverse of [`decode_utf7`]: each run of characters that are not printable ASCII is one
+/// base64 part.
+pub(crate) fn encode_utf7(text: &str) -> String {
+    let mut out = String::new();
+    let mut units: Vec<u8> = Vec::new();
+    for ch in text.chars() {
+        if !matches!(ch, ' '..='~') {
+            let mut pair = [0; 2];
+            let pair = ch.encode_utf16(&mut pair).iter();
+            units.extend(pair.flat_map(|unit| unit.to_be_bytes()));
+            continue;
+        }
+        flush_units(&mut out, &mut units);
+        out.push(ch);
+        if ch == '&' {
+            out.push('-');
+        }
+    }
+    flush_units(&mut out, &mut units);
+    out
+}
+
+/// Writes the base64 part for the UTF-16BE bytes collected so far, and clears them.
+fn flush_units(out: &mut String, units: &mut Vec<u8>) {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    if units.is_empty() {
+        return;
+    }
+    let encoded = STANDARD_NO_PAD.encode(std::mem::take(units));
+    out.push('&');
+    out.push_str(&encoded.replace('/', ","));
+    out.push('-');
+}
+
 /// Modified UTF-7: `&` starts base64 of UTF-16BE (with `,` for `/`), `-` ends it, `&-` is `&`.
 /// `None` when the text is not valid modified UTF-7.
 pub(crate) fn decode_utf7(text: &str) -> Option<String> {
@@ -471,6 +511,21 @@ mod tests {
     fn survives_garbage_names() {
         for input in crate::fuzz::inputs(b"&-,+/AZaz09 \xc3\xa9", 5000) {
             let _ = decode_utf7(&String::from_utf8_lossy(&input));
+        }
+    }
+
+    #[test]
+    fn encodes_what_it_decodes() {
+        for (name, path) in [
+            ("Clients & Co", "Clients &- Co"),
+            ("Entwürfe", "Entw&APw-rfe"),
+            ("日本語 2026", "&ZeVnLIqe- 2026"),
+            ("🚀", "&2D3egA-"),
+            ("a\tb", "a&AAk-b"),
+            ("ÿÿÿ", "&AP8A,wD,-"),
+        ] {
+            assert_eq!(encode_utf7(name), path);
+            assert_eq!(decode_utf7(path).as_deref(), Some(name));
         }
     }
 

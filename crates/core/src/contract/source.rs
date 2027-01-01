@@ -287,6 +287,9 @@ pub struct MailCapabilities {
     /// The provider keeps which Folders are hidden, and [`MailSource::set_hidden`] changes it
     /// (contract v28).
     pub hide_folder: bool,
+    /// [`MailSource::create_folder`] makes a Folder at the top level (contract v29). Inside
+    /// another Folder the right `add_folder` of that Folder says it.
+    pub create_folder: bool,
 }
 
 /// How the server tells what changed since the last sync.
@@ -553,6 +556,27 @@ pub trait MailSource: Send + Sync {
         Box::pin(async {
             Err(super::Error::Rejected(
                 "This account cannot hide a folder.".into(),
+            ))
+        })
+    }
+
+    /// Makes the Folder `name` inside `parent` (a `RemoteFolder::remote_id`), or at the top level
+    /// where the provider keeps the Folders of the person (contract v29). The answer is the
+    /// Folder as the next [`MailSource::folders`] gives it, with the same `remote_id`. `name` is
+    /// one level, never a path. There is never a second Folder with the name: one that is there
+    /// already is `Rejected`, and when the answer of the server is lost, the source looks for the
+    /// Folder before it gives the error. A name that the server does not take is `Rejected` with
+    /// the reason; a parent that it does not have is
+    /// [`Error::NotFound`](super::Error::NotFound). The default is `Rejected`.
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        let _ = (parent, name);
+        Box::pin(async {
+            Err(super::Error::Rejected(
+                "This account cannot make a folder.".into(),
             ))
         })
     }

@@ -86,8 +86,8 @@ Item {
             } },
             { what: "the open folder", until: () => listed("Invoices"), then: () => rightClick("Invoices") },
             { what: "its menu", until: () => items().length > 0, then: () => {
-                is(items().map(item => item.text).join(), "Hide folder", "the menu")
-                click(items()[0])
+                is(items().map(item => item.text).join(), "New folder inside…,Hide folder", "the menu")
+                click(items()[1])
             } },
             { what: "it is hidden, and its mail stays on screen", until: () => toast("Invoices is hidden. Other mail apps can hide it too.") && calm() && row("Show 2 hidden folders") !== null, then: () => {
                 is(names(), "Clients Projects Travel Invoices", "its own row under the line")
@@ -103,7 +103,7 @@ Item {
 
             // A folder with folders inside.
             { what: "Travel", until: () => listed("Travel"), then: () => rightClick("Clients") },
-            { what: "the menu of Clients", until: () => items().length > 0, then: () => click(items()[0]) },
+            { what: "the menu of Clients", until: () => items().length > 0, then: () => click(items()[items().length - 1]) },
             { what: "all inside it goes too", until: () => calm() && names() === "Invoices 2026 Projects Travel" && toast("Clients is hidden. Other mail apps can hide it too."), then: () => {
                 const count = work.rows.filter(r => r.hidden).length
                 check(count > 3, "the folders inside are hidden")

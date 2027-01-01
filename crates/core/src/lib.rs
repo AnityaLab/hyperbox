@@ -11,6 +11,7 @@ pub mod gmail_search;
 pub mod groups;
 pub mod ipc;
 pub mod mail;
+pub mod new_folder;
 pub mod private_fs;
 pub mod profile;
 

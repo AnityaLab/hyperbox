@@ -60,6 +60,8 @@ T.Button {
     property real leadMix: 0
     // A folder that holds no mail: fg-subtle.
     property bool quiet: false
+    // Why a click does nothing now: the row is off, with these words in the tooltip.
+    property string offReason
     // The count is a sum with the folders inside: fg-muted.
     property bool sum: false
     // What went wrong with this folder: an alert sign, the words in the tooltip.
@@ -87,10 +89,10 @@ T.Button {
     readonly property alias altPressed: press.alt
     readonly property bool nameCut: name.implicitWidth - name.width >= 1
 
-    readonly property bool showHover: hovered && !hushed || isMenuOpen || forceState === "hover"
-    readonly property bool showActive: down || forceState === "active"
+    readonly property bool showHover: hovered && !hushed && offReason === "" || isMenuOpen || forceState === "hover"
+    readonly property bool showActive: down && offReason === "" || forceState === "active"
     readonly property bool strong: current || scope
-    readonly property color foreground: strong || showHover ? Theme.fg : quiet ? Theme.fgSubtle : Theme.fgMuted
+    readonly property color foreground: offReason !== "" ? Theme.fgDisabled : strong || showHover ? Theme.fg : quiet ? Theme.fgSubtle : Theme.fgMuted
 
     implicitWidth: Math.round(Math.max(implicitBackgroundWidth + leftInset + rightInset, implicitContentWidth + leftPadding + rightPadding))
     implicitHeight: Math.round(Math.max(implicitBackgroundHeight + topInset + bottomInset, implicitContentHeight + topPadding + bottomPadding))
@@ -107,7 +109,7 @@ T.Button {
     Accessible.name: spoken + (countWords !== "" ? ", " + countWords : count > 0 ? ", " + (countDanger ? qsTr("%n waiting", "", count)
             : countUnread ? qsTr("%n unread", "", count) : qsTr("%n new", "", count)) : "")
         + (health !== "" ? ", " + healthText : "") + (problem !== "" ? ", " + problem : "") + (current ? ", " + qsTr("current") : "")
-    Accessible.description: tipKbd
+    Accessible.description: offReason !== "" ? offReason : tipKbd
 
     // This handler sees the press before the button and keeps its modifiers.
     PointHandler {
@@ -267,10 +269,14 @@ T.Button {
             property bool shown: false
             size: 12
             decorative: true
+            // Not from the timer's `running`: it is false also after the delay.
+            Connections {
+                target: control
+                function onHealthChanged() { spinner.shown = false }
+            }
             Timer {
                 running: control.health === "syncing"
                 interval: Theme.timing.delaySpinner
-                onRunningChanged: if (!running) spinner.shown = false
                 onTriggered: spinner.shown = true
             }
         }
@@ -305,8 +311,8 @@ T.Button {
         // The sidebar is at the window edge: open to the right, centered on the row.
         x: control.tipBelow ? 0 : control.width + Theme.space2
         y: control.tipBelow ? control.height + Theme.space1 : Math.round((control.height - height) / 2)
-        visible: (control.tip !== "" || control.exactCount !== "" || control.problem !== "") && (control.hovered || control.visualFocus)
-        text: control.problem !== "" ? control.problem : [control.tip || control.text, control.health !== "" ? control.healthText : control.exactCount].filter(part => part !== "").join(" · ")
-        kbd: control.tipKbd
+        visible: (control.tip !== "" || control.exactCount !== "" || control.problem !== "" || control.offReason !== "") && (control.hovered || control.visualFocus)
+        text: control.offReason !== "" ? control.offReason : control.problem !== "" ? control.problem : [control.tip || control.text, control.health !== "" ? control.healthText : control.exactCount].filter(part => part !== "").join(" · ")
+        kbd: control.offReason !== "" ? "" : control.tipKbd
     }
 }

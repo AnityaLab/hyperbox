@@ -262,6 +262,7 @@ Window {
                 readonly property real folderId: win.folderId
                 readonly property string mailbox: win.mailbox
                 readonly property QtObject recentFolders: win.shell.recentFolders
+                readonly property FolderCreation folderCreation: win.shell.folderCreation
                 readonly property QtObject threads: QtObject {
                     readonly property bool searching: win.searching
                     function archiveThreads(ids) { win.shell.threads.archiveThreads(ids) }

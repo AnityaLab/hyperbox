@@ -5,6 +5,7 @@ import QtQml
 // gives): the menu in the sidebar and the command palette show them.
 QtObject {
     readonly property var words: ({
+        create: { label: qsTr("New folder inside…"), icon: "folder-plus" },
         hide: { label: qsTr("Hide folder"), icon: "eye-off" },
         show: { label: qsTr("Show folder"), icon: "eye" }
     })
