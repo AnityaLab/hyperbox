@@ -210,7 +210,7 @@ async fn a_thread_out_of_the_selection_does_not_change() {
         let others = vec![
             answer(50, 7, kind, thread),
             answer(51, 50, kind, thread),
-            answer(52, 99, kind, Some("t99").filter(|_| thread.is_some())),
+            answer(52, 99, kind, thread.is_some().then_some("t99")),
         ];
         let mut others: Vec<Page> = others;
         others.extend(pages(53..=60, &on));
@@ -234,6 +234,29 @@ async fn a_thread_out_of_the_selection_does_not_change() {
         want.extend(all(52..=60, &[kind.trash()], UNREAD));
         world.assert_all(&want, &format!("{kind:?}")).await;
     }
+}
+
+/// A subject without words is no search: the look goes through the Folder, whatever a search finds.
+#[tokio::test(start_paused = true)]
+async fn a_thread_without_words_in_its_subject_stays_out() {
+    let kind = Kind::Gmail;
+    let on = [kind.travel()];
+    let mail = |n| {
+        let Page::New(mut m) = new(n, &on, UNREAD, Some("t7")) else {
+            unreachable!()
+        };
+        let raw = String::from_utf8(m.raw).unwrap();
+        let raw = raw.replace(&format!("Subject: Gate change {n}"), "Subject: ...");
+        m.raw = raw.into_bytes();
+        Page::New(m)
+    };
+    let found = vec![summary(&mail(7))];
+    let world = World::new(kind, vec![mail(7)], vec![mail(50)]).await;
+    world.fake.script().search_page = found;
+    let list = world.list(kind.travel()).await;
+    let out = world.thread(7).await;
+    let changed = world.change_list(&list, &[out], FolderChange::Trash).await;
+    assert_eq!(changed.emails, 0);
 }
 
 /// New mail makes one Thread of two: the one that the person took out is in it.
@@ -333,13 +356,14 @@ async fn without_an_answer_nothing_changes() {
         let list = world.list(kind.travel()).await;
         let out = world.thread(5).await;
         for searches in [false, true] {
-            let mut script = world.fake.script();
-            match searches {
-                false => script.list_errors.push_back(error()),
-                // The list comes, and the look for the emails of the Thread fails.
-                true => script.folder_pages.push_back(Err(error())),
+            {
+                let mut script = world.fake.script();
+                match searches {
+                    false => script.list_errors.push_back(error()),
+                    // The list comes, and the look for the emails of the Thread fails.
+                    true => script.folder_pages.push_back(Err(error())),
+                }
             }
-            drop(script);
             let change = FolderChange::Trash;
             let answer = world.engine.change_listed(list.clone(), vec![out], change);
             assert!(matches!(answer.await, Err(Error::Offline(_))), "{kind:?}");

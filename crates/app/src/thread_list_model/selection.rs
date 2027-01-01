@@ -101,12 +101,11 @@ impl Selection {
         if rows.is_empty() {
             return;
         }
-        let before = |list: &mut Vec<ThreadId>| {
+        let base = self.base.as_mut();
+        let drag = self.drag.as_mut().map(|drag| &mut drag.base);
+        for list in [Some(&mut self.checked), base, drag].into_iter().flatten() {
             list.splice(0..0, rows.iter().rev().copied());
-        };
-        before(&mut self.checked);
-        self.base.as_mut().map(before);
-        self.drag.as_mut().map(|drag| before(&mut drag.base));
+        }
         self.set.extend(rows);
     }
 
