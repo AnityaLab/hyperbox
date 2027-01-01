@@ -1396,12 +1396,7 @@ impl Source<'_> {
                 }
                 Err(e) => match only_here(session, e).await {
                     Ok(e) => e,
-                    Err(e) => {
-                        if what == Do::Remove {
-                            removal::unmark(session, &part).await;
-                        }
-                        return Err(e);
-                    }
+                    Err(e) => return Err(e),
                 },
             };
             if matches!(what, Do::Move | Do::Delete | Do::Remove) {

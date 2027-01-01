@@ -1053,6 +1053,15 @@ impl Undo {
     ) -> Result<Option<Planned>> {
         let step = match (&self.to, &back) {
             (Goes::Flags(set), _) => Step::flags(m, *set),
+            // An email that was not here came out of a folder that only the server knew. It stays
+            // where it is, because an email never has only labels.
+            (Goes::Folders(_), Some(Back::Moved { left, got }))
+                if only_labels(mailbox, &[self.from])
+                    && only_labels(mailbox, left)
+                    && !only_labels(mailbox, got) =>
+            {
+                None
+            }
             (Goes::Folders(to), Some(Back::Moved { left, got })) => {
                 local::back_step(mailbox, *to, m, left, got)?
             }
@@ -1068,6 +1077,13 @@ impl Undo {
             on_server: Vec::new(),
         }))
     }
+}
+
+/// Whether all of `folders` are labels of an account whose emails have a folder too.
+fn only_labels(mailbox: &Mailbox, folders: &[FolderId]) -> bool {
+    let labels = mailbox.labels();
+    let mut named = mailbox.folders.iter().filter(|f| folders.contains(&f.id));
+    named.all(|f| labels.has(f))
 }
 
 /// The plan, made again with `again` for each stored Message that changed since it was made.

@@ -1042,6 +1042,35 @@ async fn the_trash_and_its_undo_with_labels() {
     let back = move_("m1", &["INBOX", "Labels/Blue", "Labels/Red"], &["Trash"]);
     assert_eq!(m.sent().last(), Some(&back));
     assert_eq!(m.here().await, ["INBOX, Labels/Blue, Labels/Red"]);
+
+    // The server lists the labels first, and one folder is gone when the undo comes.
+    let folders = vec![
+        folder("Labels/Blue", "Labels/Blue", None),
+        folder("INBOX", "Inbox", Some(FolderRole::Inbox)),
+        folder("Trash", "Trash", Some(FolderRole::Trash)),
+        folder("Work", "Work", None),
+    ];
+    let mail = |n, place| new(n, &["Labels/Blue", place], Flags::default(), Some("t-1"));
+    let m = Mail::with(Proton, folders, vec![mail(1, "INBOX"), mail(2, "Work")]).await;
+    let deleted = m.local(Local::Trash(m.thread)).await.unwrap();
+    run_for(5).await;
+    m.t.fake.script().folders.retain(|f| f.remote_id != "Work");
+    m.t.fake.page(vec![], "c2", false);
+    m.t.engine.wake(m.t.account);
+    run_for(5).await;
+    let [inbox, work] = [0, 1].map(|i| (deleted[i].message, deleted[i].left.clone()));
+    let restore = |mail| {
+        m.local(Local::Restore {
+            messages: vec![mail],
+        })
+    };
+    restore(inbox).await.unwrap();
+    run_for(5).await;
+    let back = move_("m1", &["INBOX", "Labels/Blue"], &["Trash"]);
+    assert_eq!(m.sent().last(), Some(&back));
+    let refused = restore(work).await;
+    assert!(matches!(refused, Err(Error::Rejected(_))), "{refused:?}");
+    assert_eq!(m.here().await, ["INBOX, Labels/Blue", "Trash"]);
 }
 
 /// "Labels" of any other IMAP server is a folder.
