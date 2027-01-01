@@ -22,7 +22,7 @@ use std::time::Duration;
 use hyperbox_core::contract::model::{
     Account, AccountId, Folder, FolderId, FolderRole, MailBackend,
 };
-use hyperbox_core::contract::source::RemoteFolder;
+use hyperbox_core::contract::source::{Action, RemoteFolder};
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::new_folder::{is_inside, not_empty, same};
 use hyperbox_providers::{Labels, folder_root};
@@ -31,7 +31,7 @@ use rusqlite::params;
 use super::{After, FolderMove, Kind, current};
 use crate::account::Worker;
 use crate::db::State;
-use crate::jobs::MAX_ATTEMPTS;
+use crate::jobs::{Job, MAX_ATTEMPTS};
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
 use crate::whole_folder::FolderChange;
@@ -156,6 +156,23 @@ pub(crate) fn check_not_in_groups(s: &State, account: AccountId, folder: FolderI
         Some(f) if goes_with(f) => Err(goes()),
         _ => Ok(()),
     }
+}
+
+/// Whether the job takes an email out of a folder that is being emptied, into Trash.
+pub(crate) fn empties(s: &State, account: AccountId, job: &Job) -> Result<bool> {
+    let Job::Apply(Action::Move { add, remove, .. }) = job else {
+        return Ok(false);
+    };
+    let rows = s.queue.folder_moves(account)?;
+    if rows.iter().all(|row| row.kind != Kind::Emptying) {
+        return Ok(false);
+    }
+    let list = as_remote(&s.store.folders(account)?);
+    Ok(rows.iter().any(|row| {
+        row.kind == Kind::Emptying
+            && add.iter().eq(&row.parent)
+            && (remove.iter()).any(|from| is_inside(&list, from, &row.remote_id))
+    }))
 }
 
 /// Undo is over: the first email can go.

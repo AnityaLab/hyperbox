@@ -664,7 +664,10 @@ async fn an_email_that_cannot_go_keeps_its_folder() {
     assert_eq!(t.fake.script().server["m12"].folders, ["Work"]);
     assert_eq!(count(&t.fake.script(), &["Trash"]), 50);
     assert_eq!(shows(&t, "Work").await, "Work", "it is back");
-    assert_eq!(refused(&t.events()), ["Work"]);
+    let events = t.events();
+    assert_eq!(refused(&events), ["Work"]);
+    let failures = events.iter().filter(|e| matches!(e, Event::ActionFailed { .. }));
+    assert_eq!(failures.count(), 0, "the refusal of the folder says it");
     assert_eq!(waiting(&t.dir), 0);
     let removals = t.fake.script().removals.len();
     run_for(3600).await;

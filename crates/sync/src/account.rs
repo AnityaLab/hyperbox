@@ -1036,7 +1036,7 @@ impl Worker {
                 .call(move |s| refuse_stuck_deletes(s, account))
                 .await?;
             batch.deletes_refused |= stuck.is_some();
-            self.report_failure(&queued.job, error);
+            self.report_failure(&queued.job, error).await;
         }
         Ok(())
     }
@@ -1118,7 +1118,7 @@ impl Worker {
             _ => false,
         };
         if delete || !told {
-            self.report_failure(&first.job, error.clone());
+            self.report_failure(&first.job, error.clone()).await;
         }
         if let Job::Apply(action) = &first.job {
             batch.refused = Some(action.clone());
@@ -1159,11 +1159,15 @@ impl Worker {
     }
 
     /// The person hears that a job does not happen.
-    fn report_failure(&self, job: &Job, error: Error) {
+    async fn report_failure(&self, job: &Job, error: Error) {
+        let (account, sent) = (self.account, job.clone());
         if is_delete(job) {
             self.refused().get_or_insert(error);
-        } else {
-            let account = self.account;
+            return;
+        }
+        // The delete of the folder asks again, and its own refusal is the one that the person hears.
+        let empties = move |s: &mut State| crate::folder_moves::empties(s, account, &sent);
+        if !self.db.call(empties).await.unwrap_or(false) {
             self.emit(Event::ActionFailed { account, error });
         }
     }
