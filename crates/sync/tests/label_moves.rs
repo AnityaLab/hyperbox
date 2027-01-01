@@ -310,17 +310,24 @@ async fn a_rename_waits_for_the_end_of_the_move() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_waits_for_the_end_of_a_rename() {
-    let app = synced(12).await;
-    app.fail_from(5);
-    app.rename("Work", "Projects").await.unwrap();
-    app.put("Work", Some("Clients")).await;
-    check_names(app.shown().await, "Clients/Projects");
-    app.new_mail("m2").await;
-    check_names(app.shown().await, "Clients/Projects");
-    assert_eq!(moved(&app.gmail, "Projects"), 5);
-    app.works();
-    app.engine.wake(app.account);
-    app.settled("Clients/Projects").await;
+    for works in [false, true] {
+        let app = synced(12).await;
+        app.fail_from(5);
+        app.rename("Work", "Projects").await.unwrap();
+        // The next sync tries it once more, and then the rename waits.
+        until(async || patches(&app.gmail) >= 7).await;
+        assert_eq!(moved(&app.gmail, "Projects"), 5);
+        if works {
+            app.works();
+        }
+        app.put("Work", Some("Clients")).await;
+        check_names(app.shown().await, "Clients/Projects");
+        app.new_mail("m2").await;
+        check_names(app.shown().await, "Clients/Projects");
+        app.works();
+        app.engine.wake(app.account);
+        app.settled("Clients/Projects").await;
+    }
 }
 
 /// The labels that Gmail has in the end, without the ones of the system.
