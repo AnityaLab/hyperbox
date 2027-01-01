@@ -570,6 +570,10 @@ impl Worker {
                 Ok(true) => {
                     self.db.call(move |s| finish(s, account, &row)).await?;
                     self.emit(Event::ThreadsChanged { account });
+                    if self.paths.is_some() {
+                        // `finish` does not guard against a late list there: the next one is right.
+                        self.signals.wake.notify_one();
+                    }
                     continue;
                 }
                 Ok(false) => None,

@@ -733,6 +733,8 @@ impl Engine {
         }
         let signals = Arc::new(Signals::default());
         let paths = self.inner.paths.get().and_then(|of| of(&session.mail));
+        // A stop can have cut a rename off.
+        let paths_unsure = AtomicBool::new(paths.is_some());
         let started = session.clone();
         let Session {
             mail,
@@ -771,8 +773,7 @@ impl Engine {
             done_hides: Default::default(),
             renames: Default::default(),
             paths,
-            // A stop can have cut a rename off.
-            paths_unsure: AtomicBool::new(true),
+            paths_unsure,
             rename_turn: Default::default(),
             done_moves: Default::default(),
             move_turn: Default::default(),
