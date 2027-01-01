@@ -16,7 +16,7 @@ use crate::Event;
 use crate::account::Worker;
 
 /// A list without the Folder after this time says that it is gone.
-const SETTLED: Duration = Duration::from_mins(2);
+const SETTLED: Duration = Duration::from_secs(2 * 60);
 
 /// The Folders that no list of the server has had yet.
 #[derive(Default, Clone)]
