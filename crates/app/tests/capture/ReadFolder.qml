@@ -66,12 +66,12 @@ Item {
             shell.go(work.id, "inbox")
         }, () => {
             // The demo's Inbox of Work has no unread mail.
-            if (shell.mailboxTitle !== "Inbox" || shell.threads.threadCount < 5) return false
-            if (!marked) MailService.markThreads(JSON.stringify([1, 3, 4].map(row => shell.threads.threadId(row))), "unread")
+            if (shell.mailboxTitle !== "Inbox" || shell.threads.threadCount < 3) return false
+            if (!marked) MailService.markThreads(JSON.stringify([0, 2].map(row => shell.threads.threadId(row))), "unread")
             marked = true
             const line = find(shell, i => i.line !== undefined && i.turn !== undefined && i.parent.run >= 0 && i.text === "Inbox" && i.visible)
             if (!line) return true
-            if (row("inbox").unread !== 3) return false
+            if (row("inbox").unread !== 2) return false
             shell.toast.dismiss()
             events.mouseClick(line, 60, 15, Qt.RightButton, Qt.NoModifier, -1)
             return true
@@ -134,7 +134,7 @@ Item {
                     if (++test.at === test.states.length) Qt.exit(0)
                 })
             } else if (Date.now() - test.since > 9000) {
-                console.error(name + " did not come")
+                console.error(name + " did not come: " + shell.mailboxTitle + " " + shell.threads.threadCount + " " + row("inbox").unread)
                 Qt.exit(1)
             }
         }
