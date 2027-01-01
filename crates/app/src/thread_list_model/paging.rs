@@ -90,13 +90,15 @@ fn now_ms() -> i64 {
 /// What the list's end shows (ListEnd README). `loading` while a near-end request runs; else,
 /// with no more local rows, the first account (by id) whose older mail failed says why; with
 /// every server folder at its end, `end`. `names` gives each account's name and whether it is
-/// Gmail; the line names the account only when the list holds several.
+/// Gmail; the line names the account only when the list holds several. `complete`: this computer has
+/// every thread of the list, so their number is the one of the server.
 fn list_end(
     loading: bool,
     more_local: bool,
     windows: &HashMap<AccountId, FolderWindow>,
     names: &HashMap<AccountId, (String, bool)>,
 ) -> serde_json::Value {
+    let complete = !windows.is_empty() && windows.values().all(|w| w.ended && w.remote.is_some());
     let line = |state: &str, account: Option<AccountId>, retry_at: i64| {
         let (name, gmail) = account
             .and_then(|a| names.get(&a))
@@ -104,6 +106,7 @@ fn list_end(
             .unwrap_or_default();
         serde_json::json!({
             "state": state,
+            "complete": complete,
             "account": if windows.len() > 1 { name.clone() } else { String::new() },
             "signIn": name,
             "accountId": account.map_or(-1, |a| a.0),
@@ -619,8 +622,21 @@ mod tests {
         assert_eq!(state(true, true, &windows), "loading");
         assert_eq!(state(false, true, &windows), "", "local rows still come");
         assert_eq!(state(false, false, &windows), "", "the server has more");
+        let complete = |windows: &HashMap<_, _>| {
+            list_end(false, true, windows, &names)["complete"] == serde_json::json!(true)
+        };
+        assert!(!complete(&windows));
         windows.insert(work, window(true, None));
         assert_eq!(state(false, false, &windows), "end");
+        assert!(complete(&windows), "also while local rows still come");
+        windows.insert(
+            home,
+            FolderWindow {
+                remote: None,
+                ..window(true, None)
+            },
+        );
+        assert!(!complete(&windows), "only the synced mail is here");
         for (error, expected) in [
             (Error::Offline("x".into()), "offline"),
             (Error::Auth("x".into()), "signin"),

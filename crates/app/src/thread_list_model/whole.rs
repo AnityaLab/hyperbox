@@ -373,6 +373,8 @@ impl qobject::ThreadListModel {
                     let free = model.whole.is_none() && model.selection.is_empty();
                     if !failed.is_empty() && free && model.generation == generation {
                         model.as_mut().rust_mut().whole = Some(whole.only(&failed));
+                        // Before `wholeChanged`: "Try again" is for this selection.
+                        model.as_mut().prune_checked();
                     }
                     model.as_mut().reload();
                 }

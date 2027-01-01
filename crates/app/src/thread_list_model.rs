@@ -63,8 +63,9 @@ pub mod qobject {
         )]
         #[qproperty(QString, folder_error, READ, NOTIFY, cxx_name = "folderError")]
         // Why no more rows come at the list's end (ListEnd, old-mail.md O2–O10), as JSON:
-        // `{ state, account, signIn, accountId, provider, retryAt }`; `state` is loading, end,
-        // offline, error, busy or signin, or empty while older rows still load on scroll.
+        // `{ state, complete, account, signIn, accountId, provider, retryAt }`; `state` is loading,
+        // end, offline, error, busy or signin, or empty while older rows still load on scroll.
+        // `complete`: every thread of the list is on this computer.
         #[qproperty(QString, list_end_json, READ, NOTIFY, cxx_name = "listEndJson")]
         // A search: the Messages in its accounts whose body is not here yet (old-mail.md S2).
         #[qproperty(i32, missing_bodies, READ, NOTIFY, cxx_name = "missingBodies")]
@@ -240,6 +241,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "rowOf"]
         fn row_of(self: &ThreadListModel, thread: f64) -> i32;
+        /// Whether the row of this Thread is checked. `ids` of `selectionJson` does not say it for
+        /// a whole folder.
+        #[qinvokable]
+        #[cxx_name = "isChecked"]
+        fn is_checked(self: &ThreadListModel, thread: f64) -> bool;
 
         /// The sign-in code that the row of this Thread shows, else empty.
         #[qinvokable]
@@ -2040,6 +2046,10 @@ impl qobject::ThreadListModel {
             .iter()
             .position(|r| r.thread.id == id)
             .map_or(-1, count)
+    }
+
+    fn is_checked(&self, thread: f64) -> bool {
+        self.selection.contains(ThreadId(thread as i64))
     }
 
     fn code_of(&self, thread: f64) -> QString {

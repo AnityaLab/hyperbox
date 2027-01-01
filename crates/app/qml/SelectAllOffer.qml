@@ -27,7 +27,7 @@ Rectangle {
     GridLayout {
         id: words
         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-        columns: action.visible && label.implicitWidth + columnSpacing + action.implicitWidth <= width ? 2 : 1
+        columns: spot.visible && label.implicitWidth + columnSpacing + action.implicitWidth <= width ? 2 : 1
         columnSpacing: 8
         rowSpacing: 4
         Label {
@@ -42,24 +42,28 @@ Rectangle {
             font.features: { "tnum": 1 }
             text: root.text
         }
-        TextLink {
-            id: action
-            objectName: "selectAllLink"
+        // Around the link: a disabled control gets no hover of its own.
+        Item {
+            id: spot
             visible: root.link !== ""
             Layout.alignment: Qt.AlignHCenter
             Layout.maximumWidth: words.width
-            enabled: root.off === "" && !root.busy
-            text: root.link
-            Keys.onReturnPressed: root.clicked()
-            Keys.onEnterPressed: root.clicked()
-            onClicked: root.clicked()
+            implicitWidth: action.implicitWidth
+            implicitHeight: action.implicitHeight
+            TextLink {
+                id: action
+                objectName: "selectAllLink"
+                anchors.fill: parent
+                enabled: root.off === "" && !root.busy
+                text: root.link
+                // Without this, Enter opens the thread of the cursor (the key of the list).
+                Keys.onShortcutOverride: event => event.accepted = [Qt.Key_Return, Qt.Key_Enter].includes(event.key)
+                Keys.onReturnPressed: root.clicked()
+                Keys.onEnterPressed: root.clicked()
+                onClicked: root.clicked()
+            }
+            HoverHandler { id: pointer; enabled: root.off !== "" }
+            Tooltip { visible: pointer.hovered && root.off !== ""; text: root.off }
         }
-    }
-    // A disabled control gets no hover of its own.
-    Item {
-        parent: action
-        anchors.fill: parent
-        HoverHandler { id: pointer; enabled: root.off !== "" }
-        Tooltip { visible: pointer.hovered && root.off !== ""; text: root.off }
     }
 }

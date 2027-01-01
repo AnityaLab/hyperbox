@@ -32,9 +32,15 @@ Item {
     // { count, unit, all, accounts } while a whole folder is selected (rows.rs), else null.
     readonly property var whole: shell.draftsView ? null : shell.selection.whole ?? null
     readonly property bool emails: whole?.unit === "emails"
+    // The server did not list the mail of one of the accounts.
+    property bool parted: false
+    // Nothing is missing: no thread is unchecked, and each account is there.
+    readonly property bool all: whole?.all === true && !parted
     readonly property bool unified: shell.scope < 0 && shell.mailbox === "inbox" && shell.folder === ""
     readonly property var row: shell.scope < 0 ? null : shell.rowOnScreen
     readonly property string name: unified ? qsTr("Unified Inbox") : row ? toasts.nameOf(shell.scope, row) : ""
+    // The list has no account in its title, so the line names it: "Inbox · Work".
+    readonly property string lineName: row?.key && !shell.singleAccount ? name + " · " + (accountOf(shell.scope)?.name ?? "") : name
     readonly property string connectText: qsTr("Connect to the internet to select all mail.")
 
     function accountOf(id) { return sidebarState.nav.accounts.find(a => a.id === id) ?? null }
@@ -45,13 +51,14 @@ Item {
 
     // ---- The offer, for the line over the list.
     readonly property int loaded: list.listView.count
-    readonly property bool allLoaded: shell.selecting && threads.checkedCount > 1 && threads.checkedCount === loaded
+    readonly property int checked: shell.checks.checkedCount
+    readonly property bool allLoaded: shell.selecting && whole === null && checked > 1 && checked === loaded
     readonly property bool ended: shell.listEnd.state === "end"
     // A list with a filter, a search, Drafts, Starred and the Outbox are not one folder of the server.
-    readonly property bool offered: !whole && allLoaded && !shell.draftsView && !shell.outboxView && !threads.searching
+    readonly property bool offered: allLoaded && !shell.draftsView && !shell.outboxView && !threads.searching
         && !shell.listFiltered && (unified || !!row?.reads) && (threads.threadCount > loaded || !ended)
     // The server counts no threads: only a list that has all of its mail knows the number.
-    readonly property int known: ended ? threads.threadCount : -1
+    readonly property int known: shell.listEnd.complete ? threads.threadCount : -1
     readonly property string off: offered && allOffline(reading.foldersOf(shell.scope, row).map(f => f[0])) ? connectText : ""
     property bool signed: false
     readonly property bool listing: threads.listingWhole
@@ -61,6 +68,29 @@ Item {
         else listSign.stop()
     }
     Timer { id: listSign; interval: root.signAfter; onTriggered: root.signed = true }
+
+    // The line, and its link.
+    readonly property bool lineShown: allLoaded || whole !== null && shell.selecting
+    readonly property string line: {
+        const n = changes.number(whole?.count ?? checked)
+        if (!whole) return (shell.draftsView ? qsTr("All %1 drafts in view are selected.") : qsTr("All %1 threads in view are selected.")).arg(n)
+        if (whole.count === 1) return (emails ? qsTr("1 email in %1 is selected.") : qsTr("1 thread in %1 is selected.")).arg(lineName)
+        return both(all ? (emails ? qsTr("All %1 emails in %2 are selected.") : qsTr("All %1 threads in %2 are selected."))
+            : emails ? qsTr("%1 emails in %2 are selected.") : qsTr("%1 threads in %2 are selected."), n, lineName)
+    }
+    readonly property string link: whole ? qsTr("Clear selection") : !offered ? ""
+        : signed ? qsTr("Selecting all in %1…").arg(lineName)
+        : known > 0 ? both(qsTr("Select all %1 in %2"), changes.number(known), lineName) : qsTr("Select all in %1").arg(lineName)
+    // The link goes or changes: the list has the keys of the selection.
+    function follow() {
+        whole ? threads.clearChecked() : selectAll()
+        list.listView.forceActiveFocus()
+    }
+    // What the reader says while threads are checked (SelectionSummary).
+    readonly property string detail: !whole ? ""
+        : (all ? (emails ? qsTr("Every email in %1") : qsTr("Every thread in %1")) : emails ? qsTr("Emails in %1") : qsTr("Threads in %1"))
+            .arg(unified ? qsTr("the Unified Inbox") : lineName)
+    readonly property string more: offered && known > loaded ? qsTr("The server has %1 more.").arg(changes.number(known - loaded)) : ""
 
     function selectAll() {
         if (!offered || off !== "" || listing) return
@@ -72,6 +102,9 @@ Item {
         if (answer !== asked?.ask) return
         const failed = folders.filter(f => f.emails < 0), job = asked
         asked = null
+        parted = failed.length > 0
+        // A menu of the loaded threads must not act on them now that the whole folder is selected.
+        if (folders.some(f => f.emails > 0)) shell.readerActions.dismiss()
         if (!failed.length) {
             if (folders.every(f => f.emails === 0)) shell.compose.showToast({ message: qsTr("%1 is empty").arg(job.name), icon: "info" })
             return
@@ -97,8 +130,6 @@ Item {
 
     // ---- The actions. Why they cannot run now, "" when they can.
     readonly property string blocked: whole && allOffline(whole.accounts) ? qsTr("Connect to the internet to change all of this mail.") : ""
-    // Delete takes mail of Trash and Spam for good.
-    readonly property bool forever: whole !== null && !!row?.empties
     // { ask, kind, name, place, folder, target } of each action that the server has not answered.
     property var starting: []
     // The changes that come from a selection: FolderReading and FolderEmptying say nothing about them,
@@ -106,14 +137,16 @@ Item {
     property var mine: []
     function claims(change) { return mine.some(m => m.account === change.account && m.folder === change.folder && m.kind === change.kind) }
 
-    // `kind` as in ThreadListModel.changeWhole. `to`: { folder, name, label } of a move. `label`: the
-    // mail keeps the folder on screen.
+    // `kind` as in ThreadListModel.changeWhole. `to`: { folder, name, stays, picked } of a move.
+    // `stays`: the mail keeps the folder on screen (a label), or can keep it. `picked`: the person
+    // chose the folder in the picker.
     function run(kind, to = null) {
         if (!whole || blocked !== "") return
-        const leaves = ["archive", "trash", "delete"].includes(kind) || (kind === "move" && !to.label)
+        const leaves = ["archive", "trash", "delete"].includes(kind) || (kind === "move" && !to.stays)
         const job = { ask: ++ask, kind, to, leaves, name, place: shell.place, from: Date.now(),
                       account: whole.accounts.length === 1 ? whole.accounts[0] : -1 }
-        mine = mine.concat(reading.foldersOf(shell.scope, row).map(([account, folder]) => ({ account, folder, kind })))
+        const folders = reading.foldersOf(shell.scope, row).filter(([account]) => whole.accounts.includes(account))
+        mine = mine.concat(folders.map(([account, folder]) => ({ account, folder, kind })))
         starting = starting.concat(job)
         if (!sign.running) sign.restart()
         if (leaves) {
@@ -155,7 +188,7 @@ Item {
         mine = mine.filter(m => m.kind !== job.kind || !still.some(f => f.account === m.account && f.folder === m.folder))
         if (failed.length === folders.length) return refused(job, failed)
         if (job.to && n > 0) {
-            shell.recentFolders.use(job.account, job.to.folder)
+            if (job.to.picked) shell.recentFolders.use(job.account, job.to.folder)
             job.fresh = shell.folderCreation.takeNew(job.to.folder)
         }
         // The rows stay in a folder that keeps them, but the work with them is done.
@@ -230,7 +263,7 @@ Item {
     onWholeChanged: if (asks && !whole) dialog.close()
     onBlockedChanged: if (asks && whole) blocked === "" ? request() : forget()
     function askForever(path) {
-        if (!forever || blocked !== "") return
+        if (!whole || blocked !== "") return
         via = path
         dialogLoader.active = true
         dialog.open()
