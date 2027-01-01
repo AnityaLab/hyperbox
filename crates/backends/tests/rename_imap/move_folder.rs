@@ -472,6 +472,69 @@ async fn a_parent_without_mail_moves_folder_after_folder() {
     assert_eq!(downloads(&app.imap.lock(), from), [] as [&str; 0]);
 }
 
+/// The list of the store stands in for the one of the server while half of a move is done. It has
+/// each waiting move in its new place already, and that is no answer of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_that_waits_beside_half_a_move_still_goes_out() {
+    let tls = localhost();
+    let imap = server(&tls, 1).await;
+    {
+        let mut s = imap.lock();
+        s.fixed_parents = true;
+        let parent = s.mailbox("Clients");
+        parent.attributes = vec!["\\Noselect".into()];
+        parent.messages.clear();
+    }
+    let account = account(&imap, &tls);
+    let app = App::synced(imap, account).await;
+    let root = app.folders().await;
+    let root = root.iter().find(|f| !f.holds_mail).unwrap().id;
+    let other = app.folder("Clients2").await.id;
+    app.imap
+        .lock()
+        .fail_after("RENAME", 1, "NO [UNAVAILABLE] later");
+    let moved = app.engine.move_folder(app.id, root, Some(other)).await;
+    moved.unwrap();
+    app.quiet().await;
+    {
+        let mut s = app.imap.lock();
+        for _ in 0..40 {
+            s.fail_next("RENAME", "NO [UNAVAILABLE] later");
+        }
+    }
+    app.put("Old", Some("Clients2")).await;
+    app.quiet().await;
+    app.sync().await;
+    assert_eq!(app.moves(), 2);
+    app.imap.lock().failures.clear();
+    let sql = "UPDATE folder_moves SET next_at = 0";
+    app.queue().execute(sql, []).unwrap();
+    app.settled().await;
+    let server = app.paths();
+    for path in ["Clients2/Old", "Clients2/Clients/Acme"] {
+        assert!(server.iter().any(|p| p == path), "{server:?}");
+    }
+}
+
+/// The server moved the folder and the line went away at its subscriptions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_at_the_subscriptions_leaves_no_old_path() {
+    let app = App::new(1).await;
+    {
+        let mut s = app.imap.lock();
+        s.subscribed = s.mailboxes.iter().map(|m| m.path.clone()).collect();
+        s.fail_next("SUBSCRIBE", "* BYE away");
+    }
+    app.put("Clients", Some("Clients2")).await;
+    app.settled().await;
+    let mut subscribed = app.imap.lock().subscribed.clone();
+    let mut server = app.paths();
+    subscribed.sort();
+    server.sort();
+    assert_eq!(subscribed, server);
+    assert_eq!(app.renames(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gmail_label_takes_its_labels_along_and_the_ids_stay() {
     let tls = localhost();
