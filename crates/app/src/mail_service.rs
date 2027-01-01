@@ -157,7 +157,20 @@ pub mod qobject {
             reason: QString,
             undos: QString,
         );
-        /// The server answered for each email of a change: JSON, as in `largeChangesJson`.
+        /// Marks every email of the folders as read, also the ones that are not on this computer.
+        /// `folders`: `[[account, folder], …]` as JSON. They do not wait for each other, and there
+        /// is one answer. `largeChangesJson` shows how far the servers are.
+        #[qinvokable]
+        #[cxx_name = "readFolders"]
+        fn read_folders(self: &MailService, ask: i32, folders: &QString);
+        /// `folders` has each one in the same order: `{ account, folder, emails, kind, reason }`, with
+        /// `emails` -1 when nothing changed and why not. `undo` is the number for `undoAction`, 0
+        /// when all of it was read before.
+        #[qsignal]
+        #[cxx_name = "foldersRead"]
+        fn folders_read(self: Pin<&mut MailService>, ask: i32, folders: QString, undo: i32);
+        /// The server answered for each email of a change: JSON, as in `largeChangesJson`. Not for
+        /// one that the person undid.
         #[qsignal]
         #[cxx_name = "largeChangeEnded"]
         fn large_change_ended(self: Pin<&mut MailService>, change: QString);
@@ -224,8 +237,8 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "unarchiveThread"]
         fn unarchive_thread(self: &MailService, thread: f64);
-        /// Undo of the action with this number (`threadsLeft`, `threadsMoved`, `threadsMarked`), once: every Thread it changed. A
-        /// refusal is one notice, and the other Threads still come back.
+        /// Undo of the action with this number (`threadsLeft`, `threadsMoved`, `threadsMarked`,
+        /// `foldersRead`), once: every Thread it changed. A refusal is one notice, and the other Threads still come back.
         #[qinvokable]
         #[cxx_name = "undoAction"]
         fn undo_action(self: &MailService, number: i32);
@@ -547,8 +560,9 @@ use hyperbox_core::new_folder;
 use hyperbox_sync::{AccountState, Event, FolderChange, OutboxState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 
-use crate::commands::{self, ThreadMark};
+use crate::commands::{self, ThreadMark, Undo};
 use crate::large_changes::{self, LargeChanges};
 use crate::menu_actions;
 use crate::service::{Refused, Service, SyncWindow, service};
@@ -611,9 +625,9 @@ fn notice_delete_refused(
 const GIVEN_BACK: Duration = Duration::from_secs(2);
 
 /// Says which filings in the Account the server refused. The engine says first that a change
-/// failed, and gives the Threads their Folders back after that. When no filing went back, another
-/// change failed with `error`.
-async fn tell_refused(qt: &Qt, account: AccountId, error: &Error) {
+/// failed, and gives the Threads their Folders back after that. `false`: no filing went back, so
+/// another change failed.
+async fn tell_refused(qt: &Qt, account: AccountId) -> bool {
     let s = service();
     let mut events = s.engine.events();
     let end = tokio::time::Instant::now() + GIVEN_BACK;
@@ -644,9 +658,7 @@ async fn tell_refused(qt: &Qt, account: AccountId, error: &Error) {
             break;
         }
     }
-    if !told {
-        let _ = notice_failure(qt, error);
-    }
+    told
 }
 
 impl cxx_qt::Initialize for qobject::MailService {
@@ -663,11 +675,16 @@ impl cxx_qt::Initialize for qobject::MailService {
             let mut large = LargeChanges::default();
             // The Accounts with a `tell_refused` on its way.
             let telling: Arc<Mutex<HashSet<AccountId>>> = Arc::default();
+            let (told, mut heard) = mpsc::unbounded_channel();
             loop {
                 let event = tokio::select! {
                     changed = accounts.changed() => {
                         if changed.is_err() { return; }
                         None
+                    }
+                    Some(account) = heard.recv() => {
+                        large.told(account);
+                        continue;
                     }
                     event = events.recv() => match event {
                         Ok(event) => Some(event),
@@ -692,13 +709,19 @@ impl cxx_qt::Initialize for qobject::MailService {
                 }
                 let sent = match event {
                     Some(Event::ActionFailed { account, error }) => {
+                        let error = large.failed(account, error);
                         if !s.undo_log.files(account) {
-                            notice_failure(&qt, &error)
+                            error.map_or(Ok(()), |e| notice_failure(&qt, &e))
                         } else {
                             if telling.lock().is_ok_and(|mut on| on.insert(account)) {
                                 let (qt, telling) = (qt.clone(), telling.clone());
+                                let told = told.clone();
                                 s.spawn(async move {
-                                    tell_refused(&qt, account, &error).await;
+                                    if tell_refused(&qt, account).await {
+                                        let _ = told.send(account);
+                                    } else if let Some(error) = error {
+                                        let _ = notice_failure(&qt, &error);
+                                    }
                                     let _ = telling.lock().map(|mut on| on.remove(&account));
                                 });
                             }
@@ -715,8 +738,7 @@ impl cxx_qt::Initialize for qobject::MailService {
                         large.set(change);
                         let untold = change.ended.then(|| large.untold(&change)).flatten();
                         let json = large.json();
-                        let ended = change
-                            .ended
+                        let ended = (change.ended && !s.undo_log.undid(change.id))
                             .then(|| large_changes::facts(&change).to_string());
                         let sent = qt.queue(move |mut service| {
                             service.as_mut().set_large_changes(json);
@@ -725,7 +747,10 @@ impl cxx_qt::Initialize for qobject::MailService {
                             }
                         });
                         match untold {
-                            Some(error) => notice_delete_refused(&qt, &error),
+                            Some(error) if change.change == FolderChange::DeleteForever => {
+                                notice_delete_refused(&qt, &error)
+                            }
+                            Some(error) => notice_failure(&qt, &error),
                             None => sent,
                         }
                     }
@@ -1086,6 +1111,35 @@ impl qobject::MailService {
         });
     }
 
+    fn read_folders(&self, ask: i32, folders: &QString) {
+        let folders: Vec<(AccountId, FolderId)> =
+            serde_json::from_str(&folders.to_string()).unwrap_or_default();
+        let qt = self.qt_thread();
+        service().spawn_change(async move {
+            let s = service();
+            let done = commands::read_folders(&s.engine, folders.clone()).await;
+            let steps = done.iter().flatten().filter_map(|changed| changed.undo);
+            let steps = steps.map(Undo::from).collect();
+            let undo = s.undo_log.keep(&s.engine, steps, None).await;
+            let answers = folders.iter().zip(done).map(|((account, folder), done)| {
+                let (emails, kind, reason) = match done {
+                    Ok(done) => (done.emails as i64, "", String::new()),
+                    Err(e) => {
+                        log::info!("a folder was not marked as read: {e}");
+                        let (kind, reason) = large_changes::why_not(e);
+                        (-1, kind, reason)
+                    }
+                };
+                json!({
+                    "account": account, "folder": folder, "emails": emails, "kind": kind,
+                    "reason": reason,
+                })
+            });
+            let answers = QString::from(&Value::Array(answers.collect()).to_string());
+            let _ = qt.queue(move |service| service.folders_read(ask, answers, undo));
+        });
+    }
+
     fn mark_threads(&self, threads: &QString, mark: &QString) {
         let (threads, name) = (threads.to_string(), mark.to_string());
         let qt = self.qt_thread();
@@ -1097,7 +1151,7 @@ impl qobject::MailService {
             let marked = commands::mark_threads(&s.engine, threads, mark).await?;
             // One Thread changes without a word, as with its own button.
             if marked.changed > 1 {
-                let undo = s.undo_log.keep(marked.undo, None);
+                let undo = s.undo_log.keep(&s.engine, marked.undo, None).await;
                 let changed = i32::try_from(marked.changed).unwrap_or(i32::MAX);
                 let _ = qt.queue(move |service| {
                     service.threads_marked(QString::from(name.as_str()), changed, undo);
