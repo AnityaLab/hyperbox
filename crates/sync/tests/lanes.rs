@@ -224,10 +224,8 @@ async fn a_rename_ends_while_a_change_waits_for_its_server() {
             message: "try again".into(),
             retry_after: None,
         };
-        let mut script = t.fake.script();
-        script.apply_delay = None;
-        script.rename_answers = [Ok(false), Err(broken), Ok(true)].into();
-        drop(script);
+        t.fake.script().apply_delay = None;
+        t.fake.script().rename_answers = [Ok(false), Err(broken), Ok(true)].into();
 
         let travel = t.folder_id("Travel").await;
         t.engine
