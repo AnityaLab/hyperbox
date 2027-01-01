@@ -323,7 +323,23 @@ Item {
             } },
             { what: "Enter closes it", until: () => closed() && row("Clients") === null, then: () => {
                 check(!shell.toast.visible, "no toast")
-            } }
+                hold()
+                rightClick("Voyages")
+            } },
+
+            // The server says it first: the list still has the folder.
+            { what: "the menu of Voyages", until: () => item("Rename") !== null, then: () => click(item("Rename")) },
+            { what: "the field of Voyages", until: () => ready(), then: () => {
+                type("Tours")
+                key(Qt.Key_Return)
+                renaming.answer(sent[0].ask, -1, "gone", "")
+            } },
+            { what: "the server does not have it", until: () => note() !== "", then: () => {
+                is(note(), "This folder was deleted on another device. The new name is not saved.", "the note")
+                is(field().text, "Tours", "the typed name stays")
+                key(Qt.Key_Return)
+            } },
+            { what: "Enter does not ask again", until: () => closed(), then: () => is(sent.length, 1, "one request") }
         ]
     }
 }
