@@ -31,6 +31,7 @@ use rusqlite::params;
 use super::{After, FolderMove, Kind, current};
 use crate::account::Worker;
 use crate::db::State;
+use crate::folder_list::Scope;
 use crate::jobs::{Job, MAX_ATTEMPTS};
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
@@ -322,7 +323,10 @@ impl Worker {
                 self.signals.wake.notify_one();
                 continue;
             };
-            let (changed, _) = match self.change_folder(id, false, FolderChange::Empty).await {
+            let (changed, _) = match self
+                .change_folder(id, Scope::All, FolderChange::Empty)
+                .await
+            {
                 // Another device deleted it since: the next round looks again.
                 Err(Error::NotFound(_)) => continue,
                 changed => changed?,
