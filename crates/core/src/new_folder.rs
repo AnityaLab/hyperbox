@@ -19,6 +19,11 @@ pub enum Change<'a> {
     Name(&'a str),
     /// The Folder around it. `None`: the top level.
     Parent(Option<&'a str>),
+    /// Both in one request: into Trash under a free name, and back.
+    Into {
+        parent: Option<&'a str>,
+        name: &'a str,
+    },
 }
 
 /// Looks for the Folder, makes it, and looks again when the answer does not say that it is there.
@@ -132,12 +137,23 @@ pub fn movable<'a>(
     id: &str,
     parent: Option<&str>,
 ) -> Result<&'a RemoteFolder> {
+    movable_as(folders, id, parent, None)
+}
+
+/// [`movable`], for a Folder that gets the name `name` there.
+pub fn movable_as<'a>(
+    folders: &'a [RemoteFolder],
+    id: &str,
+    parent: Option<&str>,
+    name: Option<&str>,
+) -> Result<&'a RemoteFolder> {
     let Some(target) = folders.iter().find(|f| f.remote_id == id) else {
         return Err(Error::NotFound(
             "The server does not have this folder.".into(),
         ));
     };
-    if target.parent.as_deref() == parent {
+    let name = name.unwrap_or(&target.name);
+    if target.parent.as_deref() == parent && target.name == name {
         return Ok(target);
     }
     if target.role.is_some() || !target.rights.rename {
@@ -161,11 +177,7 @@ pub fn movable<'a>(
         }
     }
     let near = |f: &&RemoteFolder| f.parent.as_deref() == parent && f.remote_id != id;
-    if folders
-        .iter()
-        .filter(near)
-        .any(|f| same(&f.name, &target.name))
-    {
+    if folders.iter().filter(near).any(|f| same(&f.name, name)) {
         return Err(Error::Rejected(EXISTS.into()));
     }
     Ok(target)
