@@ -2446,6 +2446,7 @@ dependencies = [
  "hyperbox-conformance",
  "hyperbox-core",
  "hyperbox-ical",
+ "hyperbox-mime",
  "hyperbox-net",
  "jiff 0.2.43",
  "reqwest",
@@ -2568,6 +2569,7 @@ version = "0.0.0-dev"
 dependencies = [
  "age",
  "hyperbox-core",
+ "hyperbox-mime",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2667,6 +2669,7 @@ dependencies = [
  "hyperbox-auth",
  "hyperbox-core",
  "hyperbox-ical",
+ "hyperbox-mime",
  "jiff 0.2.43",
  "log",
  "rusqlite",
