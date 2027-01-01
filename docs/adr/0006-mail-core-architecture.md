@@ -440,7 +440,7 @@ What each source does:
 - **JMAP: `Mailbox/set update`**, and **Microsoft Graph: `PATCH mailFolders/{id}`**. One request. The id stays, and the folders inside stay where they are.
 - **Gmail API: `PATCH labels/{id}`, one for each label.** Gmail has no folders: "Work/2026" is only a name with "/", so each label inside needs its new path too. All new paths are checked first (225 characters, labels that exist). Then the labels inside change, and **the label itself changes last**. Until the end, the list of Gmail still has the old name and the labels that are left, so a second call finds the rest without a record of its own, and a label that another device made inside meanwhile changes too. With the other order, a stop would leave labels that nothing links to the new name. Each label keeps its id, so there are never two of them. A refusal in the middle puts the labels back.
 - While this runs, `folders()` of Gmail gives the final names, so nobody sees half of a tree.
-- **IMAP** does not have it yet.
+- **IMAP**: contract v33.
 
 The call waits for the server and never goes in the action queue. But a rename that began must end, also after a kill. So `Engine::rename_folder` writes one row in the table `folder_renames` (`crates/sync/src/renames.rs`, queue version 24) before the call, and removes it after the end or an error. Each sync tries to finish the row of its account before it asks for the folders. `NotFound`, `Rejected` and `Invalid` end the row. After a `Server` error, or an answer with the old name, the row stays and the sync goes on, so new mail comes. The next round tries again, but not before the `retry_after` of the server. While the row stands, the folder and the folders inside keep the names and places of the store, so the store never gets half of a rename. A rename of another device in that tree shows only after the end. `Offline`, `Auth` and the other errors stop the sync as always. A list that the server wrote before the rename can come after it: for two minutes the old name in a list becomes the new one. One limit stays: when another device makes a label with one of the new paths while the app is closed in the middle, that label inside keeps its old path. No mail is lost.
 
@@ -454,7 +454,8 @@ All sources use `hyperbox_core::new_folder::move_once`. It reads the list first.
 What each source does:
 - **Microsoft Graph: `POST mailFolders/{id}/move`.** The top level is `msgfolderroot`. The id comes from the answer.
 - **JMAP: `Mailbox/set update`** with the new `parentId`.
-- **Gmail API, IMAP and Proton Bridge** do not have it yet.
+- **Gmail API: `labels.patch`** with the new path, one request for the label and one for each label inside. It is the code of the rename (`crates/gmail/src/rename.rs`): the labels inside go first and the label itself last. All paths are checked before the first request. A label without the one above it ("Work/2026" without "Work") takes its complete name along.
+- **IMAP and Proton Bridge** do not have it yet.
 
 **The id stays.** RFC 8621 says it for JMAP. Microsoft says that the ids of containers such as `mailFolder` are constant ([immutable ids](https://learn.microsoft.com/en-us/graph/outlook-immutable-id): "Container types (mailFolder, calendar, etc.) don't support immutable ID, but their regular IDs were already constant"). So the contract has no way to give a stored folder a new id. When a server does it all the same, the move is done, the waiting changes of the queue get the new id, the log has one line without the id or the name, and the next sync reads the folder again as a new one. Its mail downloads again, and nothing is lost.
 
@@ -465,6 +466,12 @@ A move shows at once and works offline. `Engine::move_folder` checks the place o
 - `Server` makes the row wait, as long as `wait_after` and the `retry_after` of the server say, and the sync goes on, so new mail comes. After 10 tries it is a refusal. `Offline`, `Auth`, `Blocked` and `Storage` keep the row and stop the round as always. `NotFound` ends the row, because the folder is gone. Each other error is a refusal: the folder goes back to its old place, and the app gets one `Event::FolderMoveRefused`.
 - **A rename waits for the moves.** The server compares a name with the folders beside it, so the folder must have its new place there first. `Engine::rename_folder` sends the waiting moves. When one of them must still wait, the rename gives that error and changes nothing.
 - The changes of emails and of `hidden` name the folder by its id, so their order with a move does not matter.
+
+**A move of labels can stop in the middle**, so some labels have the new path and some the old one (`crates/sync/src/folder_moves/labels.rs`). The Gmail source then answers with the label at its old place, as for a rename, and an error says that nothing began.
+- A move that began is never given up for a server that fails. Until it ends, no other move, rename or delete of a label goes out, and each list shows all its labels together in the new place.
+- When the person wants another place in the middle, the first move ends first, and the other place is a second move. The kind `Detour` in `folder_moves` keeps both places over a restart.
+- A clear refusal in the middle puts the labels back that had moved. The source remembers them only until the app closes: after that, a refusal leaves them in the new place.
+- A delete of a label waits for the moves that take a label into it or out of it. When such a move is refused, the delete is refused too, because the person deleted the label without the one that is in it now.
 
 ## Contract v32 (2027-01-01, owner-approved)
 The person can delete a folder, with the folders inside.
@@ -492,6 +499,29 @@ What each source does:
 - The deletes go out in their order, and after each change of an email that names one of the labels.
 
 **What is Trash.** Only the folder with the role `trash` counts as Trash. A folder inside it has no role. So its mail is not in the Unified Inbox, "All mail" lists it, the local search finds it, and its unread number stays at its own row. A delete does not change this rule: mail in a deleted folder is as easy to find as before.
+
+## Contract v33 (2027-01-01, owner-approved)
+The person can rename a folder of an IMAP account, and a folder or a label of Proton. No mail downloads again.
+
+Over IMAP the id of a folder is its path, and the id of an email has the path in it. So a rename changes the id of the folder, of the folders inside and of all their mail.
+- **`MailSource::rename_folder`** has the same signature. Only its text changes: the answer can have a new `remote_id`.
+- **`Store::rename_ids(account, folders, messages, cursor)`** gives folders and emails new ids and saves the cursor that goes with them, in one transaction. Each row stays the same row, so the open folder, the threads and the bodies stay. An old id that is not in the store does nothing.
+- **When another row has the new id already, the two rows exchange their ids.** This happens when the store still has a folder that is gone on the server. Its row gets the old path, which the server does not have any more, so the next list removes it. A second call with the same pairs takes the exchange back, so **the call is not safe to do again**. A caller that does not know the end of an earlier call looks at the ids in the store first.
+
+What IMAP does (`crates/imap/src/rename.rs`): one `RENAME`, which takes the folders inside along. Then it moves the subscriptions, so a hidden folder stays hidden. When the server refuses to rename a parent without mail, the folders inside change one after another. After an answer that is not clear, the list of the server decides. An answer with the old name means that the work was cut off, as for Gmail.
+
+The store and the queue are two files, so the engine saves in steps (`crates/sync/src/paths.rs` and `path_renames.rs`, queue version 27):
+1. The row in `folder_renames` stands from before the request.
+2. After the answer, the engine asks the source which folders have their new path. The source also gives the new ids of the emails and the new cursor, without a request (`FolderPaths`, outside the contract, as `GmailIds`).
+3. The queue file gets all its new ids, and the plan for the store beside the row, in one transaction.
+4. The store does the plan, before any other use of it, also at the next start. The engine first looks if the folders have their new ids already, so an exchange never happens two times.
+5. The row goes.
+
+IMAP has one lane (docs/adr/0033). The rename holds the lock of the reads from the request to the save, so no page, no change and no list comes between. After a stop or a lost answer, the first one that wants this lock looks at the server before it does anything else. When the server fails there but its list works, the store gets the paths of that list and the sync goes on, so new mail comes.
+
+Limits:
+- A rename on another device downloads the folder again, as before.
+- When the server gives the renamed mailbox a new UIDVALIDITY, its mail downloads again. No email shows two times.
 
 ## Contract v34 (2027-01-01, owner-approved)
 The person can delete a folder that is in Trash forever, with everything in it.

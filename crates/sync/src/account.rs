@@ -33,6 +33,7 @@ use crate::hidden_changes::DoneHides;
 use crate::jobs::{self, Job, Queued, Taken};
 use crate::new_folders::NewFolders;
 use crate::pace::Pace;
+use crate::paths::{FolderPaths, Pair};
 use crate::progress::Told;
 use crate::renames::Renames;
 use crate::{AccountState, Event, Service, SyncPhase};
@@ -132,6 +133,17 @@ impl Signals {
         }
     }
 
+    /// The Folders got new ids: the open one stays open.
+    pub(crate) fn rename_folders(&self, folders: &[Pair]) {
+        for open in [&self.selected, &self.ready_folder] {
+            open.send_if_modified(|open| {
+                let Some((id, _)) = open else { return false };
+                let new = folders.iter().find(|(old, _)| old == id);
+                new.inspect(|(_, new)| id.clone_from(new)).is_some()
+            });
+        }
+    }
+
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::SeqCst);
         self.kick.notify_one();
@@ -225,6 +237,10 @@ pub struct Worker {
     pub(crate) new_folders: NewFolders,
     pub(crate) done_hides: DoneHides,
     pub(crate) renames: Renames,
+    /// For a source whose Folder ids are paths (`path_renames.rs`).
+    pub(crate) paths: Option<Arc<dyn FolderPaths>>,
+    /// The server can have other paths than the store: nothing goes to it before a look.
+    pub(crate) paths_unsure: AtomicBool,
     /// Held while a rename of a Folder runs.
     pub(crate) rename_turn: tokio::sync::Mutex<()>,
     pub(crate) done_moves: DoneMoves,
@@ -560,6 +576,7 @@ impl Worker {
             return Ok(false);
         }
         let _guard = self.signals.reads.lock().await;
+        self.sure_of_paths().await?;
         let more = self.slice_of_jobs(batch).await?;
         if more && batch.draft_failed {
             return Ok(more);
