@@ -287,10 +287,8 @@ impl World {
     /// Until the server has so many emails outside the Inbox: its answer is still on the way.
     async fn until_moved(&self, wanted: std::ops::Range<usize>) {
         for _ in 0..6000 {
-            let script = self.fake.script();
-            let inbox = |m: &&Remote| !m.folders.iter().any(|f| f == "INBOX");
-            let moved = script.server.values().filter(inbox).count();
-            drop(script);
+            let moved = |m: &&Remote| !m.folders.iter().any(|f| f == "INBOX");
+            let moved = self.fake.script().server.values().filter(moved).count();
             if wanted.contains(&moved) {
                 return;
             }
