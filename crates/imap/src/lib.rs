@@ -524,7 +524,7 @@ impl ImapSource {
         Self::settle(&mut slot, c, result)
     }
 
-    /// The flag changes and the moves go in groups, the permanent deletes one after the other.
+    /// The flag changes, the moves and the permanent deletes each go in groups.
     async fn apply_actions(&self, actions: &[Action], lane: Lane) -> Vec<Result<Applied>> {
         let mut results = vec![None; actions.len()];
         let (mut marks, mut moves, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
@@ -534,7 +534,7 @@ impl ImapSource {
                     marks.push((at, (remote_id.as_str(), *changes)));
                 }
                 Action::Move { .. } | Action::Trash { .. } => moves.push((at, action)),
-                Action::Delete { .. } => deletes.push((at, action)),
+                Action::Delete { remote_id } => deletes.push((at, remote_id.as_str())),
             }
         }
         let mut stop = None;
@@ -559,9 +559,10 @@ impl ImapSource {
                 stopped = done(places, self.move_messages(&moves, lane).await);
             }
         }
-        for (at, action) in deletes {
+        for part in deletes.chunks(MESSAGES_AT_ONCE) {
             if !stopped {
-                stopped = done(vec![at], vec![self.apply_action(action).await]);
+                let (places, ids): (_, Vec<_>) = part.iter().copied().unzip();
+                stopped = done(places, self.delete_messages(&ids, lane).await);
             }
         }
         results
@@ -591,6 +592,17 @@ impl ImapSource {
         };
         let mut copies = self.copy_marks.lock().await;
         let results = moves::move_all(&mut c, &mut copies, actions).await;
+        Self::settle_all(&mut slot, c, &results);
+        results
+    }
+
+    async fn delete_messages(&self, ids: &[&str], lane: Lane) -> Vec<Result<Applied>> {
+        let mut slot = self.connection.lock().await;
+        let mut c = match self.connection_in(&mut slot, lane).await {
+            Ok(connection) => connection,
+            Err(e) => return vec![Err(e); ids.len()],
+        };
+        let results = delete::delete_all(&mut c, ids).await;
         Self::settle_all(&mut slot, c, &results);
         results
     }

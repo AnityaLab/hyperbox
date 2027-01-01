@@ -13,7 +13,7 @@ use hyperbox_core::contract::{Error, Result};
 use imap_proto::{BodyStructure, ContentEncoding};
 
 use crate::cursor::parse_remote_id;
-use crate::delete::delete_forever;
+use crate::delete::delete_all;
 use crate::marks::{self, CopyMarks};
 use crate::moves::move_all;
 use crate::session::{Budget, Mailbox, Session, says_nonexistent};
@@ -38,7 +38,10 @@ pub(crate) async fn apply(
             .await
             .pop()
             .expect("one result for one move"),
-        Action::Delete { remote_id } => delete_forever(session, remote_id).await,
+        Action::Delete { remote_id } => delete_all(session, &[remote_id])
+            .await
+            .pop()
+            .expect("one result for one delete"),
     }
 }
 
