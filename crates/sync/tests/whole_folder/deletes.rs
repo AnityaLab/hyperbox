@@ -68,6 +68,35 @@ async fn five_thousand_deletes_are_a_few_calls() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_server_says_how_many_emails_go() {
+    for kind in KINDS {
+        let world = trash(kind, 5000).await;
+        let folder = world.folder(kind.trash()).await;
+        let count = || world.engine.count_deletable(world.account, folder);
+        assert_eq!(count().await, Ok(5000), "{kind:?}");
+        assert_eq!(left(&world), 5001, "{kind:?}: the count changed something");
+
+        world.fake.script().down = Some(Error::Offline("gone".into()));
+        world.engine.wake(world.account);
+        run_for(30).await;
+        assert!(matches!(count().await, Err(Error::Offline(_))), "{kind:?}");
+        world.fake.script().down = None;
+        world.engine.wake(world.account);
+        world.settle().await;
+
+        world.fake.script().apply_delay = Some(Duration::from_millis(200));
+        world
+            .change(kind.trash(), FolderChange::DeleteForever)
+            .await;
+        // The server still has them, and they are in the change.
+        assert!(left(&world) > 1, "{kind:?}");
+        assert_eq!(count().await, Ok(0), "{kind:?}");
+        world.settle().await;
+        assert_eq!(count().await, Ok(0), "{kind:?}");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Cut {
     Kill,
