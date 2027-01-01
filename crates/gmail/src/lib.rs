@@ -94,10 +94,10 @@ pub struct SendAs {
 /// A Gmail Account as a [`MailSource`].
 pub struct GmailSource {
     api: Api,
+    renames: rename::Renames,
     /// Days a full sync goes back; `None`: all mail.
     window: Option<u32>,
     trash_batch: Mutex<TrashBatch>,
-    renames: rename::Renames,
 }
 
 impl GmailSource {
@@ -107,9 +107,9 @@ impl GmailSource {
     pub fn new(token: Arc<dyn TokenSource>, base_url: &str) -> Result<Self> {
         Ok(Self {
             api: Api::new(token, base_url)?,
+            renames: rename::Renames::default(),
             window: None,
             trash_batch: Mutex::default(),
-            renames: rename::Renames::default(),
         })
     }
 

@@ -54,6 +54,20 @@ pub(crate) fn as_remote(folders: &[Folder]) -> Vec<RemoteFolder> {
     folders.iter().map(row).collect()
 }
 
+/// The name as the server gets it.
+pub(crate) fn clean_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::Invalid("Type a name for the folder.".into()));
+    }
+    if name.contains(char::is_control) {
+        return Err(Error::Rejected(
+            "A name cannot have a control character.".into(),
+        ));
+    }
+    Ok(name)
+}
+
 impl Worker {
     /// Whether the server can make a Folder at the top level. Yes also before its first answer.
     pub(crate) fn creates_folders(&self) -> bool {
@@ -67,15 +81,7 @@ impl Worker {
         name: &str,
     ) -> Result<Folder> {
         let account = self.account;
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(Error::Invalid("Type a name for the folder.".into()));
-        }
-        if name.contains(char::is_control) {
-            return Err(Error::Rejected(
-                "A name cannot have a control character.".into(),
-            ));
-        }
+        let name = clean_name(name)?;
         let above = match parent {
             None => None,
             Some(id) => Some(self.db.call(move |s| remote_id(s, account, id)).await?),

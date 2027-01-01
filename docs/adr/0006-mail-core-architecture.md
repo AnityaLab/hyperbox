@@ -424,7 +424,7 @@ What each source does:
 - While this runs, `folders()` of Gmail gives the final names, so nobody sees half of a tree.
 - **IMAP** does not have it yet.
 
-The call waits for the server and never goes in the action queue. But a rename that began must end, also after a kill. So `Engine::rename_folder` writes one row in the table `folder_renames` (`crates/sync/src/renames.rs`, queue version 24) before the call, and removes it after the end or an error. Each sync finishes the rows of its account before it asks for the folders, and does not ask when it cannot, so the store never gets half of a rename. A list that the server wrote before the rename can come after it: for two minutes the old name in a list becomes the new one. One limit stays: when another device makes a label with one of the new paths while the app is closed in the middle, that label inside keeps its old path. No mail is lost.
+The call waits for the server and never goes in the action queue. But a rename that began must end, also after a kill. So `Engine::rename_folder` writes one row in the table `folder_renames` (`crates/sync/src/renames.rs`, queue version 23) before the call, and removes it after the end or an error. Each sync finishes the rows of its account before it asks for the folders, and does not ask when it cannot, so the store never gets half of a rename. A list that the server wrote before the rename can come after it: for two minutes the old name in a list becomes the new one. One limit stays: when another device makes a label with one of the new paths while the app is closed in the middle, that label inside keeps its old path. No mail is lost.
 
 ## Optimistic edits and recovery (HB-118)
 

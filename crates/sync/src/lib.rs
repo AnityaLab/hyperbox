@@ -67,6 +67,7 @@ pub use previews::OutboxPreview;
 mod queue;
 mod scheduled;
 pub use queue::VERSION as QUEUE_SCHEMA_VERSION;
+mod renames;
 mod replies;
 pub use replies::{Reminder, RepliedFirst, Watch};
 mod search;
@@ -682,6 +683,8 @@ impl Engine {
             refused: Default::default(),
             unopened: Default::default(),
             new_folders: Default::default(),
+            renames: Default::default(),
+            rename_turn: Default::default(),
         });
         let running = Arc::clone(&worker);
         let task = self.inner.runtime.spawn(async move {
@@ -1858,6 +1861,17 @@ impl Engine {
         name: &str,
     ) -> Result<Folder> {
         self.worker(account)?.create_folder(parent, name).await
+    }
+
+    /// Gives a Folder a new name on the server and saves it; its id stays. An error says that it
+    /// has its old name (offline too).
+    pub async fn rename_folder(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+        name: &str,
+    ) -> Result<Folder> {
+        self.worker(account)?.rename_folder(folder, name).await
     }
 
     /// A local change: the lists reload, and the Account's loop sends it.
