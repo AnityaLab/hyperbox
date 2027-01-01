@@ -654,11 +654,15 @@ mod tests {
         bills.hidden = true;
         let mut sent = folder(3, "Sent", Some(FolderRole::Sent));
         sent.hidden = true;
-        let hidden: Vec<_> = choices(&[folder(1, "Travel", None), bills, sent], &account, &HashSet::new())
-            .into_iter()
-            .filter(|c| c.hidden)
-            .map(|c| c.path)
-            .collect();
+        let hidden: Vec<_> = choices(
+            &[folder(1, "Travel", None), bills, sent],
+            &account,
+            &HashSet::new(),
+        )
+        .into_iter()
+        .filter(|c| c.hidden)
+        .map(|c| c.path)
+        .collect();
         assert_eq!(hidden, [["Bills"]]);
     }
 
