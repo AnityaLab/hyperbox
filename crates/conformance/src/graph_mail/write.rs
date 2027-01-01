@@ -12,7 +12,9 @@
 //!   `ErrorAccessDenied`.
 //! - The large send, as Microsoft documents it (checked 2026-11-20):
 //!   `POST /me/mailFolders` (`displayName`, `isHidden`; 409 `ErrorFolderExists` for a name the
-//!   parent has), and the same at `/me/mailFolders/{id}/childFolders`; `POST /me/mailFolders/{id}/messages` with MIME makes a draft there (201,
+//!   parent has), and the same at `/me/mailFolders/{id}/childFolders`;
+//!   `PATCH /me/mailFolders/{id}` with `displayName` (the same 409);
+//!   `POST /me/mailFolders/{id}/messages` with MIME makes a draft there (201,
 //!   413 over [`MAX_SEND_REQUEST`]); `POST /me/messages/{id}/attachments` (a `fileAttachment`,
 //!   413 over the limit); `POST /me/messages/{id}/attachments/createUploadSession` (201, an
 //!   `uploadUrl` on `outlook.office.com`; 400 `ErrorAttachmentSizeShouldNotBeLessThanMinimumSize`
@@ -54,6 +56,7 @@ pub(super) fn answer(state: &mut MailState, request: &Request, segments: &[&str]
         ("POST", ["v1.0", "me", "mailFolders", parent, "childFolders"]) => {
             create_folder(state, Some(parent), &body)
         }
+        ("PATCH", ["v1.0", "me", "mailFolders", id]) => rename_folder(state, id, &body),
         ("POST", ["v1.0", "me", "mailFolders", folder, "messages"]) => {
             create_draft(state, folder, request)
         }
@@ -132,6 +135,22 @@ fn create_folder(state: &mut MailState, parent: Option<&str>, body: &Value) -> R
         Vec::new(),
         json!({ "id": id, "displayName": name, "isHidden": hidden }),
     )
+}
+
+fn rename_folder(state: &mut MailState, id: &str, body: &Value) -> Reply {
+    let Some(name) = body.get("displayName").and_then(Value::as_str) else {
+        return error(400, "ErrorInvalidRequest");
+    };
+    let Some(at) = state.folders.iter().position(|f| f.id == id) else {
+        return error(404, "ErrorItemNotFound");
+    };
+    let parent = &state.folders[at].parent;
+    let near = |f: &FakeFolder| f.parent == *parent && f.name.eq_ignore_ascii_case(name);
+    if state.folders.iter().any(|f| f.id != id && near(f)) {
+        return error(409, "ErrorFolderExists");
+    }
+    state.folders[at].name = name.to_owned();
+    (200, Vec::new(), json!({ "id": id, "displayName": name }))
 }
 
 /// A draft from MIME in `folder`.

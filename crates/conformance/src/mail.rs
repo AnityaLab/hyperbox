@@ -112,6 +112,11 @@ pub struct Script {
     pub create_answers: VecDeque<Result<()>>,
     /// Every `create_folder` that the server got.
     pub creates: Vec<(Option<String>, String)>,
+    /// Answers to `rename_folder`, in order; a rename when none is left. `Ok(false)`: it began and
+    /// was cut off. The `apply` delay counts for it too.
+    pub rename_answers: VecDeque<Result<bool>>,
+    /// Every `rename_folder` that the server got.
+    pub folder_renames: Vec<(String, String)>,
     /// This many `folders` lists do not have the made Folders yet.
     pub late_lists: usize,
     /// The next `apply` acts, then answers `Offline` (the answer was lost).
@@ -642,6 +647,28 @@ impl MailSource for Fake {
             };
             s.folders.push(made.clone());
             Ok(made)
+        })
+    }
+
+    fn rename_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(async move {
+            let delay = self.call("rename_folder")?.apply_delay;
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            let mut s = self.script();
+            s.folder_renames.push((folder.to_owned(), name.to_owned()));
+            let done = s.rename_answers.pop_front().unwrap_or(Ok(true))?;
+            let found = s.folders.iter_mut().find(|f| f.remote_id == folder);
+            let found = found.ok_or_else(|| Error::NotFound("unknown folder".into()))?;
+            if done {
+                found.name = name.to_owned();
+            }
+            Ok(found.clone())
         })
     }
 

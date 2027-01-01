@@ -1,6 +1,6 @@
-//! The part of [`create_folder`](crate::contract::source::MailSource::create_folder) that is the
-//! same for each provider: never a second Folder with the name, also when the answer of the
-//! server is lost.
+//! The part of [`create_folder`](crate::contract::source::MailSource::create_folder) and of
+//! [`rename_folder`](crate::contract::source::MailSource::rename_folder) that is the same for each
+//! provider: never a second Folder with the name, also when the answer of the server is lost.
 
 use crate::contract::source::RemoteFolder;
 use crate::contract::{Error, Result};
@@ -52,6 +52,67 @@ where
     found.ok_or(refusal)
 }
 
+/// The Folder `id` of `folders`, when it can have the name `name` in its place.
+pub fn renamable<'a>(
+    folders: &'a [RemoteFolder],
+    id: &str,
+    name: &str,
+) -> Result<&'a RemoteFolder> {
+    let Some(target) = folders.iter().find(|f| f.remote_id == id) else {
+        return Err(Error::NotFound(
+            "The server does not have this folder.".into(),
+        ));
+    };
+    if target.role.is_some() || !target.rights.rename {
+        return Err(Error::Rejected("This folder keeps its name.".into()));
+    }
+    let near = |f: &&RemoteFolder| f.parent == target.parent && f.remote_id != id;
+    if folders.iter().filter(near).any(|f| same(&f.name, name)) {
+        return Err(Error::Rejected(EXISTS.into()));
+    }
+    Ok(target)
+}
+
+/// People do not see two names that differ only in the case as two.
+pub fn same(one: &str, two: &str) -> bool {
+    one.to_lowercase() == two.to_lowercase()
+}
+
+/// [`rename_folder`](crate::contract::source::MailSource::rename_folder) for a provider that does
+/// it in one request: checks the list, sends, and looks again when the answer is an error.
+pub async fn rename_once<L, Listed, Sent>(
+    id: &str,
+    name: &str,
+    list: L,
+    send: impl FnOnce() -> Sent,
+) -> Result<RemoteFolder>
+where
+    L: Fn() -> Listed,
+    Listed: Future<Output = Result<Vec<RemoteFolder>>>,
+    Sent: Future<Output = Result<()>>,
+{
+    let folders = list().await?;
+    let target = renamable(&folders, id, name)?;
+    let renamed = RemoteFolder {
+        name: name.to_owned(),
+        ..target.clone()
+    };
+    if target.name == name {
+        return Ok(renamed);
+    }
+    let refusal = match send().await {
+        Ok(()) => return Ok(renamed),
+        Err(e @ Error::Auth(_)) => return Err(e),
+        Err(e) => e,
+    };
+    // The server can have done it and then lost the connection.
+    let done = |f: &RemoteFolder| f.remote_id == id && f.name == name;
+    match list().await {
+        Ok(folders) if folders.iter().any(done) => Ok(renamed),
+        _ => Err(refusal),
+    }
+}
+
 /// A name with the character that the server puts between the levels of a path.
 pub fn separator(sign: &str) -> Error {
     Error::Rejected(format!("This server does not allow “{sign}” in a name."))
@@ -62,7 +123,7 @@ pub fn separator(sign: &str) -> Error {
 pub fn refused_name(refusal: Error) -> Error {
     match refusal {
         Error::Rejected(message) => {
-            log::warn!("new folder: {message}");
+            log::warn!("the name of a folder: {message}");
             Error::Rejected("The server does not allow this name.".into())
         }
         other => other,
@@ -153,5 +214,79 @@ mod tests {
         let (result, count) = create(vec![closed], Some("1"), true, Ok(()));
         assert!(matches!(result, Err(Error::Rejected(_))));
         assert_eq!(count, 0);
+    }
+
+    /// Renames "Acme" (the id `1`) on a server that has also "Beta" and an Inbox. `done` says if
+    /// the server did it, and `answer` is what it said. Also how many requests it got.
+    fn rename(name: &str, done: bool, answer: Result<()>) -> (Result<RemoteFolder>, usize) {
+        let inbox = RemoteFolder::new(
+            "3",
+            "Inbox",
+            Some(crate::contract::model::FolderRole::Inbox),
+        );
+        let server = RefCell::new(vec![
+            RemoteFolder::new("1", "Acme", None),
+            RemoteFolder::new("2", "Beta", None),
+            inbox,
+        ]);
+        let asked = RefCell::new(0);
+        let result = now(rename_once(
+            "1",
+            name,
+            async || Ok(server.borrow().clone()),
+            async || {
+                *asked.borrow_mut() += 1;
+                if done {
+                    server.borrow_mut()[0].name = name.to_owned();
+                }
+                answer
+            },
+        ));
+        (result, asked.into_inner())
+    }
+
+    #[test]
+    fn a_rename_checks_the_list_before_the_request() {
+        for name in ["Beta", "BETA", "inbox"] {
+            let (result, asked) = rename(name, true, Ok(()));
+            assert!(matches!(&result, Err(Error::Rejected(e)) if e == EXISTS));
+            assert_eq!(asked, 0, "{name}");
+        }
+        // The same name needs nothing, and only other capitals are a new name.
+        assert_eq!(rename("Acme", true, Ok(())).1, 0);
+        let (result, asked) = rename("ACME", true, Ok(()));
+        assert_eq!((result.unwrap().name.as_str(), asked), ("ACME", 1));
+    }
+
+    #[test]
+    fn a_lost_answer_to_a_rename_looks_at_the_folder() {
+        let lost = || Err(Error::Offline("cut off".into()));
+        let (result, asked) = rename("Gamma", true, lost());
+        assert_eq!((result.unwrap().name.as_str(), asked), ("Gamma", 1));
+        let (result, asked) = rename("Gamma", false, lost());
+        assert!(matches!(result, Err(Error::Offline(_))));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_folder_that_keeps_its_name_or_is_gone_is_refused() {
+        let inbox = RemoteFolder::new(
+            "3",
+            "Inbox",
+            Some(crate::contract::model::FolderRole::Inbox),
+        );
+        let mut closed = RemoteFolder::new("4", "Closed", None);
+        closed.rights.rename = false;
+        let folders = [inbox, closed];
+        for id in ["3", "4"] {
+            assert!(matches!(
+                renamable(&folders, id, "New"),
+                Err(Error::Rejected(_))
+            ));
+        }
+        assert!(matches!(
+            renamable(&folders, "5", "New"),
+            Err(Error::NotFound(_))
+        ));
     }
 }

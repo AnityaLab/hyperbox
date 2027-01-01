@@ -69,6 +69,9 @@ pub struct Mailbox {
     pub batch_trash: BatchTrash,
     /// By the number of the change, the first one is 0.
     pub trouble: HashMap<usize, Trouble>,
+    /// So many of the next `labels.list` get no answer, after `skip_label_lists` that do.
+    pub cut_label_lists: usize,
+    pub skip_label_lists: usize,
     /// The next `messages.get` gets this status.
     pub fail_next_read: Option<u16>,
     /// The pages of `messages.list`.
@@ -288,12 +291,7 @@ impl Mailbox {
     fn create_label(&mut self, fields: &Value) -> (u16, Value) {
         let fields = fields.as_object().cloned().unwrap_or_default();
         let name = fields["name"].as_str().unwrap_or_default().to_owned();
-        let taken = self.labels.iter().any(|id| {
-            let settings = self.label_settings.get(id);
-            let own = settings.and_then(|s| s.get("name")?.as_str());
-            own.unwrap_or(id).eq_ignore_ascii_case(&name)
-        });
-        if taken {
+        if self.has_label(&name, None) {
             return (409, json!({}));
         }
         let id = format!("Label_made_{}", self.labels.len() + 1);
@@ -302,12 +300,30 @@ impl Mailbox {
         (200, json!({"id": id, "name": name}))
     }
 
+    /// The name of a label: its id, until a request gives it another one.
+    pub fn label_name<'a>(&'a self, id: &'a str) -> &'a str {
+        let settings = self.label_settings.get(id);
+        let own = settings.and_then(|s| s.get("name")?.as_str());
+        own.unwrap_or(id)
+    }
+
+    /// Whether a label other than `but` has this name.
+    fn has_label(&self, name: &str, but: Option<&str>) -> bool {
+        let mut others = self.labels.iter().filter(|id| Some(id.as_str()) != but);
+        others.any(|id| self.label_name(id).eq_ignore_ascii_case(name))
+    }
+
+    /// Changes only this label, also when others have its name in their path (as Gmail).
     fn patch_label(&mut self, id: &str, fields: &Value) -> (u16, Value) {
         if SYSTEM.contains(&id) {
             return invalid("Invalid label");
         }
         if !self.labels.contains(id) {
             return (404, json!({}));
+        }
+        let name = fields.get("name").and_then(Value::as_str);
+        if name.is_some_and(|name| self.has_label(name, Some(id))) {
+            return (409, json!({}));
         }
         let settings = self.label_settings.entry(id.into()).or_default();
         settings.extend(fields.as_object().cloned().unwrap_or_default());
@@ -502,7 +518,14 @@ fn serve(connection: TcpStream, mailbox: &Mutex<Mailbox>) -> std::io::Result<()>
             }
             let mut trouble = None;
             if request.method == "GET" {
-                if request.path.starts_with("messages/") {
+                if request.path == "labels" && mailbox.cut_label_lists > 0 {
+                    if mailbox.skip_label_lists > 0 {
+                        mailbox.skip_label_lists -= 1;
+                    } else {
+                        mailbox.cut_label_lists -= 1;
+                        trouble = Some(Trouble::Cut);
+                    }
+                } else if request.path.starts_with("messages/") {
                     let status = mailbox.fail_next_read.take();
                     trouble = status.map(|status| Trouble::Status(status, None, "backendError"));
                 } else if request.path == "messages" {

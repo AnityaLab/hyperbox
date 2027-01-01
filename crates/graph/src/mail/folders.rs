@@ -341,6 +341,24 @@ impl GraphMail {
         })
     }
 
+    /// The folders inside keep their parent, so one request is all.
+    pub(super) async fn rename(&self, id: &str, name: &str) -> contract::Result<RemoteFolder> {
+        let list = || async { self.list_folders().await.map_err(|e| self.contract(e)) };
+        let send = || async {
+            let url = self.api.url(&["me", "mailFolders", id]);
+            let change = json!({ "displayName": name });
+            let request = Request::write(Method::PATCH, url, Some(change));
+            let answer = self.api.json(&request).await;
+            // The next list reads every folder again: the last one has the old name.
+            self.folders.lock().unwrap().followed = None;
+            match answer {
+                Ok(_) => Ok(()),
+                Err(e) => Err(new_folder::refused_name(self.contract(e))),
+            }
+        };
+        new_folder::rename_once(id, name, list, send).await
+    }
+
     async fn new_place(&self) -> Result<Option<Followed>> {
         {
             let mut memory = self.folders.lock().unwrap();

@@ -23,6 +23,7 @@ mod hidden;
 mod listing;
 mod many;
 mod push;
+mod rename;
 mod submit;
 mod sync;
 

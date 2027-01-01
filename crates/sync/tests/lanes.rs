@@ -207,6 +207,55 @@ async fn a_folder_list_from_before_a_hide_does_not_show_the_folder() {
     }
 }
 
+/// A rename that was cut off ends in the next rounds, one try in each, and does not wait for the
+/// change that is at the server.
+#[tokio::test(start_paused = true)]
+async fn a_rename_ends_while_a_change_waits_for_its_server() {
+    for account in apis() {
+        let (t, _) = started(account).await;
+        let (thread, _) = t.find(1).await;
+        t.fake.script().apply_delay = Some(HOUR);
+        t.engine
+            .move_thread(thread, t.folder_id("Travel").await, None)
+            .await
+            .unwrap();
+        run_for(1).await;
+        let broken = Error::Server {
+            message: "try again".into(),
+            retry_after: None,
+        };
+        let mut script = t.fake.script();
+        script.apply_delay = None;
+        script.rename_answers = [Ok(false), Err(broken), Ok(true)].into();
+        drop(script);
+
+        let travel = t.folder_id("Travel").await;
+        t.engine
+            .rename_folder(t.account, travel, "Trips")
+            .await
+            .unwrap();
+        run_for(1).await;
+        assert_eq!(t.fake.script().folder_renames.len(), 2, "the first round");
+        t.fake.page(vec![inbox(11)], "c2", false);
+        t.engine.wake(t.account);
+        run_for(1).await;
+        assert_eq!(t.fake.script().folder_renames.len(), 3, "the next round");
+        assert!(is_here(&t, "m11: INBOX").await, "new mail");
+        assert!(t.fake.script().applied.is_empty(), "the change still waits");
+
+        run_for(3600).await;
+        assert_eq!(t.fake.script().applied.len(), 1);
+        assert_eq!(t.fake.script().folder_renames.len(), 3);
+        let account = t.account;
+        let folders = t.engine.read(move |s| s.folders(account)).await.unwrap();
+        assert_eq!(
+            folders.iter().find(|f| f.id == travel).unwrap().name,
+            "Trips"
+        );
+        assert!(is_here(&t, "m1: Travel").await, "the move");
+    }
+}
+
 /// A full scan spares the email whose change is at the server. When the server then says that it has
 /// no such email, nobody else would say so again.
 #[tokio::test(start_paused = true)]

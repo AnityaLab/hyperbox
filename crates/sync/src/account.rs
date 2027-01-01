@@ -33,6 +33,7 @@ use crate::jobs::{self, Job, Queued, Taken};
 use crate::new_folders::NewFolders;
 use crate::pace::Pace;
 use crate::progress::Told;
+use crate::renames::Renames;
 use crate::{AccountState, Event, Service, SyncPhase};
 
 /// The longest the loop sleeps without a look at the clock: monotonic time stops while the
@@ -221,6 +222,9 @@ pub struct Worker {
     pub(crate) unopened: Mutex<Vec<FolderId>>,
     pub(crate) new_folders: NewFolders,
     pub(crate) done_hides: DoneHides,
+    pub(crate) renames: Renames,
+    /// Held while a rename of a Folder runs.
+    pub(crate) rename_turn: tokio::sync::Mutex<()>,
 }
 
 impl Worker {
