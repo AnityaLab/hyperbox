@@ -9,6 +9,7 @@
 //! name back.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -105,7 +106,7 @@ pub(crate) fn keep_places(
     s: &State,
     account: AccountId,
     stored: &[Folder],
-    list: &mut [RemoteFolder],
+    list: &mut Vec<RemoteFolder>,
 ) -> Result<()> {
     let Some((root, _)) = s.queue.folder_rename(account)? else {
         return Ok(());
@@ -125,7 +126,18 @@ pub(crate) fn keep_places(
             row.parent = parent;
         }
     }
+    // The other half of a path without mail: what it has is at its old place.
+    let inside: HashSet<String> = list.iter().filter_map(|f| f.parent.clone()).collect();
+    let known = |id: &str| stored.iter().any(|f| f.remote_id == id);
+    list.retain(|f| f.holds_mail || inside.contains(&f.remote_id) || known(&f.remote_id));
     Ok(())
+}
+
+pub(crate) fn unfinished() -> Error {
+    Error::Server {
+        message: "The rename of a folder is not finished.".into(),
+        retry_after: None,
+    }
 }
 
 /// The remote id of the folder around `folder`.
@@ -147,7 +159,12 @@ impl Queue {
             .db()
     }
 
-    fn start_folder_rename(&self, account: AccountId, remote_id: &str, name: &str) -> Result<()> {
+    pub(crate) fn start_folder_rename(
+        &self,
+        account: AccountId,
+        remote_id: &str,
+        name: &str,
+    ) -> Result<()> {
         self.conn
             .execute(
                 "INSERT INTO folder_renames (account, remote_id, name) VALUES (?, ?, ?)",
@@ -157,7 +174,7 @@ impl Queue {
             .map(drop)
     }
 
-    fn end_folder_rename(&self, account: AccountId) -> Result<()> {
+    pub(crate) fn end_folder_rename(&self, account: AccountId) -> Result<()> {
         self.conn
             .execute("DELETE FROM folder_renames WHERE account = ?", [account.0])
             .db()
@@ -170,6 +187,9 @@ impl Worker {
         let account = self.account;
         let name = clean_name(name)?.to_owned();
         let _turn = self.rename_turn.lock().await;
+        if let Some(paths) = &self.paths {
+            return self.rename_path(paths, folder, name).await;
+        }
         // Two halves in one tree would be hard to finish.
         self.finish_rename().await?;
         // The server compares the name with the folders beside it, so it needs the new place.
@@ -235,11 +255,18 @@ impl Worker {
         if self.renames.failed().is_some() {
             return Ok(());
         }
-        match self.finish_rename().await {
+        let finished = self.finish_rename().await;
+        self.rename_can_wait(finished)
+    }
+
+    /// The sync goes on without the end of a rename, but only when the store has the paths of the
+    /// server: a list with other ones would take the mail of the Folder away.
+    pub(crate) fn rename_can_wait(&self, finished: Result<()>) -> Result<()> {
+        match finished {
             Err(Error::Server {
                 message,
                 retry_after,
-            }) => {
+            }) if !self.paths_unsure.load(Ordering::SeqCst) => {
                 let account = self.account.0;
                 log::warn!("account {account}: a rename waits for the next sync: {message}");
                 let wait = Duration::from_secs(retry_after.unwrap_or(0).min(LONGEST_WAIT));
@@ -251,6 +278,9 @@ impl Worker {
     }
 
     async fn finish_rename(&self) -> Result<()> {
+        if let Some(paths) = &self.paths {
+            return self.finish_path_rename(paths).await;
+        }
         let account = self.account;
         let waiting = self.db.call(move |s| s.queue.folder_rename(account)).await;
         let Some((remote_id, name)) = waiting? else {
@@ -258,10 +288,7 @@ impl Worker {
         };
         match self.source.rename_folder(&remote_id, &name).await {
             Ok(folder) if folder.name != name => {
-                return Err(Error::Server {
-                    message: "The rename of a folder is not finished.".into(),
-                    retry_after: None,
-                });
+                return Err(unfinished());
             }
             Ok(_) => {}
             // Another device deleted the folder, or made one with the name.
