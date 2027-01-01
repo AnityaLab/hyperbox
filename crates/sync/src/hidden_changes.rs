@@ -27,6 +27,7 @@ use crate::Event;
 use crate::account::Worker;
 use crate::db::State;
 use crate::jobs::{MAX_ATTEMPTS, wait_after};
+use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue};
 
 /// `click`: the changes of one click. `alone`: no folder of the account was hidden when it went
@@ -224,20 +225,10 @@ fn save_hidden(
     folders: &[Folder],
     hidden: impl Fn(&Folder) -> bool,
 ) -> Result<()> {
-    let parents: HashMap<FolderId, &str> = folders.iter().map(|f| (f.id, &*f.remote_id)).collect();
-    let list: Vec<RemoteFolder> = folders
-        .iter()
-        .map(|f| RemoteFolder {
-            remote_id: f.remote_id.clone(),
-            name: f.name.clone(),
-            role: f.role,
-            parent: f.parent.and_then(|p| parents.get(&p).map(|&p| p.into())),
-            holds_mail: f.holds_mail,
-            hidden: hidden(f),
-            order: f.order,
-            rights: f.rights,
-        })
-        .collect();
+    let mut list = as_remote(folders);
+    for (row, folder) in list.iter_mut().zip(folders) {
+        row.hidden = hidden(folder);
+    }
     s.store.set_folders(account, &list).map(drop)
 }
 

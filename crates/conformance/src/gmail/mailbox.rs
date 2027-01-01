@@ -230,6 +230,7 @@ impl Mailbox {
                 let labels: Vec<Value> = system.chain(own).collect();
                 (1, (200, json!({ "labels": labels })))
             }
+            ("POST", ["labels"]) => (5, self.create_label(&request.body)),
             ("PATCH", ["labels", id]) => (5, self.patch_label(id, &request.body)),
             ("GET", ["history"]) => (2, (200, self.history_page(request))),
             ("GET", ["messages"]) => (5, self.list(request)),
@@ -279,6 +280,24 @@ impl Mailbox {
         };
         self.units += units;
         answer
+    }
+
+    /// A name that is there is refused, and a parent that is not there is not (as Gmail).
+    fn create_label(&mut self, fields: &Value) -> (u16, Value) {
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        let name = fields["name"].as_str().unwrap_or_default().to_owned();
+        let taken = self.labels.iter().any(|id| {
+            let settings = self.label_settings.get(id);
+            let own = settings.and_then(|s| s.get("name")?.as_str());
+            own.unwrap_or(id).eq_ignore_ascii_case(&name)
+        });
+        if taken {
+            return (409, json!({}));
+        }
+        let id = format!("Label_made_{}", self.labels.len() + 1);
+        self.labels.insert(id.clone());
+        self.label_settings.insert(id.clone(), fields);
+        (200, json!({"id": id, "name": name}))
     }
 
     fn patch_label(&mut self, id: &str, fields: &Value) -> (u16, Value) {

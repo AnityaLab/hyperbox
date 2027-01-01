@@ -385,6 +385,7 @@ impl Session {
             draft_mirror: true,
             body_on_demand: true,
             hide_folder: true,
+            create_folder: true,
         }
     }
 
@@ -660,6 +661,24 @@ impl Session {
             self.list().await?;
         }
         Ok(self.gmail_folders.as_deref().unwrap_or_default())
+    }
+
+    /// Makes an empty mailbox (RFC 3501 6.3.3).
+    pub(crate) async fn create(&mut self, path: &str) -> Result<()> {
+        let command = Command::new("CREATE").mailbox(path)?;
+        self.run(command, |_| false).await?;
+        Ok(())
+    }
+
+    /// The delimiter of the server; `None` when it has one level of mailboxes.
+    pub(crate) async fn delimiter(&mut self) -> Result<Option<String>> {
+        let list = Command::new("LIST").string("").string("");
+        let answer = self.run(list, is_listed).await?;
+        let delimiter = answer.into_iter().find_map(|r| match r {
+            Response::MailboxData(MailboxDatum::List(l)) => l.delimiter.map(Cow::into_owned),
+            _ => None,
+        });
+        Ok(delimiter.filter(|d| !d.is_empty()))
     }
 
     /// The namespaces of the server, asked once for each connection. A server that has none, or

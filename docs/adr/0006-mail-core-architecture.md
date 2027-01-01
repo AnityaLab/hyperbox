@@ -409,6 +409,24 @@ What "hidden" is at each source:
 
 A folder without mail (`holds_mail` false) has no value of its own: it shows while something inside it shows.
 
+## Contract v29 (2026-12-31, owner-approved)
+The person can create a folder.
+- **`MailSource::create_folder(parent, name)`** makes one folder inside `parent`, or at the top level, and returns it as the next list gives it. `name` is one level, never a path. The default is `Rejected`.
+- **`MailCapabilities::create_folder`** says that the source can do it at the top level. Inside a folder, the right `add_folder` of that folder says it.
+
+There is never a second folder with the name. All sources use `hyperbox_core::new_folder::create_once`: it reads the list first and refuses a name that is there. When the answer to the request is an error, it reads the list again, because the server can have made the folder before the connection was lost. A folder that is there then is the result.
+
+What each source does:
+- **IMAP: `CREATE`**, with the personal namespace and the delimiter of the server, and modified UTF-7 where the server needs it. A name with the delimiter is refused before the request. `SUBSCRIBE` follows only when the subscriptions of the account count (see contract v28). Else this first subscription would hide all other folders.
+- **Proton Bridge** takes a new folder only inside its mailbox `Folders`. So the top level of this account is `Folders`, and no other mailbox has the right `add_folder`. Bridge makes a label for a mailbox inside `Labels`; Hyperbox does not use that yet.
+- **Gmail API: a label with the full path as its name.** A name with "/" is refused, because Gmail would make a path from it.
+- **JMAP: `Mailbox/set create`.** `isSubscribed` is true only when the subscriptions count, for the same reason as with IMAP.
+- **Microsoft Graph: `mailFolders`, or `childFolders` of the folder around it.**
+
+Graph, JMAP and Gmail give only a status or a code for a refusal. All other parts of the request are always the same, so the reason is the name.
+
+The call waits for the server and never goes in the action queue: a folder that only this device has could not take mail. `Engine::create_folder` saves the folder from the answer, and a sync at the same time does not add it again.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.

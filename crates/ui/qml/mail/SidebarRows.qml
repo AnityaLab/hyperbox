@@ -16,6 +16,8 @@ import Hyperbox.Ui
 //     kept: it is the open folder behind a closed one
 //     count, sum, strong, words: its number, and how the name and a screen reader say it
 //     cut: its guide lines from this level on end here
+//     making: the folder is on its way to the server (`row.making`), and nothing opens it
+// An account without folders of its own has the row "new" in their place, which creates one.
 // Hidden folders are not in the tree: a quiet line after the folders of the account has them, in the
 // order of the list, each with the folders around it before its name. That line is a "row" with the
 // key "hidden", and so are its rows, with the id "x:…". A hidden folder around one that shows also
@@ -104,7 +106,7 @@ QtObject {
         for (let i = 0; i < rows.length; i++) {
             const row = rows[i], old = nodes[i].row
             if (row.id !== old.id || row.key !== old.key || row.parent !== old.parent || row.label !== old.label
-                || row.holdsMail !== old.holdsMail || row.icon !== old.icon || row.folder !== old.folder
+                || row.making !== old.making || row.holdsMail !== old.holdsMail || row.icon !== old.icon || row.folder !== old.folder
                 || (row.hidden === true) !== nodes[i].hidden) return false
         }
         rows.forEach((row, i) => {
@@ -143,9 +145,11 @@ QtObject {
             const own = top.filter(node => node.folder)
             // `listed` is false until the server has sent the folder list once.
             const waits = account.listed === false && !own.length
-            if (own.length || waits || hiddenOf(account).length) lines.push({ id: "label", kind: "label", size: labelSize })
+            const none = !waits && !own.length && account.creates === true
+            if (own.length || waits || none || hiddenOf(account).length) lines.push({ id: "label", kind: "label", size: labelSize })
             if (waits) lines.push({ id: "wait", kind: "wait", size: waitRows * rowSize })
             walkOwn(lines, account, own, edge, "")
+            if (none) mailbox(lines, account.id, "new", qsTr("New folder…"), "folder-plus", { id: "new:" + account.id, mailbox: "", quiet: true })
             hiddenRows(lines, account, edge, "")
             outboxRows(lines, s.scopeAccount)
         } else {
@@ -242,6 +246,7 @@ QtObject {
             pad: base + step * Math.min(level, deepest), base, lead: [], branch: false, open: false, kept: false,
             // It holds only folders: a click opens and closes it.
             bare: node.folder && row.holdsMail === false,
+            making: row.making === true, quiet: row.making === true,
             // The provider did not open it.
             problem: row.problem ?? "",
             count, sum: inside > 0 && s.countUnread, unread: s.countUnread || node.folder,
@@ -254,7 +259,7 @@ QtObject {
         lines.push(Object.assign({
             id: "m:" + key, kind: "row", size: rowSize, account, key, row: null, node: null, mailbox: key, folder: -1,
             icon, name, path: [name], up: "", level: 0, pad: edge, base: edge, lead: [], branch: false, open: false, kept: false,
-            bare: false, problem: "", count: 0, sum: false, unread: sidebar.countUnread && key === "inbox", strong: false, words: ""
+            bare: false, making: false, quiet: false, problem: "", count: 0, sum: false, unread: sidebar.countUnread && key === "inbox", strong: false, words: ""
         }, more))
     }
     // The Outbox while it has mail, Scheduled while mail waits for its time.

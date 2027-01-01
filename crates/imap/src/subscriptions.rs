@@ -34,7 +34,8 @@ impl Subscriptions {
         matches!(folder.role, None | Some(FolderRole::Inbox)) && self.contains(&folder.remote_id)
     }
 
-    fn count(&self, mailboxes: &[RemoteFolder]) -> bool {
+    /// Whether the subscriptions say which Folders show.
+    pub(crate) fn count(&self, mailboxes: &[RemoteFolder]) -> bool {
         mailboxes.iter().any(|f| self.is_mark(f))
     }
 

@@ -245,6 +245,9 @@ impl Backends {
                 if let Some(pins) = &pins {
                     source = source.with_pin(Arc::clone(pins.get(Pinned::Mail)));
                 }
+                if let Some(root) = hyperbox_providers::folder_root(account) {
+                    source = source.with_folder_root(root);
+                }
                 if gmail {
                     source = source.with_gmail_extensions();
                 } else if can_use_gmail_ids(account) {

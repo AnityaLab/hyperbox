@@ -55,6 +55,7 @@ mod leftovers;
 mod local;
 pub use local::{Change, Mark, Marked, Movable, Moved, filed, movable};
 mod moving;
+mod new_folders;
 pub use moving::gmail::{GmailCopy, GmailIds, GmailName, GmailRow};
 pub use moving::{KeyListing, KeyPage, MessageKey, Switched};
 mod outbox_lane;
@@ -88,7 +89,8 @@ use std::time::Duration;
 
 use hyperbox_core::contract::calendar::Rsvp;
 use hyperbox_core::contract::model::{
-    Account, AccountId, Address, Draft, FlagChanges, FolderId, MessageId, ThreadId, Timestamp,
+    Account, AccountId, Address, Draft, FlagChanges, Folder, FolderId, MessageId, ThreadId,
+    Timestamp,
 };
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::SyncCursor;
@@ -685,6 +687,7 @@ impl Engine {
             told: Default::default(),
             refused: Default::default(),
             unopened: Default::default(),
+            new_folders: Default::default(),
         });
         let running = Arc::clone(&worker);
         let task = self.inner.runtime.spawn(async move {
@@ -1852,6 +1855,23 @@ impl Engine {
             self.changed(account);
         }
         Ok(changed)
+    }
+
+    /// Whether [`Engine::create_folder`] can make a Folder at the top level of this Account. In a
+    /// Folder its `rights` decide.
+    pub fn creates_folders(&self, account: AccountId) -> bool {
+        self.worker(account).is_ok_and(|w| w.creates_folders())
+    }
+
+    /// Makes a Folder on the server, at the top level or in `parent`, and saves it. Nothing waits
+    /// in the queue: an error says that there is no new Folder (offline too).
+    pub async fn create_folder(
+        &self,
+        account: AccountId,
+        parent: Option<FolderId>,
+        name: &str,
+    ) -> Result<Folder> {
+        self.worker(account)?.create_folder(parent, name).await
     }
 
     /// A local change: the lists reload, and the Account's loop sends it.

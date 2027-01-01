@@ -27,6 +27,7 @@ use crate::clock::{Backoff, Clock};
 use crate::db::{Db, State};
 use crate::edits::{AfterMove, Resolution};
 use crate::jobs::{self, Job, Queued, Taken};
+use crate::new_folders::NewFolders;
 use crate::pace::Pace;
 use crate::progress::Told;
 use crate::{AccountState, Event, Service, SyncPhase};
@@ -204,6 +205,7 @@ pub struct Worker {
     pub(crate) told: Mutex<Told>,
     /// The Folders that the last sync could not open: only a change of it goes to the log.
     pub(crate) unopened: Mutex<Vec<FolderId>>,
+    pub(crate) new_folders: NewFolders,
 }
 
 impl Worker {
