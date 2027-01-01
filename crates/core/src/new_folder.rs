@@ -56,6 +56,18 @@ pub fn separator(sign: &str) -> Error {
     Error::Rejected(format!("This server does not allow “{sign}” in a name."))
 }
 
+/// A provider whose refusals have only a status or a code: everything in the request but the name
+/// is the same each time, so the name is the reason.
+pub fn refused_name(refusal: Error) -> Error {
+    match refusal {
+        Error::Rejected(message) => {
+            log::warn!("new folder: {message}");
+            Error::Rejected("The server does not allow this name.".into())
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

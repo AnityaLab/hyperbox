@@ -321,7 +321,7 @@ impl GraphMail {
                 // The next list reads every folder again: the changes can come later.
                 self.folders.lock().unwrap().followed = None;
             }
-            made.map_err(|e| self.contract(e))
+            made.map_err(|e| new_folder::refused_name(self.contract(e)))
         };
         new_folder::create_once(parent, list, is_it, make).await
     }

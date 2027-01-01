@@ -12,7 +12,7 @@
 //!   `ErrorAccessDenied`.
 //! - The large send, as Microsoft documents it (checked 2026-11-20):
 //!   `POST /me/mailFolders` (`displayName`, `isHidden`; 409 `ErrorFolderExists` for a name the
-//!   parent has); `POST /me/mailFolders/{id}/messages` with MIME makes a draft there (201,
+//!   parent has), and the same at `/me/mailFolders/{id}/childFolders`; `POST /me/mailFolders/{id}/messages` with MIME makes a draft there (201,
 //!   413 over [`MAX_SEND_REQUEST`]); `POST /me/messages/{id}/attachments` (a `fileAttachment`,
 //!   413 over the limit); `POST /me/messages/{id}/attachments/createUploadSession` (201, an
 //!   `uploadUrl` on `outlook.office.com`; 400 `ErrorAttachmentSizeShouldNotBeLessThanMinimumSize`
@@ -50,7 +50,10 @@ pub(super) fn answer(state: &mut MailState, request: &Request, segments: &[&str]
         ("POST", ["v1.0", "me", "sendMail"]) => send_mail(state, request),
         ("PATCH", ["v1.0", "me", "messages", id]) => patch(state, id, &body),
         ("POST", ["v1.0", "me", "messages", id, "move"]) => move_message(state, id, &body),
-        ("POST", ["v1.0", "me", "mailFolders"]) => create_folder(state, &body),
+        ("POST", ["v1.0", "me", "mailFolders"]) => create_folder(state, None, &body),
+        ("POST", ["v1.0", "me", "mailFolders", parent, "childFolders"]) => {
+            create_folder(state, Some(parent), &body)
+        }
         ("POST", ["v1.0", "me", "mailFolders", folder, "messages"]) => {
             create_draft(state, folder, request)
         }
@@ -104,22 +107,25 @@ pub const MIN_UPLOAD: usize = 3_000_000;
 /// The token in every `uploadUrl` the fake gives.
 const UPLOAD_TOKEN: &str = "fake-upload-token";
 
-fn create_folder(state: &mut MailState, body: &Value) -> Reply {
+fn create_folder(state: &mut MailState, parent: Option<&str>, body: &Value) -> Reply {
     let Some(name) = body.get("displayName").and_then(Value::as_str) else {
         return error(400, "ErrorInvalidRequest");
     };
     let exists = state
         .folders
         .iter()
-        .any(|f| f.parent.is_none() && f.name.eq_ignore_ascii_case(name));
+        .any(|f| f.parent.as_deref() == parent && f.name.eq_ignore_ascii_case(name));
     if exists {
         return error(409, "ErrorFolderExists");
+    }
+    if parent.is_some_and(|id| !state.folders.iter().any(|f| f.id == id)) {
+        return error(404, "ErrorItemNotFound");
     }
     let id = format!("f-made-{}", state.folders.len() + 1);
     let hidden = body.get("isHidden").and_then(Value::as_bool) == Some(true);
     state.folders.push(FakeFolder {
         hidden,
-        ..FakeFolder::new(&id, name, None)
+        ..FakeFolder::new(&id, name, parent)
     });
     (
         201,

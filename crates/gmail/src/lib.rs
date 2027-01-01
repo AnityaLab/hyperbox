@@ -186,7 +186,8 @@ impl GmailSource {
                 "labelListVisibility": "labelShow",
                 "messageListVisibility": "show",
             });
-            let made: wire::Label = self.api.post(&["labels"], &[], &label).await?;
+            let made = self.api.post(&["labels"], &[], &label).await;
+            let made: wire::Label = made.map_err(new_folder::refused_name)?;
             Ok(RemoteFolder {
                 parent: parent.map(str::to_owned),
                 ..RemoteFolder::new(made.id, name, None)

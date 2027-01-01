@@ -98,7 +98,7 @@ pub(crate) async fn create(api: &Api, parent: Option<&str>, name: &str) -> Resul
         let answer = api.set(call, Lane::Now).await?;
         let answer = answer.ok_or_else(error::call_too_large)?;
         if let Some(refusal) = answer["notCreated"].get("new") {
-            return Err(error::from_set(SET, refusal));
+            return Err(new_folder::refused_name(error::from_set(SET, refusal)));
         }
         let made = &answer["created"]["new"];
         let id = made["id"].as_str().filter(|id| is_id(id));
