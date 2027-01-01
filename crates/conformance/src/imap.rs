@@ -154,6 +154,12 @@ pub struct Server {
     pub rights: Vec<(String, String)>,
     /// The paths that the user subscribed to. One can name a mailbox that is gone.
     pub subscribed: Vec<String>,
+    /// RENAME refuses a mailbox with `\Noselect`.
+    pub fixed_parents: bool,
+    /// RENAME gives the mailboxes this UIDVALIDITY.
+    pub renamed_uidvalidity: Option<u32>,
+    /// RENAME takes the subscriptions along.
+    pub renames_subscriptions: bool,
 }
 
 fn quoted(text: &str) -> String {
@@ -176,6 +182,34 @@ impl Server {
             messages: Vec::new(),
             vanished: Vec::new(),
         });
+    }
+
+    /// RENAME: the mailboxes inside go along. Gives the refusal.
+    fn rename(&mut self, from: &str, to: &str) -> Option<String> {
+        let inside = format!("{from}{}", self.delimiter_of(from).trim_matches('"'));
+        let here = |path: &str| path == from || path.starts_with(&inside);
+        if self.mailboxes.iter().any(|m| m.path == to) {
+            return Some("NO [ALREADYEXISTS] exists".into());
+        }
+        let parent = |m: &Mailbox| m.path == from && m.attributes.iter().any(|a| a == "\\Noselect");
+        if self.fixed_parents && self.mailboxes.iter().any(parent) {
+            return Some("NO [CANNOT] this mailbox holds no mail".into());
+        }
+        if !self.mailboxes.iter().any(|m| here(&m.path)) {
+            return Some("NO [NONEXISTENT] no such mailbox".into());
+        }
+        for mailbox in self.mailboxes.iter_mut().filter(|m| here(&m.path)) {
+            mailbox.path = format!("{to}{}", &mailbox.path[from.len()..]);
+            if let Some(new) = self.renamed_uidvalidity {
+                mailbox.uidvalidity = new;
+            }
+        }
+        if self.renames_subscriptions {
+            for path in self.subscribed.iter_mut().filter(|path| here(path)) {
+                *path = format!("{to}{}", &path[from.len()..]);
+            }
+        }
+        None
     }
 
     fn delimiter_of(&self, path: &str) -> String {
@@ -377,6 +411,9 @@ impl FakeImap {
             delimiters: Vec::new(),
             rights: Vec::new(),
             subscribed: Vec::new(),
+            fixed_parents: false,
+            renamed_uidvalidity: None,
+            renames_subscriptions: false,
             stale_status: Vec::new(),
             alpn: Vec::new(),
         }));
@@ -828,6 +865,14 @@ fn handle(server: &mut Server, conn: &mut Conn, tag: &str, args: &[Tok]) -> (Str
             let uidvalidity = 900 + server.mailboxes.len() as u32;
             server.add_mailbox(&path, &[], uidvalidity);
             out += &ok("created");
+        }
+        "RENAME" => {
+            let (from, to) = (rest[0].text(), rest[1].text());
+            let refusal = server.rename(&from, &to);
+            out += &match refusal {
+                Some(refusal) => format!("{tag} {refusal}\r\n"),
+                None => ok("renamed"),
+            };
         }
         "LIST" if rest.get(1).is_some_and(|pattern| pattern.text().is_empty()) => {
             out += &format!("* LIST (\\Noselect) {} \"\"\r\n", server.delimiter_of(""));
