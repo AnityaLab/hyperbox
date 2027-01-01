@@ -516,6 +516,14 @@ Limits:
 - A rename on another device downloads the folder again, as before.
 - When the server gives the renamed mailbox a new UIDVALIDITY, its mail downloads again. No email shows two times.
 
+## Contract v34 (2027-01-01, owner-approved)
+The person can delete a folder that is in Trash forever, with everything in it.
+- **`MailSource::delete_folder(folder)`** deletes one folder with no email and no folder in it. The default is `Rejected`. The right `delete` of the folder says where it is possible. A folder with a role is refused.
+- It never deletes an email. The source looks just before the request, and a folder that is not empty is `Rejected`. So the emails go first, as `Action::Delete`, and a new email keeps its folder.
+- A folder that the server does not have any more is a success.
+- The source does not look if the folder is in Trash: some servers allow no folder there, and an empty one can go from its own place. The engine makes this check just before each call.
+- **`Action::Delete` also takes an email out of a folder inside Trash** (`hyperbox_core::bins`). An email that is in Trash itself or in Spam too leaves only these: "Empty Trash" keeps the folders inside and their mail. An email in two folders inside Trash stays, because the action does not say which one the person deletes.
+
 ## Optimistic edits and recovery (HB-118)
 
 - The mail store and the action queue are separate SQLite databases. Before a flag or folder edit becomes visible, the queue saves the intended local result and the server action. Once the mail store has saved that result, the queue merges the action with unsent jobs and clears the intent in one transaction. Repeating an interrupted local write is safe.
