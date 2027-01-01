@@ -100,16 +100,20 @@ impl Renames {
     }
 }
 
-/// The server can have half of the rename that waits: its folder and the ones inside keep the
-/// names and the places of the store.
+/// The server can have half of the rename that waits, or of a move where the ids are paths: its
+/// folder and the ones inside keep the names and the places of the store.
 pub(crate) fn keep_places(
     s: &State,
     account: AccountId,
     stored: &[Folder],
     list: &mut Vec<RemoteFolder>,
 ) -> Result<()> {
-    let Some((root, _)) = s.queue.folder_rename(account)? else {
-        return Ok(());
+    let root = match s.queue.folder_rename(account)? {
+        Some((root, _)) => root,
+        None => match crate::folder_moves::sent_by_path(s, account)? {
+            Some(sent) => sent.remote_id,
+            None => return Ok(()),
+        },
     };
     let above = |f: &Folder| stored.iter().find(|p| Some(p.id) == f.parent);
     let is_inside =
