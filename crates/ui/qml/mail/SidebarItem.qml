@@ -77,6 +77,8 @@ T.Button {
     // The row shows another thing now (a row of a list that is used again): nothing fades.
     property bool still: false
     property bool isMenuOpen: false
+    // The name is open for a change, in a field over this row: only the icon shows.
+    property bool editing: false
     // On the panel island (sidebar.md direction B): the island's surface fills, not the chrome's.
     property bool onIsland: false
 
@@ -89,7 +91,7 @@ T.Button {
     readonly property alias altPressed: press.alt
     readonly property bool nameCut: name.implicitWidth - name.width >= 1
 
-    readonly property bool showHover: hovered && !hushed && offReason === "" || isMenuOpen || forceState === "hover"
+    readonly property bool showHover: hovered && !hushed && !editing && offReason === "" || isMenuOpen || forceState === "hover"
     readonly property bool showActive: down && offReason === "" || forceState === "active"
     readonly property bool strong: current || scope
     readonly property color foreground: offReason !== "" ? Theme.fgDisabled : strong || showHover ? Theme.fg : quiet ? Theme.fgSubtle : Theme.fgMuted
@@ -140,6 +142,7 @@ T.Button {
         // The way to the folder and its name. The way gets short before the name does.
         Item {
             id: words
+            opacity: control.editing ? 0 : 1
             readonly property real leadWidth: before.item?.wanted ?? 0
             Layout.fillWidth: true
             // The name keeps the width of its bold form when an arrow follows it, so the arrow
@@ -189,6 +192,7 @@ T.Button {
             onNeededChanged: if (needed) active = true
             Component.onCompleted: if (needed) active = true
             visible: needed
+            opacity: control.editing ? 0 : 1
             Layout.leftMargin: -6
             Layout.preferredWidth: 12
             Layout.preferredHeight: 30
@@ -241,14 +245,14 @@ T.Button {
             Layout.leftMargin: -control.spacing
         }
         Icon {
-            visible: control.problem !== ""
+            visible: control.problem !== "" && !control.editing
             name: "alert"
             size: 14
             color: Theme.fgMuted
         }
         // .hb-folders__count: 400 12px/16px, tabular, fg-subtle; danger for a failed Outbox.
         RollingNumber {
-            visible: control.count > 0 && control.health === ""
+            visible: control.count > 0 && control.health === "" && !control.editing
             style: Theme.text.caption
             color: control.countDanger ? Theme.danger : control.sum || control.showHover && control.branch ? Theme.fgMuted : Theme.fgSubtle
             value: control.count
@@ -311,7 +315,7 @@ T.Button {
         // The sidebar is at the window edge: open to the right, centered on the row.
         x: control.tipBelow ? 0 : control.width + Theme.space2
         y: control.tipBelow ? control.height + Theme.space1 : Math.round((control.height - height) / 2)
-        visible: (control.tip !== "" || control.exactCount !== "" || control.problem !== "" || control.offReason !== "") && (control.hovered || control.visualFocus)
+        visible: (control.tip !== "" || control.exactCount !== "" || control.problem !== "" || control.offReason !== "") && (control.hovered || control.visualFocus) && !control.editing
         text: control.offReason !== "" ? control.offReason : control.problem !== "" ? control.problem : [control.tip || control.text, control.health !== "" ? control.healthText : control.exactCount].filter(part => part !== "").join(" · ")
         kbd: control.offReason !== "" ? "" : control.tipKbd
     }

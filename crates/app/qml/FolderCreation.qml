@@ -88,16 +88,29 @@ Item {
         const no = (bad, live) => ({ bad, live })
         if (parent ? !takes(parent) : !entry.creates)
             return no(qsTr("Hyperbox cannot create a folder in %1. Choose another place.").arg(parent ? parent.label : entry.name), false)
+        const problem = nameProblem(entry, parent, name)
+        if (problem.bad === "" && waiting.some(r => r.left && r.account === entry.id && r.parent?.id === parent?.id && same(r.name, name)))
+            return no(existsText(name), true)
+        return problem
+    }
+    // What is wrong with `name` for a folder in `parent` (a row, or null): { bad, live }. `own` is the row
+    // of the folder when it has a name already.
+    function nameProblem(entry, parent, name, own = null) {
+        const no = (bad, live) => ({ bad, live })
         if (name === "") return no(qsTr("Type a name for the folder."), false)
-        if (entry.separator !== "" && name.includes(entry.separator))
-            return no(both(qsTr("%1 does not allow “%2” in a name. Choose another name."), entry.provider, entry.separator), true)
+        // No server refuses the "/" of each name, and a new folder takes it as a path: here it would be one too.
+        const sign = entry.separator !== "" ? entry.separator : own ? "/" : ""
+        // A label without a label for its first part has the whole path as its name.
+        const before = own ? own.label.lastIndexOf(sign) + 1 : 0
+        const last = before > 0 && name.startsWith(own.label.slice(0, before)) ? name.slice(before) : name
+        if (last.trim() === "") return no(qsTr("Type a name for the folder."), false)
+        if (sign !== "" && last.includes(sign))
+            return no(both(qsTr("%1 does not allow “%2” in a name. Choose another name."), sign === "/" ? "Hyperbox" : entry.provider, sign), true)
         if (name.length > entry.nameLimit)
             return no(both(qsTr("%1 allows %2 characters. Type a shorter name."), entry.provider, entry.nameLimit), true)
-        const near = inside(entry, parent).find(row => same(row.label, name))
+        const near = inside(entry, parent).find(row => row.id !== own?.id && same(row.label, name))
         if (near?.hidden) return no(qsTr("“%1” is already a hidden folder. Show it, or choose another name.").arg(near.label), true)
-        if (near || waiting.some(r => r.left && r.account === entry.id && r.parent?.id === parent?.id && same(r.name, name)))
-            return no(existsText(near?.label ?? name), true)
-        return no("", false)
+        return near ? no(existsText(near.label), true) : no("", false)
     }
     // A name can hold "%2": the two go in at once.
     function both(words, one, two) { return words.replace(/%[12]/g, n => n === "%1" ? one : two) }

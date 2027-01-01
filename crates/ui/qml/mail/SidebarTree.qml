@@ -26,7 +26,7 @@ Item {
     // The panel goes away after a choice.
     property bool leaves: false
     // The pointer is in the panel, or one of its menus is open: the rows under it must not move.
-    readonly property bool busy: pointer.hovered || menuOpen
+    readonly property bool busy: pointer.hovered || menuOpen || fieldId !== ""
     property bool menuOpen: false
 
     // The lines, the place of each (from the top of the content), and where each id is.
@@ -75,8 +75,9 @@ Item {
         function onOutboxChanged() { tree.renew() }
         function onAskedChanged() {
             tree.asked = tree.sidebar.asked
-            if (tree.asked?.made) tree.renew()
+            if (tree.asked?.made || tree.asked?.named) tree.renew()
         }
+        function onRenamingChanged() { tree.openField() }
     }
     onBusyChanged: {
         // A pointer that leaves gives up the rows that stayed and the lines that waited.
@@ -97,7 +98,7 @@ Item {
     property bool own: false
     // The line whose arrow moves by a key: the scroll goes with it.
     property string opener
-    // The person hides, shows or creates a folder (`Sidebar.asked`), until the rows have it. `landed` is the
+    // The person hides, shows, creates or renames a folder (`Sidebar.asked`), until the rows have it. `landed` is the
     // same one while the lines change for it, and `goal` the line that comes on screen then.
     property var asked: null
     property var landed: null
@@ -108,7 +109,7 @@ Item {
         stale = false
         const calm = takeRows()
         // The rows can have a new folder before the answer to the person does.
-        if (asked?.made && rows.node(rows.accounts.find(a => a.id === asked.account), asked.key)) {
+        if ((asked?.made || asked?.named && !menuOpen) && rows.node(rows.accounts.find(a => a.id === asked.account), asked.key)) {
             landed = asked
             asked = null
         }
@@ -152,6 +153,7 @@ Item {
             else if (goal !== "") reach(goal)
             place()
         }
+        if (fieldId !== "" && !order.has(fieldId)) openField()
         if (landed) flash(landed.hidden ? "h:" + landed.account : goal, landed.made)
         landed = null
         if (focused === "") return
@@ -225,7 +227,8 @@ Item {
     property int longestWait: 10000
     Timer {
         interval: tree.longestWait
-        running: tree.holding
+        // A folder that is gone keeps its row while its name is open: the field says it.
+        running: tree.holding && tree.fieldId === ""
         onTriggered: {
             tree.held = {}
             tree.release = true
@@ -247,7 +250,7 @@ Item {
             if (!before) calm = false
             if (!before || seen === fresh && !held[account.id]) return account
             if (sameFolders(before.rows ?? [], fresh)) return account
-            const own = asked?.account === account.id
+            const own = asked?.account === account.id && !(asked.named && menuOpen)
             if (own) {
                 landed = asked
                 asked = null
@@ -271,14 +274,15 @@ Item {
     function sameFolders(a, b) {
         if (a === b) return true
         return a.length === b.length && a.every((row, i) => row.id === b[i].id && row.key === b[i].key
-            && row.making === b[i].making && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail
+            && row.making === b[i].making && row.naming === b[i].naming && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail
             && (row.hidden === true) === (b[i].hidden === true))
     }
     function withNumbers(shown, fresh) {
         const now = new Map(fresh.map(row => [row.key + row.id, row]))
         return shown.map(row => {
-            const { count, problem } = now.get(row.key + row.id) ?? row
-            return Object.assign({}, row, { count, problem })
+            const { count, problem, naming, label, path } = now.get(row.key + row.id) ?? row
+            // The name that the person just gave does not wait.
+            return Object.assign({}, row, { count, problem }, naming || row.naming ? { naming, label, path } : {})
         })
     }
 
@@ -316,6 +320,7 @@ Item {
             put(slot, cell)
             if (again) slot.still = false
         }
+        fieldSlot = now.get(fieldId) ?? null
     }
     function put(slot, cell) {
         slot.y = cell.y
@@ -338,7 +343,7 @@ Item {
     function place() {
         if (moving) return
         const top = flickable.contentY - 2 * rows.rowSize, bottom = flickable.contentY + flickable.height + 2 * rows.rowSize
-        const cells = [], pins = new Set([focusId, tabStop])
+        const cells = [], pins = new Set([focusId, tabStop, fieldId])
         const add = i => {
             const line = lines[i]
             if (line.kind !== "gap") cells.push({ id: line.id, line, was: null, run: 0, y: places[i], height: line.size, shift: 0 })
@@ -449,7 +454,7 @@ Item {
         const top = Math.min(from, to), edge = Math.max(from, to) + height
         const cells = []
         // Comes on screen on its way from `a` to `b`, or the keys start from it.
-        const near = (line, a, b) => Math.min(a, b) < edge && Math.max(a, b) + line.size > top || line.id === focusId || line.id === tabStop
+        const near = (line, a, b) => Math.min(a, b) < edge && Math.max(a, b) + line.size > top || [focusId, tabStop, fieldId].includes(line.id)
         let y0 = above, y1 = above, gone = 0, come = 0
         const block = (list, run) => {
             const size = list.reduce((sum, line) => sum + line.size, 0)
@@ -465,6 +470,15 @@ Item {
             return part
         }
         let a = 0, b = 0
+        if (landed?.named && old.lines.length === lines.length && lines.every(line => old.order.has(line.id))) {
+            // The same lines in a new order: each one goes to its new place.
+            lines.forEach((line, i) => {
+                const was = old.lines[old.order.get(line.id)], y0 = old.places[old.order.get(line.id)], y1 = places[i]
+                if (line.kind !== "gap" && near(line, y0, y1)) cells.push({ id: line.id, line, was: same(was, line) ? null : was, run: 0, y0, y1, y: 0, height: line.size, shift: 0 })
+            })
+            a = b = lines.length
+            y0 = y1 = end - below
+        }
         while (a < old.lines.length || b < lines.length) {
             let parts = []
             // Most lines have the same line in the other list: no search for them.
@@ -592,7 +606,7 @@ Item {
     // of its own opens and closes. With `all`, a click only opens and closes, with everything inside.
     function activate(id, all) {
         const line = at(id)
-        if (!line || line.making) return
+        if (!line || line.making || id === fieldId) return
         clicked = id
         if (line.key === "new") {
             if (!createOff(line.account)) folderCommand(line.account, null, { id: "create" })
@@ -708,6 +722,8 @@ Item {
     function createItem(account, label, run) {
         return { kind: "item", label, icon: "folder-plus", kbd: Keymap.hint("folders.create"), reason: createOff(account), later: true, run }
     }
+    // Why the account cannot rename a folder now, "" when it can.
+    function renameOff(account) { return sidebar.accounts.find(a => a.id === account)?.renameOff ?? "" }
     // The items for a line, with { kind: "line" } between two groups of them.
     function itemsOf(id) {
         const line = at(id)
@@ -724,16 +740,21 @@ Item {
         if (line?.kind !== "row") return []
         const commands = FolderCommands.of(line.row).map(({ label, icon, command }) => {
             const run = () => folderCommand(line.account, line.row, command)
-            return command.id === "create" ? createItem(line.account, label, run) : { kind: "item", label, icon, run }
+            if (command.id === "create") return createItem(line.account, label, run)
+            return command.id === "rename"
+                ? { kind: "item", label, icon, kbd: Keymap.hint("folders.rename"), reason: renameOff(line.account), later: true, run }
+                : { kind: "item", label, icon, run }
         })
-        return grouped([commands.filter(item => item.later), commands.filter(item => !item.later)])
+        const makes = command => command.icon === "folder-plus"
+        return grouped([commands.filter(makes), commands.filter(command => !makes(command))])
     }
     function grouped(groups) {
         return groups.filter(group => group.length).reduce((all, group) => all.length ? all.concat({ kind: "line" }, group) : group, [])
     }
     // `point`: where the pointer is in the row, null for a key.
     function openMenu(id, point) {
-        const items = itemsOf(id)
+        // A name on its way to the server has no command until the answer.
+        const items = id === fieldId || at(id)?.naming ? [] : itemsOf(id)
         if (!items.length) return
         menu.active = true
         menu.item.items = items
@@ -767,6 +788,77 @@ Item {
         flashed = id
         flashedNew = made
         answer.restart()
+    }
+
+    // ---- The name that is open for a change: a field over the row of the folder, and its note.
+    property string fieldId
+    readonly property bool typing: field.item?.activeFocus ?? false
+    property Item fieldSlot: null
+    // A press outside ends it now.
+    property bool pressed: false
+    // The line of a folder: a hidden one has it among the hidden ones.
+    function lineOf(account, folder) {
+        const place = account + ":" + folder
+        return order.has("x:" + place) ? "x:" + place : "f:" + place
+    }
+    function openField() {
+        const open = sidebar.renaming, old = fieldId
+        if (open) refresh()
+        const id = open ? lineOf(open.account, open.folder) : ""
+        if (open && !order.has(id)) {
+            // The panel has no row for it any more.
+            Qt.callLater(() => { if (tree.sidebar.renaming === open) tree.sidebar.nameSaved(true) })
+            return
+        }
+        if (id === old) return
+        // The focus goes to the row only when the field still has it.
+        if (old !== "" && field.item?.activeFocus) focusLine(order.has(old) ? old : tabStop, false, pressed ? Qt.MouseFocusReason : Qt.TabFocusReason)
+        field.active = false
+        fieldId = id
+        fieldSlot = null
+        if (id !== "") {
+            settle()
+            reach(id)
+        }
+        if (!moving) place()
+        else fieldSlot = slots.get(id) ?? null
+        field.active = id !== ""
+    }
+    Loader {
+        id: field
+        active: false
+        z: 3
+        anchors { left: parent.left; right: parent.right }
+        y: (tree.fieldSlot?.y ?? 0) + (tree.fieldSlot?.shift ?? 0)
+        sourceComponent: SidebarNameField {
+            naming: tree.sidebar.renaming ?? shown
+            // The last state stays while the field goes.
+            property var shown: null
+            onNamingChanged: shown = naming
+            inset: tree.fieldSlot?.line?.pad ?? 10
+            strong: tree.fieldSlot?.line?.strong ?? false
+            noteAbove: field.y + 33 + noteHeight > tree.flickable.contentY + tree.flickable.height - tree.below && field.y - noteHeight > tree.flickable.contentY
+            onEdited: text => tree.sidebar.nameEdited(text)
+            onSaved: left => tree.sidebar.nameSaved(left)
+            onDropped: tree.sidebar.nameDropped()
+        }
+    }
+    // A press outside the field saves the name, also one that takes no focus. Over the whole window: what
+    // is under it takes the press, and no one below hears of it then.
+    Item {
+        parent: tree.Window.window?.contentItem ?? tree
+        anchors.fill: parent
+        z: 1e9
+        visible: tree.fieldId !== ""
+        PointHandler {
+            acceptedButtons: Qt.AllButtons
+            onActiveChanged: {
+                if (!active || !field.item || field.item.holds(point.scenePosition)) return
+                tree.pressed = true
+                tree.sidebar.nameSaved(true)
+                tree.pressed = false
+            }
+        }
     }
 
     // ---- The keys. The tree is one Tab stop: the line with the focus, else the open mailbox.
@@ -978,6 +1070,7 @@ Item {
                 onIsland: tree.sidebar.island
                 still: slot.still
                 hushed: slot.hushed
+                editing: slot === tree.fieldSlot
                 isMenuOpen: slot.lineId !== "" && slot.lineId === menu.lineId
                 focusPolicy: slot.stop || activeFocus ? Qt.TabFocus : Qt.NoFocus
                 icon.name: line?.icon ?? ""
@@ -985,8 +1078,8 @@ Item {
                 leftPadding: slot.mixed(slot.was?.pad ?? 0, line?.pad ?? 10)
                 current: line !== null && tree.sidebar.isSelected(line.account, line.mailbox, line.folder)
                 quiet: line !== null && (line.bare || line.quiet)
-                health: line?.making ? "syncing" : ""
-                healthText: qsTr("Creating the folder…")
+                health: line?.making || line?.naming ? "syncing" : ""
+                healthText: line?.naming ? qsTr("Renaming") : qsTr("Creating the folder…")
                 offReason: line?.key === "new" ? tree.createOff(line.account) : ""
                 unread: line?.strong ?? false
                 count: line?.count ?? 0
