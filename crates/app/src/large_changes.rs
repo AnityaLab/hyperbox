@@ -1,5 +1,5 @@
 //! The changes of whole folders that run, for the line of progress in the footer: what QML reads,
-//! and the one message when a provider refused a part of a delete.
+//! and the one message when a provider refused a part of a change.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -17,12 +17,15 @@ pub struct LargeChanges {
     /// Deletes that a provider refused while it empties a folder of the account. The end of that
     /// change says it, or [`LargeChanges::untold`] gives it back.
     refused: HashMap<AccountId, Error>,
+    /// A change that failed while the mail of a folder becomes read: the same for it.
+    failed: HashMap<AccountId, Error>,
     read: bool,
 }
 
 impl LargeChanges {
     /// All of them as the engine has them now.
     pub fn read(&mut self, changes: Vec<LargeChange>) {
+        changes.iter().for_each(|c| self.explain(c));
         self.running = changes.into_iter().map(|c| (c.id.id, c)).collect();
         if !self.read {
             self.before_start = self.running.keys().copied().collect();
@@ -32,6 +35,7 @@ impl LargeChanges {
 
     /// The news of one.
     pub fn set(&mut self, change: LargeChange) {
+        self.explain(&change);
         if change.ended {
             self.running.remove(&change.id.id);
         } else {
@@ -39,34 +43,58 @@ impl LargeChanges {
         }
     }
 
+    /// More emails of a folder did not become read: that is the change that failed.
+    fn explain(&mut self, change: &LargeChange) {
+        let before = self.running.get(&change.id.id).map_or(0, |c| c.refused);
+        if change.change == FolderChange::Read && change.refused > before {
+            self.failed.remove(&change.id.account);
+        }
+    }
+
     /// The provider refused to delete mail. `None`: the end of a change says it.
     pub fn refused(&mut self, account: AccountId, error: Error) -> Option<Error> {
-        if !self.deletes(account) {
+        if !self.runs(account, FolderChange::DeleteForever) {
             return Some(error);
         }
         self.refused.entry(account).or_insert(error);
         None
     }
 
-    /// After the end of `change`: the refusal that its own message does not say, for another
-    /// delete of the account had it.
-    pub fn untold(&mut self, change: &LargeChange) -> Option<Error> {
-        let account = change.id.account;
-        if change.change != FolderChange::DeleteForever {
-            return None;
+    /// A change of mail failed. `None`: it can be of a folder that becomes read, and the end of
+    /// that change says it, or [`LargeChanges::untold`] gives it back.
+    pub fn failed(&mut self, account: AccountId, error: Error) -> Option<Error> {
+        if !self.runs(account, FolderChange::Read) {
+            return Some(error);
         }
-        if change.refused > 0 {
-            self.refused.remove(&account);
-        }
-        if self.deletes(account) {
-            return None;
-        }
-        self.refused.remove(&account)
+        self.failed.entry(account).or_insert(error);
+        None
     }
 
-    fn deletes(&self, account: AccountId) -> bool {
+    /// The person heard of the failed change in another way.
+    pub fn told(&mut self, account: AccountId) {
+        self.failed.remove(&account);
+    }
+
+    /// After the end of `change`: the refusal that its own message does not say, for another
+    /// change of the account had it.
+    pub fn untold(&mut self, change: &LargeChange) -> Option<Error> {
+        let account = change.id.account;
+        if change.change == FolderChange::DeleteForever && change.refused > 0 {
+            self.refused.remove(&account);
+        }
+        if self.runs(account, change.change) {
+            return None;
+        }
+        match change.change {
+            FolderChange::DeleteForever => self.refused.remove(&account),
+            FolderChange::Read => self.failed.remove(&account),
+            _ => None,
+        }
+    }
+
+    fn runs(&self, account: AccountId, change: FolderChange) -> bool {
         let mut all = self.running.values();
-        all.any(|c| c.id.account == account && c.change == FolderChange::DeleteForever)
+        all.any(|c| c.id.account == account && c.change == change)
     }
 
     pub fn json(&self) -> String {
@@ -210,6 +238,49 @@ mod tests {
         assert_eq!(all.untold(&end(5)), None);
         all.set(end(6));
         assert_eq!(all.untold(&end(6)), Some(refusal()));
+    }
+
+    fn read(account: i64, id: i64, refused: usize, ended: bool) -> LargeChange {
+        LargeChange {
+            change: FolderChange::Read,
+            refused,
+            ended,
+            ..delete(account, id)
+        }
+    }
+
+    #[test]
+    fn emails_that_stay_unread_have_one_message() {
+        let mut all = LargeChanges::default();
+        all.set(read(1, 5, 0, false));
+        all.set(read(1, 6, 0, false));
+        // The engine says that a change failed, and then the numbers.
+        assert_eq!(all.failed(AccountId(1), refusal()), None);
+        all.set(read(1, 5, 3, false));
+        assert_eq!(all.failed(AccountId(1), refusal()), None);
+        for end in [read(1, 5, 4, true), read(1, 6, 0, true)] {
+            all.set(end);
+            assert_eq!(all.untold(&end), None);
+        }
+        assert_eq!(all.failed(AccountId(1), refusal()), Some(refusal()));
+    }
+
+    #[test]
+    fn another_change_that_fails_while_a_folder_becomes_read_is_not_lost() {
+        let mut all = LargeChanges::default();
+        all.set(read(1, 5, 0, false));
+        assert_eq!(all.failed(AccountId(2), refusal()), Some(refusal()));
+        assert_eq!(all.failed(AccountId(1), refusal()), None);
+        let end = read(1, 5, 0, true);
+        all.set(end);
+        assert_eq!(all.untold(&end), Some(refusal()));
+
+        all.set(read(1, 6, 0, false));
+        assert_eq!(all.failed(AccountId(1), refusal()), None);
+        all.told(AccountId(1));
+        let end = read(1, 6, 0, true);
+        all.set(end);
+        assert_eq!(all.untold(&end), None);
     }
 
     #[test]

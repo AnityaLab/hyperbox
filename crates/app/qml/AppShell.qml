@@ -1058,6 +1058,14 @@ AppFrame {
         threads: inbox
         list: list
     }
+    readonly property alias folderReading: folderReading
+    FolderReading {
+        id: folderReading
+        shell: root
+        sidebarState: sidebarState
+        changes: largeChanges
+        toasts: folderToasts
+    }
     readonly property alias folderCreation: folderCreation
     FolderCreation {
         id: folderCreation
@@ -1344,8 +1352,14 @@ AppFrame {
     // The commands of the folder on screen, for the palette: the same as in its menu.
     function folderMenuItems() {
         const row = folderRow ?? rowOnScreen
-        return FolderCommands.of(row).map(({ label, icon, command }) => {
+        const unified = scope < 0 && mailbox === "inbox"
+        return (unified ? FolderCommands.ofUnified : FolderCommands.of(row)).map(({ label, icon, command }) => {
             const run = () => runFolderCommand(scope, row, command, "palette")
+            if (command.id === "read") {
+                const tip = folderReading.off(scope, row)
+                return { label: qsTr("Mark all as read in %1").arg(unified ? qsTr("the Unified Inbox") : row.label), icon, command,
+                         kbd: Keymap.hint("folders.markAllRead"), off: tip !== "", tip, run }
+            }
             if (command.id === "empty") {
                 const tip = folderEmptying.off(scope, row)
                 return { label, icon, command, kbd: Keymap.hint("folders.empty"), off: tip !== "", tip, run }
@@ -1384,6 +1398,7 @@ AppFrame {
     }
     // `via`: where the person chose it, as Analytics names it.
     function runFolderCommand(account, row, command, via = "context_menu") {
+        if (command.id === "read") return folderReading.run(account, row, via)
         if (command.id === "empty") return folderEmptying.open(account, row, via)
         if (command.id === "create") return folderCreation.open(account, row)
         if (command.id === "rename") return folderRenaming.start(account, row)
@@ -1391,6 +1406,11 @@ AppFrame {
         const hidden = command.id === "hide"
         hideFolders(account, row, command.folders, hidden)
         folderToasts.hidden(account, row, command.folders, hidden)
+    }
+    // The key: the row that has the focus in the panel, else what is on screen.
+    function readHere() {
+        const { account, mailbox: key, row } = folderPanel?.focusRow ?? { account: scope, mailbox, row: folderRow ?? rowOnScreen }
+        if (row?.reads || account < 0 && key === "inbox") folderReading.run(account, row, "shortcut")
     }
     // Hides or shows `folders`, which are the folder of `row` and the ones that go with it.
     function hideFolders(account, row, folders, hidden) {
@@ -1416,6 +1436,7 @@ AppFrame {
         enabled: root.mailKeys && !!root.rowOnScreen?.empties
         onActivated: root.runFolderCommand(root.scope, root.rowOnScreen, root.rowOnScreen.empties, "shortcut")
     }
+    KeyAction { action: "folders.markAllRead"; enabled: root.mailKeys; onActivated: root.readHere() }
     KeyAction { action: "folders.create"; enabled: root.mailKeys && root.nav.accounts.length > 0; onActivated: root.newFolderHere() }
     KeyAction { action: "folders.rename"; enabled: root.mailKeys; onActivated: folderRenaming.startHere() }
     Instantiator {
@@ -2028,6 +2049,7 @@ AppFrame {
                 folderError: inbox.folderError
                 asked: sidebarState.asked
                 folderWork: folderEmptying.work
+                readOff: folderReading.off
                 renaming: folderRenaming.field
                 onNameEdited: text => folderRenaming.edit(text)
                 onNameSaved: left => folderRenaming.save(left)
@@ -2209,6 +2231,7 @@ AppFrame {
                 folderError: inbox.folderError
                 asked: sidebarState.asked
                 folderWork: folderEmptying.work
+                readOff: folderReading.off
                 renaming: folderRenaming.field
                 onNameEdited: text => folderRenaming.edit(text)
                 onNameSaved: left => folderRenaming.save(left)

@@ -18,7 +18,7 @@ Item {
     readonly property var list: shell?.listPane ?? null
     readonly property var work: shell?.nav.accounts.find(a => a.name === "Work") ?? null
     readonly property var home: shell?.nav.accounts.find(a => a.name !== "Work") ?? null
-    function folder(account, key) { return account.rows.find(r => r.key === key).empties.folders[0] }
+    function folder(account, key) { return account.rows.find(r => r.key === key).reads.folders[0] }
 
     function check(ok, what) { if (!ok) driver.fail(what) }
     function is(got, wanted, what) { check(got === wanted, what + ": wanted \"" + wanted + "\", got \"" + got + "\"") }
@@ -109,6 +109,22 @@ Item {
                 is(list.footerStart, "Deleting 4,812 emails in Trash…", "the folder has its name")
                 tell(job(2, work, "trash", { emails: 1, beforeStart: true }))
                 is(list.footerStart, "Deleting 1 email in Trash…", "one email")
+
+                // Mail that becomes read has words of its own.
+                tell(job(8, work, "inbox", { kind: "read", done: 1250, beforeStart: true }))
+                is(list.footerStart, "Marking 4,812 emails as read…", "read, in the open folder")
+                is(list.footerEnd, "1,250 done", "how far")
+                changes.sidebarState.offlineAccounts = [work.id]
+                is(list.footerStart, "Offline. 3,562 emails left to mark as read", "read, offline")
+                changes.sidebarState.offlineAccounts = []
+                tell(job(8, work, "spam", { kind: "read", emails: 1, beforeStart: true }))
+                is(list.footerStart, "Marking 1 email as read in Spam…", "one email, in another folder")
+                const read = job(8, work, "spam", { kind: "read", emails: 1, done: 1, beforeStart: true })
+                tell(read)
+                tell()
+                end(read)
+                is(list.footerStart, "Marked 1 email as read", "read, at the end")
+                changes.finished = []
 
                 // The end.
                 changes.keepFor = 900
