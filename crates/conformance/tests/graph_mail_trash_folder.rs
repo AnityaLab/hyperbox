@@ -134,12 +134,12 @@ async fn an_empty_folder_goes_for_good_from_the_inside_out() {
     let full = world.mail.delete_folder("f-work").await;
     assert!(matches!(full, Err(Error::Rejected(_))), "{full:?}");
     assert_eq!(deletes(&world), 0);
-    for id in ["f-plans", "f-work"] {
+    for id in ["f-plans", "f-work-2026", "f-work"] {
         world.mail.delete_folder(id).await.unwrap();
         // Another device can be first.
         world.mail.delete_folder(id).await.unwrap();
     }
-    assert_eq!(deletes(&world), 2);
+    assert_eq!(deletes(&world), 3);
     let listed = world.mail.folders().await.unwrap();
     assert!(listed.iter().all(|f| !f.remote_id.starts_with("f-work")));
     let special = world.mail.delete_folder(&world.trash).await;

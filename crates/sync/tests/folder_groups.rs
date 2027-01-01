@@ -690,18 +690,18 @@ async fn a_new_folder_with_the_name_lets_the_delete_go() {
 #[tokio::test(start_paused = true)]
 async fn five_thousand_emails_go_in_a_few_calls_beside_new_mail() {
     let t = synced_on(imap_account(), server(false, 5009)).await;
-    t.fake.script().apply_delay = Some(Duration::from_millis(450));
+    t.fake.script().apply_delay = Some(Duration::from_secs(1));
     let deleted = delete(&t, "Work").await;
     t.fake.script().calls.clear();
     end_undo(&t, &deleted).await;
     run_for(1).await;
     t.fake.page(vec![inbox(8000)], "c2", false);
     t.engine.wake(t.account);
-    run_for(3).await;
+    run_for(6).await;
     t.find(8000).await;
     let left = count(&t.fake.script(), &TREE);
     assert!(left > 0, "the new email came during the job");
-    run_for(120).await;
+    run_for(300).await;
     assert!(on_server(&t.fake).is_empty());
     assert_all_in_trash(&t.fake, 5009);
     let calls = t.fake.script().calls.len();

@@ -409,7 +409,7 @@ async fn only_a_message_in_deleted_items_or_junk_email_goes_for_good() {
     fake.state().folders.extend([
         FakeFolder::new("f-below", "Old", Some(TRASH)),
         FakeFolder::new("f-deep", "June", Some("f-below")),
-        FakeFolder::new("f-junk", "Ads", Some(JUNK)),
+        FakeFolder::new("f-ads", "Ads", Some(JUNK)),
     ]);
     for (id, folder) in [
         ("t1", TRASH),
@@ -419,7 +419,7 @@ async fn only_a_message_in_deleted_items_or_junk_email_goes_for_good() {
         ("p1", PROJECTS),
         ("b1", "f-below"),
         ("d1", "f-deep"),
-        ("j2", "f-junk"),
+        ("j2", "f-ads"),
     ] {
         fake.deliver(folder, id, "Hello", "2026-11-20T09:00:00Z");
     }

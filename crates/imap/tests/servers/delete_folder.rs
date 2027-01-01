@@ -152,20 +152,21 @@ async fn only_an_empty_folder_goes_for_good() {
     assert_eq!(world.imap.lock().subscribed, [""; 0]);
 }
 
-/// Most servers keep the place of a folder that is gone while one is inside. It holds no mail, so
-/// there is nothing to count.
+/// A place that holds no mail is not in the list of Hyperbox when its last folder is gone. Most
+/// servers forget it then, and another device can have put a folder with mail there.
 #[tokio::test]
-async fn a_place_without_mail_goes_when_no_folder_is_inside() {
+async fn a_place_without_mail_goes_with_its_last_folder() {
     let world = world(&["Clients", "Clients/Acme"]).await;
     world.imap.lock().mailbox("Clients").attributes = vec!["\\Noselect".into()];
     let source = world.source();
-    reason(source.delete_folder("\u{1}Clients").await);
+    let place = "\u{1}Clients";
+    reason(source.delete_folder(place).await);
     assert_eq!(changes(&world.imap.lock().log), [""; 0]);
     source.delete_folder("Clients/Acme").await.unwrap();
-    source.delete_folder("\u{1}Clients").await.unwrap();
-    assert_eq!(paths(&world), [""; 0]);
-    let s = world.imap.lock();
-    assert!(!s.log.iter().any(|l| l.contains("EXAMINE \"Clients\"")));
+    source.delete_folder(place).await.unwrap();
+    let listed = source.folders().await.unwrap();
+    assert!(listed.iter().all(|f| f.remote_id != place));
+    assert_eq!(world.imap.lock().logged("DELETE").len(), 1);
 }
 
 /// A parent without mail moves folder after folder, and the server stops after the first one.

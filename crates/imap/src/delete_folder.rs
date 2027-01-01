@@ -65,16 +65,12 @@ impl ImapSource {
         Ok(())
     }
 
-    /// Deletes a Folder without mail and without Folders for good.
+    /// Deletes a Folder without mail and without Folders for good. A place that holds no mail is in
+    /// the list only while a Folder is inside, so there is never a request for it.
     pub(crate) async fn remove_folder(&self, id: &str) -> Result<()> {
         let send = async || {
             if self.is_label(id) {
                 return Err(Error::Rejected("A label is no empty folder.".into()));
-            }
-            // It can hold no mail, and `delete_once` saw no Folder in it. Many servers take it
-            // away with the last Folder inside.
-            if is_no_mailbox(id) {
-                return self.with_session(path_of(id), delete_label).await;
             }
             self.with_session(id, delete_empty).await
         };
