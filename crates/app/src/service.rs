@@ -901,7 +901,10 @@ impl Service {
         }
     }
 
-    async fn save_accounts(&self, accounts: Vec<Account>) -> Result<()> {
+    async fn save_accounts(&self, mut accounts: Vec<Account>) -> Result<()> {
+        for account in &mut accounts {
+            hyperbox_store::normalize_sender_names(account);
+        }
         self.engine.update_accounts(accounts.clone()).await?;
         self.accounts
             .send_modify(|map| map.extend(accounts.into_iter().map(|a| (a.id, a))));
