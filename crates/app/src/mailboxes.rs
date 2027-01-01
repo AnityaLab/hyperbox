@@ -178,6 +178,8 @@ fn read(
         let paths = Paths::new(&folders);
         let mut rows = Vec::new();
         let mut inbox = 0;
+        // The IMAP client has no rename yet.
+        let renames = !matches!(account.mail.backend, MailBackend::Imap(_));
         let shown = mailbox::rows(&folders);
         for (at, row) in shown.iter().enumerate() {
             let q = mailbox::row_query(row, account, &folders);
@@ -204,7 +206,7 @@ fn read(
                 "path": row.path,
                 "holdsMail": row.folder.is_none_or(|f| f.holds_mail),
                 "hidden": row.hidden,
-                "menu": folder_menu::commands(&shown, at, can.hides.contains(&account.id)),
+                "menu": folder_menu::commands(&shown, at, renames, can.hides.contains(&account.id)),
                 "unopened": mailbox::folder_of(row, &folders).is_some_and(|f| unopened.contains(&f.id)),
                 "category": row.folder.is_some_and(mailbox::is_category),
                 "count": count,
