@@ -14,6 +14,7 @@ use hyperbox_core::contract::source::RemoteFolder;
 use hyperbox_core::contract::{Error, Result};
 use hyperbox_core::folder_path::path_in;
 use hyperbox_core::new_folder;
+use hyperbox_net::Lane;
 use tokio::time::Instant;
 
 use crate::GmailSource;
@@ -291,7 +292,9 @@ impl GmailSource {
     /// did it.
     async fn relabel(&self, id: &str, path: &str) -> std::result::Result<(), (Error, bool)> {
         let change = serde_json::json!({ "name": path });
-        let refusal = match self.api.patch_unread(&["labels", id], &change).await {
+        // There can be hundreds of them, and new mail must not wait for all.
+        let label = ["labels", id];
+        let refusal = match self.api.patch_unread(Lane::Bulk, &label, &change).await {
             Ok(()) => return Ok(()),
             Err(e) if is_final(&e) || matches!(e, Error::Auth(_)) => return Err((e, false)),
             Err(e) => e,

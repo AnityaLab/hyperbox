@@ -38,11 +38,13 @@ pub fn names(fake: &FakeMailbox) -> BTreeMap<String, String> {
 }
 
 /// Checks that "Work" and all labels inside have the path `root`, and that the others have theirs.
+#[track_caller]
 pub fn check(fake: &FakeMailbox, root: &str) {
     check_names(names(fake), root);
 }
 
 /// [`check`] for the names from another place.
+#[track_caller]
 pub fn check_names(names: BTreeMap<String, String>, root: &str) {
     for (id, name) in names {
         let id = id.replace('.', "/");

@@ -64,6 +64,8 @@ async fn synced(inside: usize) -> App {
     app.start();
     until(async || app.has("m1").await).await;
     check_names(app.shown().await, "Work");
+    // The list and the text: the first sync reads the email two times.
+    until(async || app.gmail.mailbox().count("GET messages/m1") == 2).await;
     app.gmail.mailbox().count_from_now();
     app
 }
@@ -381,7 +383,9 @@ async fn a_refused_move_keeps_the_deleted_label_around_it() {
     app.put("Work", None).await;
     until(async || patches(&app.gmail) >= 6).await;
     app.delete("Clients").await;
-    app.gmail.mailbox().trouble = (6..8).map(|n| (n, REFUSED)).collect();
+    // Only the next change: the labels that moved can go back.
+    let next = patches(&app.gmail);
+    app.gmail.mailbox().trouble = [(next, REFUSED)].into();
     app.settled("Clients/Work").await;
     assert_eq!(app.gmail.mailbox().count("DELETE labels/*"), 0);
     assert_eq!(app.refusals(), 1);
