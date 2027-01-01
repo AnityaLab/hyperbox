@@ -18,10 +18,11 @@ QtObject {
 
     // `threadsFiled` of ThreadListModel. A second press on a remove button changes nothing.
     function filed(filing, changed, undo, refused) {
+        const fresh = shell.folderCreation.takeNew(filing.folder)
         if (changed === 0 && !filing.added) return
         if (filing.added) {
             const message = changed === 0 ? qsTr("Already in %1").arg(filing.name)
-                : qsTr("Added %1 to %2").arg(shell.threadCount(changed)).arg(filing.name)
+                : (fresh ? qsTr("Added %1 to the new folder %2") : qsTr("Added %1 to %2")).arg(shell.threadCount(changed)).arg(filing.name)
             if (changed === 0) compose.showToast({ message, icon: "check" })
             else show(message, () => MailService.undoAction(undo), !refused)
             return

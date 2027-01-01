@@ -26,9 +26,10 @@ use std::sync::Arc;
 
 use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::source::{FolderRights, RemoteFolder};
+use hyperbox_core::{contract, new_folder};
 use hyperbox_net::{Answer, Lane};
-use reqwest::StatusCode;
-use serde_json::Value;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
 
 use super::GraphMail;
 use super::folder_changes::{Followed, Told};
@@ -304,6 +305,40 @@ impl GraphMail {
             Some(last) => Ok(last.folders.clone()),
             None => self.list_folders().await,
         }
+    }
+
+    /// Graph refuses a second folder with the name by itself.
+    pub(super) async fn make_folder(
+        &self,
+        parent: Option<&str>,
+        name: &str,
+    ) -> contract::Result<RemoteFolder> {
+        let list = || async { self.list_folders().await.map_err(|e| self.contract(e)) };
+        let is_it = |f: &RemoteFolder| f.name == name && f.parent.as_deref() == parent;
+        let make = |_| async move {
+            let made = self.post_folder(parent, name).await;
+            if made.is_err() {
+                // The next list reads every folder again: the changes can come later.
+                self.folders.lock().unwrap().followed = None;
+            }
+            made.map_err(|e| new_folder::refused_name(self.contract(e)))
+        };
+        new_folder::create_once(parent, list, is_it, make).await
+    }
+
+    async fn post_folder(&self, parent: Option<&str>, name: &str) -> Result<RemoteFolder> {
+        let url = match parent {
+            None => self.api.url(&["me", "mailFolders"]),
+            Some(id) => self.api.url(&["me", "mailFolders", id, "childFolders"]),
+        };
+        let folder = json!({ "displayName": name });
+        let request = Request::write(Method::POST, url, Some(folder));
+        let made: Value = self.api.json(&request).await?;
+        let row = Row::read(&made).ok_or_else(error::unreadable)?;
+        Ok(RemoteFolder {
+            parent: parent.map(str::to_owned),
+            ..RemoteFolder::new(row.id, name, None)
+        })
     }
 
     async fn new_place(&self) -> Result<Option<Followed>> {

@@ -113,6 +113,10 @@ pub struct JmapState {
     pub max_set: Option<usize>,
     /// `Mailbox/set` refuses to update these with this SetError type.
     pub refused_mailboxes: HashMap<String, String>,
+    /// `Mailbox/set` refuses to create with this SetError.
+    pub refuse_mailbox: Option<Value>,
+    /// The next `Mailbox/set` does its work, and the connection ends without an answer.
+    pub cut_mailbox_set: bool,
     /// By the number of the `Email/set` request, from 1.
     pub set_faults: HashMap<usize, SetFault>,
     /// The time before each API answer.
@@ -282,6 +286,8 @@ impl FakeJmap {
             refuse_set: None,
             max_set: None,
             refused_mailboxes: HashMap::new(),
+            refuse_mailbox: None,
+            cut_mailbox_set: false,
             set_faults: HashMap::new(),
             delay: Duration::ZERO,
             sets: 0,
@@ -543,6 +549,7 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
     }
     let sends = request_sends(&state.requests);
     let mut created = HashMap::new();
+    let sets_mailbox = calls.iter().any(|call| call[0] == "Mailbox/set");
     let submits = calls.iter().any(|c| c[0] == "EmailSubmission/set");
     let mut responses = Vec::new();
     for call in calls {
@@ -587,6 +594,9 @@ fn api(state: &mut JmapState, body: &[u8]) -> ResponseTemplate {
     if lists && let Some(change) = state.lists.change() {
         change(state);
     }
+    if sets_mailbox && std::mem::take(&mut state.cut_mailbox_set) {
+        return cut(answer);
+    }
     match fault {
         Some(SetFault::Cut) => cut(answer),
         _ => answer,
@@ -630,6 +640,30 @@ fn request_sends(requests: &[Value]) -> bool {
             .as_array()
             .is_some_and(|u| u.iter().any(|c| c == "urn:ietf:params:jmap:submission"))
     })
+}
+
+/// The new mailboxes by creation id, and the refusals. As Stalwart, a name that is there is
+/// `invalidProperties`, and only the values that the server chose are in the answer.
+fn create_mailboxes(state: &mut JmapState, wanted: &Value) -> (Value, Value) {
+    let (mut made, mut refused) = (json!({}), json!({}));
+    for (key, fields) in wanted.as_object().into_iter().flatten() {
+        let taken = (state.mailboxes.iter())
+            .any(|m| m["name"] == fields["name"] && m["parentId"] == fields["parentId"]);
+        let taken = taken.then(|| json!({ "type": "invalidProperties", "properties": ["name"] }));
+        if let Some(refusal) = state.refuse_mailbox.clone().or(taken) {
+            refused[key] = refusal;
+            continue;
+        }
+        let id = format!("made{}", state.mailboxes.len() + 1);
+        let mut mailbox = mailbox(&id, "", None);
+        mailbox["sortOrder"] = 0.into();
+        for (property, value) in fields.as_object().into_iter().flatten() {
+            mailbox[property] = value.clone();
+        }
+        state.mailboxes.push(mailbox);
+        made[key] = json!({ "id": id, "sortOrder": 0 });
+    }
+    (made, refused)
 }
 
 /// `created`: the ids of the objects this request made, by creation id (`#m` refers to `m`).
@@ -938,6 +972,7 @@ fn method(
         }
         "Mailbox/set" => {
             state.takes(args)?;
+            let (created, not_created) = create_mailboxes(state, &args["create"]);
             let mut updated = serde_json::Map::new();
             let mut not_updated = serde_json::Map::new();
             for (id, patch) in args["update"].as_object().cloned().unwrap_or_default() {
@@ -961,6 +996,8 @@ fn method(
             Ok(json!({
                 "accountId": ACCOUNT,
                 "newState": "m2",
+                "created": created,
+                "notCreated": not_created,
                 "updated": updated,
                 "notUpdated": not_updated,
             }))

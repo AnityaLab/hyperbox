@@ -777,9 +777,11 @@ impl Worker {
     async fn refresh_folders(&self) -> Result<HashMap<String, FolderId>> {
         let account = self.account;
         let mut remote = self.source.folders().await?;
+        let (now, new) = (tokio::time::Instant::now(), self.new_folders.clone());
         let (saved, changed) = self
             .db
             .call(move |s| {
+                new.complete(now, &mut remote);
                 let before = s.store.folders(account)?;
                 departed::note(s, account, &before, &remote)?;
                 s.queue.keep_hidden_changes(account, &before, &mut remote)?;

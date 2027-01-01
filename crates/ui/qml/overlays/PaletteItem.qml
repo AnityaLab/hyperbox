@@ -26,6 +26,10 @@ T.ItemDelegate {
     property bool current: false
     property bool off: false
     property string query
+    // The label has words of the app around the name ("Create “Acme”"): no part of it is marked.
+    property bool unmarked: false
+    // The choice was made and its work runs: a spinner takes the place of the icon.
+    property bool busy: false
     // The palette's active item: the raised selected fill and the accent bar.
     property bool active: false
     // Draws a state without input, for the gallery: hover | pressed.
@@ -83,8 +87,14 @@ T.ItemDelegate {
                 // .hb-pop sets --surface-pressed to surface-raised-selected.
                 color: Theme.surfaceRaisedSelected
             }
+            Spinner {
+                visible: control.busy
+                anchors.centerIn: parent
+                size: 12
+                decorative: true
+            }
             Icon {
-                visible: control.account === 0 && !control.person
+                visible: !(control.busy && Theme.motionScale > 0) && control.account === 0 && !control.person
                 anchors.centerIn: parent
                 name: control.iconName
                 size: 15
@@ -113,7 +123,7 @@ T.ItemDelegate {
                 anchors.verticalCenter: parent.verticalCenter
 
                 Repeater {
-                    model: control.parts(control.text, control.query)
+                    model: control.parts(control.text, control.unmarked ? "" : control.query)
                     // mark.hb-mark: the highlight fill, radius 2px, padding 0 1px. A disabled item
                     // shows no mark.
                     delegate: T.Control {

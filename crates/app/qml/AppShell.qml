@@ -689,7 +689,8 @@ AppFrame {
                 compose.showToast({ message: qsTr("Already in %1").arg(name), icon: "check" })
                 return
             }
-            root.offerUndo(asked === 1 ? qsTr("Moved to %1").arg(name) : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name),
+            root.offerUndo(folderCreation.takeNew(folder) ? qsTr("Moved %1 to the new folder %2").arg(root.threadCount(changed)).arg(name)
+                           : asked === 1 ? qsTr("Moved to %1").arg(name) : qsTr("Moved %1 to %2").arg(root.threadCount(changed)).arg(name),
                            "check", undo, thread, refused, true)
         }
     }
@@ -1017,6 +1018,15 @@ AppFrame {
         id: recentFolders
         accounts: root.nav.accounts
     }
+    readonly property alias folderCreation: folderCreation
+    FolderCreation {
+        id: folderCreation
+        shell: root
+        sidebarState: sidebarState
+    }
+    // The panel with the folders that is on screen now, or null.
+    readonly property Item folderPanel: overlay.visible ? sidebarOver.item
+        : docked && sidebarExpanded || compact && page === 0 ? sidebar : null
     // The sidebar's Outbox: its rows, but a send that counts down or leaves shows itself, not
     // here. A failed or queued one stays.
     readonly property var sidebarOutbox: Object.assign({}, nav.outbox, { count: Math.max(0, compose.outbox.length - compose.sends.quietCount) })
@@ -1278,10 +1288,37 @@ AppFrame {
     }
     // The commands of the folder on screen, for the palette: the same as in its menu.
     function folderMenuItems() {
-        return FolderCommands.of(folderRow).map(({ label, icon, command }) => ({ label, icon,
-            kbd: Keymap.hint("folders.hide"), run: () => runFolderCommand(scope, folderRow, command) }))
+        return FolderCommands.of(folderRow).map(({ label, icon, command }) => {
+            const run = () => runFolderCommand(scope, folderRow, command)
+            if (command.id !== "create") return { label, icon, command, kbd: Keymap.hint("folders.hide"), run }
+            const tip = sidebarState.offline(scope) ? sidebarState.offlineText : ""
+            return { label: qsTr("New folder inside %1…").arg(folderRow.label), icon, command, off: tip !== "", tip, run }
+        })
+    }
+    // "New folder" for the account on screen; where there is none, it asks for the place first.
+    readonly property var folderAccount: scopeAccount ?? (singleAccount ? nav.accounts[0] : null)
+    function newFolderItem() {
+        const at = folderAccount?.creates ? folderAccount : null
+        const tip = at && sidebarState.offline(at.id) ? sidebarState.offlineText : ""
+        return { label: at ? qsTr("New folder in %1…").arg(at.name) : qsTr("New folder…"), icon: "folder-plus",
+                 kbd: Keymap.hint("folders.create"), off: tip !== "", tip, run: () => newFolder(at) }
+    }
+    function newFolder(account, row = null) {
+        if (!account) return folderCreation.choose()
+        if (sidebarState.offline(account.id)) return compose.showToast({ message: qsTr("Connect to the internet to create a folder"), icon: "info" })
+        folderCreation.open(account.id, row)
+    }
+    // The key: inside the folder that has the focus in the panel.
+    function newFolderHere() {
+        const id = folderPanel?.focusFolder ?? -1
+        for (const account of id >= 0 ? nav.accounts : []) {
+            const row = account.rows.find(row => row.id === id)
+            if (row && folderCreation.takes(row)) return newFolder(account, row)
+        }
+        newFolder(folderAccount?.creates ? folderAccount : null)
     }
     function runFolderCommand(account, row, command) {
+        if (command.id === "create") return folderCreation.open(account, row)
         const hidden = command.id === "hide"
         hideFolders(account, row, command.folders, hidden)
         folderToasts.hidden(account, row, command.folders, hidden)
@@ -1301,9 +1338,11 @@ AppFrame {
     KeyAction { action: "mail.goFolders"; enabled: root.mailKeys; onActivated: root.focusFolders() }
     KeyAction {
         action: "folders.hide"
-        enabled: root.mailKeys && (root.folderRow?.menu ?? []).length > 0
-        onActivated: root.folderMenuItems()[0].run()
+        readonly property var command: (root.folderRow?.menu ?? []).find(command => command.id !== "create") ?? null
+        enabled: root.mailKeys && command !== null
+        onActivated: root.runFolderCommand(root.scope, root.folderRow, command)
     }
+    KeyAction { action: "folders.create"; enabled: root.mailKeys && root.nav.accounts.length > 0; onActivated: root.newFolderHere() }
     Instantiator {
         model: 9
         delegate: KeyAction {

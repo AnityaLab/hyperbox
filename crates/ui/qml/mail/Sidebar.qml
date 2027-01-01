@@ -63,7 +63,7 @@ T.Pane {
     readonly property var account: single ? accounts[0] : accounts.find(a => a.id === scopeAccount) ?? null
     // A menu of the panel is open.
     readonly property bool folderMenuOpen: tree.menuOpen
-    // The person hides or shows a folder: { account, key, hidden }, its key as in `openFolders`. A
+    // The person hides, shows or creates a folder: { account, key, hidden, made }, its key as in `openFolders`. A
     // new object for each time. The folder list that comes for it does not wait for the pointer.
     property var asked: null
 
@@ -73,12 +73,21 @@ T.Pane {
     signal accountToggled(int index, bool open)
     // Folders open or close: their keys in `openFolders`.
     signal branchToggled(real account, var keys, bool open)
-    // A command from the menu of a folder: one of `row.menu`.
+    // A command from the menu of a folder: one of `row.menu`. A null row: `create`, at the top level.
     signal folderCommand(real account, var row, var command)
 
     // The mailbox list's one Tab stop takes the focus (F6), else Compose.
     function focusCurrent(reason = Qt.TabFocusReason) {
         if (!tree.focusCurrent(reason)) compose.forceActiveFocus(reason)
+    }
+    // The focus is on a mailbox or a folder.
+    readonly property bool focusInside: tree.inside
+    // The id of that folder, -1 for anything else.
+    readonly property real focusFolder: tree.inside ? tree.at(tree.focusId)?.folder ?? -1 : -1
+    // False when the panel does not show this folder.
+    function focusOn(account, folder, reason = Qt.OtherFocusReason) {
+        tree.refresh()
+        return tree.focusLine("f:" + account + ":" + folder, true, reason)
     }
     function focusDestination(reason = Qt.TabFocusReason) { focusCurrent(reason) }
 

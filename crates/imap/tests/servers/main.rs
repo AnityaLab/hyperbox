@@ -2,6 +2,7 @@
 //! with a test certificate. No network, no real accounts.
 
 mod connect;
+mod create;
 mod delete_forever;
 mod deletes_many;
 mod hardening;

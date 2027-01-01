@@ -25,7 +25,32 @@ QtObject {
     // on screen shows no new mail (notifications.md C2).
     property var openAccounts: ({})
     readonly property var sidebarAccounts: nav.accounts.map(a => Object.assign({}, a, mailStatus.health(a), {
-        open: openAccounts[a.id] === true, new: lookedAt.includes(a.id) ? 0 : a.new ?? 0 }))
+        open: openAccounts[a.id] === true, new: lookedAt.includes(a.id) ? 0 : a.new ?? 0,
+        createOff: offline(a.id) ? offlineText : "", rows: withMaking(a) }))
+    readonly property string offlineText: qsTr("Connect to the internet to create a folder.")
+    property var offlineAccounts: mailStatus.syncStates.filter(s => s.state === "offline").map(s => s.id)
+    function offline(account) { return offlineAccounts.includes(account) }
+
+    // The new folders that wait for the server with no dialog open: { account, parent (the key of a
+    // row, or ""), name, id }. Each one has a row until the folder itself is in `nav`.
+    property var making: []
+    function withMaking(account) {
+        return making.filter(made => made.account === account.id).reduce((rows, made) => {
+            const at = rows.findIndex(row => rowKey(row) === made.parent), parent = rows[at] ?? null
+            if (made.parent !== "" && !parent) return rows
+            const beside = rows.filter(row => String(row.parent ?? "") === made.parent && row.folder !== "" && !row.category && !row.hidden)
+            if (beside.some(row => row.label === made.name)) return rows
+            // Before the next name; else after all that is inside the parent.
+            const next = beside.find(row => row.label.localeCompare(made.name) > 0)
+            let place = next ? rows.indexOf(next) : parent ? at + 1 : rows.length
+            if (!next && parent) while (place < rows.length && rows[place].depth > parent.depth) ++place
+            return rows.slice(0, place).concat({
+                key: "", id: made.id, folder: made.name, label: made.name, icon: "folder", depth: parent ? parent.depth + 1 : 0,
+                parent: made.parent, path: (parent?.path ?? []).concat(made.name), holdsMail: true, hidden: false, menu: [],
+                category: false, count: 0, making: true
+            }, rows.slice(place))
+        }, account.rows)
+    }
 
     // The folders that are open: { account id: { a row's key: true } }, where the key of a row is
     // its folder's id or its mailbox's key (`rowKey`), and "hidden" is the block of the hidden ones. Kept between runs in the settings file, with
@@ -69,7 +94,7 @@ QtObject {
         saved[markKey(entry)] = Object.keys(now)
         branches.open = JSON.stringify(saved)
     }
-    // The folder that the person hides or shows, for the panel (`Sidebar.asked`).
+    // The folder that the person hides, shows or creates, for the panel (`Sidebar.asked`).
     property var asked: null
     // Opens what this folder is in, so its row shows: a hidden one is in the block of the hidden ones.
     function reveal(account, folder) {

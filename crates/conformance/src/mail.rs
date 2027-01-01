@@ -102,6 +102,13 @@ pub struct Script {
     pub cut_hide: Option<Vec<String>>,
     /// Every `set_hidden` that the server got.
     pub hides: Vec<(String, bool)>,
+    /// Answers to `create_folder`, in order; `Ok` when none is left. The `apply` delay counts for
+    /// it too.
+    pub create_answers: VecDeque<Result<()>>,
+    /// Every `create_folder` that the server got.
+    pub creates: Vec<(Option<String>, String)>,
+    /// This many `folders` lists do not have the made Folders yet.
+    pub late_lists: usize,
     /// The next `apply` acts, then answers `Offline` (the answer was lost).
     pub lose_next_answer: bool,
     /// Answers to `sync` for one cursor, before `pages`.
@@ -539,14 +546,20 @@ impl MailSource for Fake {
             draft_mirror: !s.no_draft_mirror,
             body_on_demand: true,
             hide_folder: true,
+            create_folder: true,
         });
         Box::pin(std::future::ready(r))
     }
 
     fn folders(&self) -> BoxFuture<'_, Result<Vec<RemoteFolder>>> {
-        let r = self
-            .call("folders")
-            .map(|s| (s.folders.clone(), s.panic_on_folders, s.folders_delay));
+        let r = self.call("folders").map(|mut s| {
+            let mut folders = s.folders.clone();
+            if s.late_lists > 0 {
+                s.late_lists -= 1;
+                folders.retain(|f| !f.remote_id.starts_with("made:"));
+            }
+            (folders, s.panic_on_folders, s.folders_delay)
+        });
         Box::pin(async move {
             let (folders, panic, delay) = r?;
             assert!(!panic, "the fake source fails on purpose");
@@ -589,6 +602,28 @@ impl MailSource for Fake {
                 return Err(Error::Offline("connection lost".into()));
             }
             Ok(())
+        })
+    }
+
+    fn create_folder<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(async move {
+            let delay = self.call("create_folder")?.apply_delay;
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            let mut s = self.script();
+            s.creates.push((parent.map(str::to_owned), name.to_owned()));
+            s.create_answers.pop_front().unwrap_or(Ok(()))?;
+            let made = RemoteFolder {
+                parent: parent.map(str::to_owned),
+                ..folder(&format!("made:{}", s.creates.len()), name, None)
+            };
+            s.folders.push(made.clone());
+            Ok(made)
         })
     }
 
