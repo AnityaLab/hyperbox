@@ -462,6 +462,14 @@ impl MailSource for GmailSource {
         Box::pin(self.rename_label(folder, name))
     }
 
+    fn move_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RemoteFolder>> {
+        Box::pin(self.move_label(folder, parent))
+    }
+
     fn trash_folder<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<Option<RemoteFolder>>> {
         Box::pin(async move { self.delete_label(folder).await.map(|()| None) })
     }
