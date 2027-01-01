@@ -23,7 +23,7 @@ use crate::db::State;
 use crate::paths::{FolderPaths, Pair, Progress};
 
 /// Whether the ids of the folders are their paths.
-pub(super) fn has_paths(s: &State, account: AccountId) -> Result<bool> {
+pub(crate) fn has_paths(s: &State, account: AccountId) -> Result<bool> {
     let account = crate::local::account(s.store.as_ref(), account)?;
     Ok(matches!(account.mail.backend, MailBackend::Imap(_)))
 }

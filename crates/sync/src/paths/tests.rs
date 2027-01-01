@@ -293,6 +293,8 @@ fn the_jobs_and_what_is_finished_name_the_new_ids() {
     };
     let labels = json(&[label("Work/A", "Work"), label("Work2/A", "Work2")]).unwrap();
     insert(&s, "label_deletes", &[("labels", &labels)]);
+    let removal = json(&["Work", "Work/A", "Work2"]).unwrap();
+    insert(&s, "folder_removals", &[("folders", &removal)]);
 
     plan(
         &mut s,
@@ -332,6 +334,8 @@ fn the_jobs_and_what_is_finished_name_the_new_ids() {
     assert_eq!(kept.0.remote_id, "Home/1");
     let labels = json(&[label("Home/A", "Home"), label("Work2/A", "Work2")]).unwrap();
     assert_eq!(column(&s, "label_deletes", "labels"), [labels]);
+    let removal = json(&["Home", "Home/A", "Work2"]).unwrap();
+    assert_eq!(column(&s, "folder_removals", "folders"), [removal]);
 }
 
 /// The store knows a Folder `Work2` from before, which is gone on the server.

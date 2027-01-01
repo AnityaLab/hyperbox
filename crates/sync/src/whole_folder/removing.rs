@@ -428,10 +428,17 @@ fn finish(s: &mut State, account: AccountId, row: &Removal) -> Result<()> {
     }
     crate::departed::note(s, account, &before, &list)?;
     s.store.set_folders(account, &list)?;
+    // Where the id is the path, the next folder with the same name has it too.
+    if !crate::folder_moves::has_paths(s, account)? {
+        remember_gone(&mut s.queue, account, row);
+    }
+    s.queue.end_folder_removal(row.id)
+}
+
+fn remember_gone(queue: &mut Queue, account: AccountId, row: &Removal) {
     let now = Instant::now();
     let gone = row.folders.iter().map(|id| (account, now, id.clone()));
-    s.queue.removed.0.extend(gone);
-    s.queue.end_folder_removal(row.id)
+    queue.removed.0.extend(gone);
 }
 
 impl Worker {
@@ -518,7 +525,7 @@ impl Worker {
     /// [`crate::Engine::folder_contents`].
     pub(crate) async fn folder_contents(&self, folder: FolderId) -> Result<FolderContents> {
         // An email that a job deletes between the list and the store is in neither.
-        let _reads = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await?;
         let _changes = self.changes_too().await;
         Ok(self.tree(folder).await?.contents())
     }
@@ -526,7 +533,7 @@ impl Worker {
     /// [`crate::Engine::delete_folder_forever`].
     pub(crate) async fn delete_folder_forever(&self, contents: &FolderContents) -> Result<()> {
         let account = self.account;
-        let _reads = self.foreground_gate().await;
+        let _reads = self.foreground_gate().await?;
         let _changes = self.changes_too().await;
         let mut tree = self.tree(contents.folder).await?;
         let Seen { folders, emails } = &*contents.seen;

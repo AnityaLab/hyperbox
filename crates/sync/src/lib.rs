@@ -2050,8 +2050,8 @@ impl Engine {
     /// Deletes a Folder with all that is inside: at once in the store, then on the server. A
     /// provider with real folders moves it into Trash. Labels (Gmail) go for good, and where Trash
     /// takes no folder the emails go there and the folder goes for good ([`DeleteWay`]): the first
-    /// request of these two waits for [`Self::end_folder_undo`]. An error says that this folder has to stay,
-    /// and nothing changed.
+    /// request of these two waits for [`Self::end_folder_undo`]. An error says that this folder has
+    /// to stay, and nothing changed.
     pub async fn delete_folder(
         &self,
         account: AccountId,

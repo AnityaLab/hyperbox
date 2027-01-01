@@ -42,7 +42,7 @@ use crate::label_deletes::has_labels;
 use crate::new_folders::as_remote;
 use crate::queue::{Db as _, Queue, json};
 
-pub(crate) use by_path::sent_by_path;
+pub(crate) use by_path::{has_paths, sent_by_path};
 pub use groups::{DeleteWay, way};
 pub(crate) use groups::{
     RELEASE_ALL, SCHEMA as SCHEMA_29, next_due as next_round_due, release, release_name,
@@ -445,7 +445,7 @@ fn claim(s: &State, account: AccountId, now: Option<i64>) -> Result<Option<Claim
 /// Whether a move can stop in the middle: some of the labels or of the paths have the new place,
 /// and some the old one.
 fn in_steps(s: &State, account: AccountId) -> Result<bool> {
-    Ok(has_labels(s, account)? || by_path::has_paths(s, account)?)
+    Ok(has_labels(s, account)? || has_paths(s, account)?)
 }
 
 /// The server can have half of it.
