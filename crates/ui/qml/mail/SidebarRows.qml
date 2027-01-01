@@ -16,6 +16,11 @@ import Hyperbox.Ui
 //     kept: it is the open folder behind a closed one
 //     count, sum, strong, words: its number, and how the name and a screen reader say it
 //     cut: its guide lines from this level on end here
+// Hidden folders are not in the tree: a quiet line after the folders of the account has them, in the
+// order of the list, each with the folders around it before its name. That line is a "row" with the
+// key "hidden", and so are its rows, with the id "x:…". A hidden folder around one that shows also
+// keeps its place in the tree, as a folder without mail. A "group" has `hidden`, how many there are,
+// and `hiddenOpen`.
 QtObject {
     id: root
 
@@ -43,38 +48,45 @@ QtObject {
     // ---- The folders of an account as a tree, made once for each list of rows.
     property var trees: ({})
 
-    // { nodes: [node], byKey: Map, top: [node], own: the unread mail in the account's own folders }
+    // { nodes: [node], byKey: Map, top: [node], own: the unread mail in the account's own folders,
+    // hidden: [node] }. `top` and a node's `kids` have only the folders that the tree shows.
     function tree(account) {
         const rows = account.rows ?? []
         const made = trees[account.id]
         if (made && (made.rows === rows || newCounts(made, rows))) return made
         const byKey = new Map()
         const nodes = rows.map(row => {
-            const folder = row.folder !== ""
+            const folder = row.folder !== "", hidden = row.hidden === true
+            const place = account.id + ":" + (folder ? row.id : row.key)
             const node = {
-                id: "f:" + account.id + ":" + (folder ? row.id : row.key), key: folder ? String(row.id) : row.key,
+                // The line to choose it from, and its line in the tree.
+                id: (hidden ? "x:" : "f:") + place, line: "f:" + place, key: folder ? String(row.id) : row.key,
                 account: account.id, row, folder, parent: null, kids: [], level: row.depth ?? 0,
                 // Mail that nobody has to read: its unread number is not shown.
                 calm: !folder && row.key !== "inbox",
                 // Trash and Spam, and what is inside them.
                 thrown: !folder && (row.key === "trash" || row.key === "spam"),
-                own: folder ? Math.max(0, row.count) : 0, inside: 0
+                hidden, shows: !hidden, own: unreadOf(row), inside: 0
             }
             byKey.set(node.key, node)
             return node
         })
-        const top = []
         for (const node of nodes) {
             node.parent = byKey.get(String(node.row.parent ?? "")) ?? null
-            if (node.parent) {
-                node.parent.kids.push(node)
-                node.thrown = node.thrown || node.parent.thrown
-            } else {
-                top.push(node)
-            }
+            node.thrown = node.thrown || (node.parent?.thrown ?? false)
         }
-        return trees[account.id] = sum({ rows, nodes, byKey, top, own: 0 })
+        // A folder is after the ones around it.
+        for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i].shows && nodes[i].parent) nodes[i].parent.shows = true
+        const shown = nodes.filter(node => node.shows)
+        for (const node of shown) node.parent?.kids.push(node)
+        return trees[account.id] = sum({
+            rows, nodes, byKey, own: 0, top: shown.filter(node => !node.parent),
+            // One without mail has nothing to open.
+            hidden: nodes.filter(node => node.hidden && node.row.holdsMail !== false)
+        })
     }
+    // The number of a mailbox is the account's, and a hidden folder has none.
+    function unreadOf(row) { return row.folder !== "" && !row.hidden ? Math.max(0, row.count) : 0 }
     // The unread mail inside each folder, and in the account's own folders.
     function sum(tree) {
         tree.own = 0
@@ -92,12 +104,13 @@ QtObject {
         for (let i = 0; i < rows.length; i++) {
             const row = rows[i], old = nodes[i].row
             if (row.id !== old.id || row.key !== old.key || row.parent !== old.parent || row.label !== old.label
-                || row.holdsMail !== old.holdsMail || row.icon !== old.icon || row.folder !== old.folder) return false
+                || row.holdsMail !== old.holdsMail || row.icon !== old.icon || row.folder !== old.folder
+                || (row.hidden === true) !== nodes[i].hidden) return false
         }
         rows.forEach((row, i) => {
             const node = nodes[i]
             node.row = row
-            node.own = node.folder ? Math.max(0, row.count) : 0
+            node.own = unreadOf(row)
             node.inside = 0
         })
         tree.rows = rows
@@ -106,6 +119,9 @@ QtObject {
     }
     function node(account, key) { return account ? tree(account).byKey.get(String(key)) ?? null : null }
     function hasFolders(account) { return (account.rows ?? []).some(row => row.folder !== "") }
+    // The hidden folders that the account's line has. In a group not those in Trash and Spam, which
+    // are not there at all.
+    function hiddenOf(account) { return tree(account).hidden.filter(node => root.account || !node.thrown) }
     // The keys of a node and of all the folders inside it that have folders inside.
     function branchesOf(node, keys = []) {
         if (node.kids.length) keys.push(node.key)
@@ -127,9 +143,10 @@ QtObject {
             const own = top.filter(node => node.folder)
             // `listed` is false until the server has sent the folder list once.
             const waits = account.listed === false && !own.length
-            if (own.length || waits) lines.push({ id: "label", kind: "label", size: labelSize })
+            if (own.length || waits || hiddenOf(account).length) lines.push({ id: "label", kind: "label", size: labelSize })
             if (waits) lines.push({ id: "wait", kind: "wait", size: waitRows * rowSize })
             walkOwn(lines, account, own, edge, "")
+            hiddenRows(lines, account, edge, "")
             outboxRows(lines, s.scopeAccount)
         } else {
             const inbox = accounts.reduce((n, a) => n + (a.unified === false ? 0 : a.unread ?? 0), 0)
@@ -153,11 +170,13 @@ QtObject {
     function group(lines, account, index) {
         const id = "g:" + account.id, open = account.open ?? false, unread = tree(account).own
         const count = sidebar.countUnread ? unread : 0
-        lines.push({ id, kind: "group", size: headSize, account: account.id, index, name: account.name, up: "", branch: true, open, strong: unread > 0, count })
+        lines.push({ id, kind: "group", size: headSize, account: account.id, index, name: account.name, up: "", branch: true, open, strong: unread > 0, count,
+            hidden: hiddenOf(account).length, hiddenOpen: isOpen(account.id, "hidden") })
         const from = lines.length
         lines.push({ id: "p:" + id, kind: "gap", size: 1 })
         if (open) {
             walkOwn(lines, account, groupTop(account), groupEdge, id)
+            hiddenRows(lines, account, groupEdge, id)
         } else {
             const kept = keptIn(node => node.account === account.id && !node.thrown)
             // A mailbox without folders inside has no row in a group.
@@ -173,22 +192,36 @@ QtObject {
             if (node.row.category && nodes[i + 1] && !nodes[i + 1].row.category) lines.push({ id: "c:" + account.id, kind: "gap", size: 7 })
         })
     }
+    // The quiet line of the hidden folders, and the folders under it while it is open. Closed, only
+    // the open folder keeps its row.
+    function hiddenRows(lines, account, base, up) {
+        const nodes = hiddenOf(account), n = nodes.length
+        if (!n) return
+        const id = "h:" + account.id, open = isOpen(account.id, "hidden")
+        const name = open ? qsTr("Hidden folders") : n === 1 ? qsTr("Show 1 hidden folder") : qsTr("Show %1 hidden folders").arg(n)
+        mailbox(lines, account.id, "hidden", name, "eye-off", { id, mailbox: "", up, pad: base, base, branch: true, open, bare: true })
+        const kept = open ? null : keptIn(node => nodes.includes(node))
+        for (const node of open ? nodes : kept ? [kept] : [])
+            lines.push(line(account, node, 1, base, id, { kept: !open, bare: false, alone: true, lead: node.row.path.slice(0, -1) }))
+    }
     function walk(lines, account, node, level, base, up) {
         const branch = node.kids.length > 0, open = branch && isOpen(account.id, node.key)
         const lead = level > deepest ? node.row.path.slice(-2, -1) : []
-        lines.push(line(account, node, level, base, up, { branch, open, lead }))
+        lines.push(line(account, node, level, base, up, Object.assign({ branch, open, lead },
+            // It is chosen from its row among the hidden ones.
+            node.hidden ? { id: node.line, folder: -1, bare: true } : {})))
         if (open) {
-            for (const kid of node.kids) walk(lines, account, kid, level + 1, base, node.id)
+            for (const kid of node.kids) walk(lines, account, kid, level + 1, base, node.line)
         } else if (branch) {
-            const kept = keptIn(other => within(other, node))
+            const kept = keptIn(other => !other.hidden && within(other, node))
             if (!kept) return
             const way = kept.row.path.slice(node.row.path.length, -1)
-            lines.push(line(account, kept, level + 1, base, node.id, {
+            lines.push(line(account, kept, level + 1, base, node.line, {
                 kept: true, lead: way.length || level + 1 <= deepest ? way : kept.row.path.slice(-2, -1) }))
         }
     }
     function line(account, node, level, base, up, more) {
-        const s = sidebar, row = node.row, closed = node.kids.length > 0 && !more.open && !more.kept
+        const s = sidebar, row = node.row, closed = node.kids.length > 0 && !more.open && !more.kept && !more.alone
         const own = !node.folder && row.key === "inbox" ? account.unread ?? 0 : node.own
         const inside = closed ? node.inside : 0
         let count = 0
@@ -246,7 +279,8 @@ QtObject {
     // Every folder that the panel can show, top to bottom, also in the closed ones.
     function nodes() {
         const inside = nodes => [].concat(...nodes.map(node => [node].concat(inside(node.kids))))
-        return account ? tree(account).nodes : [].concat(...accounts.map(entry => inside(groupTop(entry))))
+        return [].concat(...(account ? [account] : accounts).map(entry =>
+            inside(account ? tree(entry).top : groupTop(entry)).filter(node => !node.hidden).concat(hiddenOf(entry))))
     }
     function nodeCount() { return account ? tree(account).nodes.length : accounts.reduce((n, entry) => n + tree(entry).nodes.length, 4) }
 

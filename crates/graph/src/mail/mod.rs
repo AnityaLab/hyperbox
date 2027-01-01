@@ -124,6 +124,7 @@ impl MailSource for GraphMail {
             server_search: false,
             draft_mirror: true,
             body_on_demand: true,
+            hide_folder: false,
         })))
     }
 

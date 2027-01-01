@@ -776,12 +776,13 @@ impl Worker {
     /// The server's Folders into the store; returns remote id → local id.
     async fn refresh_folders(&self) -> Result<HashMap<String, FolderId>> {
         let account = self.account;
-        let remote = self.source.folders().await?;
+        let mut remote = self.source.folders().await?;
         let (saved, changed) = self
             .db
             .call(move |s| {
                 let before = s.store.folders(account)?;
                 departed::note(s, account, &before, &remote)?;
+                s.queue.keep_hidden_changes(account, &before, &mut remote)?;
                 let saved = s.store.set_folders(account, &remote)?;
                 let mut by_id = saved.clone();
                 by_id.sort_by_key(|f| f.id.0);

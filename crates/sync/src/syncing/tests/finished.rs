@@ -824,7 +824,7 @@ fn an_older_queue_file_keeps_its_changes_and_notes_the_next_ones() {
     hold(&mut w, "Archive");
     w.change(star("m2", true));
     let conn = &w.s.queue.conn;
-    conn.execute_batch("DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; PRAGMA user_version = 19;")
+    conn.execute_batch("DROP TABLE hidden_changes; DROP TABLE folder_changes; DROP TABLE folder_change_items; DROP TABLE finished; PRAGMA user_version = 19;")
         .unwrap();
     let old = "UPDATE actions SET job = replace(job, ',\"found\":false', '')";
     conn.execute(old, []).unwrap();
@@ -839,6 +839,37 @@ fn an_older_queue_file_keeps_its_changes_and_notes_the_next_ones() {
     w.save_asked(vec![inbox(2)], asked);
     assert_eq!(w.shown("m2"), Some((true, vec!["INBOX"])));
     assert_eq!((w.start(), w.kept()), (1, 1));
+}
+
+/// A queue file from before the hidden folders, with two changes that wait.
+#[test]
+fn a_queue_file_without_the_hidden_folders_keeps_what_waits() {
+    let mut w = world();
+    w.save(vec![inbox(1), inbox(2)]);
+    w.change(mv("m1", &["Archive"], &["INBOX"]));
+    w.change(star("m2", true));
+    let jobs = |w: &World| -> Vec<(i64, String, String)> {
+        let conn = &w.s.queue.conn;
+        let mut rows = conn
+            .prepare("SELECT id, job, state FROM actions ORDER BY id")
+            .unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = jobs(&w);
+    assert_eq!(before.len(), 2);
+    let conn = &w.s.queue.conn;
+    conn.execute_batch("DROP TABLE hidden_changes; PRAGMA user_version = 21;")
+        .unwrap();
+    w.restart();
+    assert_eq!(jobs(&w), before);
+    let conn = &w.s.queue.conn;
+    let hides: i64 = conn
+        .query_row("SELECT count(*) FROM hidden_changes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(hides, 0);
 }
 
 /// How the fake server of the random run answers.

@@ -41,6 +41,8 @@ Item {
 
     // The branch at this line opens or closes; `keys` are the folders to change.
     signal branchToggled(real account, var keys, bool open)
+    // A choice in the menu of a folder: its row, and the command of it.
+    signal folderCommand(real account, var row, var command)
 
     function at(id) { return order.has(id) ? lines[order.get(id)] : null }
     // A line that takes the focus.
@@ -69,6 +71,7 @@ Item {
         function onCountUnreadChanged() { tree.renew() }
         function onUnifiedChanged() { tree.renew() }
         function onOutboxChanged() { tree.renew() }
+        function onAskedChanged() { tree.asked = tree.sidebar.asked }
     }
     onBusyChanged: {
         // A pointer that leaves gives up the rows that stayed and the lines that waited.
@@ -89,6 +92,11 @@ Item {
     property bool own: false
     // The line whose arrow moves by a key: the scroll goes with it.
     property string opener
+    // The person hides or shows a folder (`Sidebar.asked`), until the rows have it. `landed` is the
+    // same one while the lines change for it, and `goal` the line that comes on screen then.
+    property var asked: null
+    property var landed: null
+    property string goal
 
     function refresh() {
         if (!stale) return
@@ -101,7 +109,8 @@ Item {
         const nextOrder = new Map()
         next.forEach((line, i) => nextOrder.set(line.id, i))
         const choice = rows.choice()
-        const chosen = choice !== selected && !own
+        const chosen = choice !== selected && !own && !landed
+        goal = landed && !landed.hidden ? rows.node(rows.accounts.find(a => a.id === landed.account), landed.key)?.id ?? "" : ""
         selected = choice
         view = now
 
@@ -115,7 +124,9 @@ Item {
         if (moving && alike(next, moving.before)) return turnBack(next, nextOrder)
         settle()
         const moved = !alike(next, lines)
-        const focused = inside && !nextOrder.has(focusId) ? heir(focusId, nextOrder) : ""
+        const holder = menu.lineId !== "" ? menu.lineId : inside ? focusId : ""
+        const reason = slots.get(holder)?.face.focusReason
+        const focused = holder !== "" && !nextOrder.has(holder) ? heir(holder, next, nextOrder) : ""
         const old = { lines, places, order }
         const from = flickable.contentY
         const first = same && from > 0 ? anchor() : null
@@ -128,9 +139,15 @@ Item {
             else if (moved && first && nextOrder.has(first.id)) scrollTo(places[nextOrder.get(first.id)] - first.off)
             startAt = 0
             if (chosen) reach(selected)
+            else if (goal !== "") reach(goal)
             place()
         }
-        if (focused !== "") focusLine(focused, false)
+        if (landed) flash(landed.hidden ? "h:" + landed.account : goal)
+        landed = null
+        if (focused === "") return
+        // An open menu looks after the focus when it closes.
+        if (menu.lineId !== "") menu.lineId = focused
+        else focusLine(focused, false, reason)
     }
     // Where the first lines start (the overlay's panel is new each time it opens).
     property real startAt: 0
@@ -159,8 +176,18 @@ Item {
         const last = lines.length - 1
         return last < 0 ? 0 : places[last] + lines[last].size + below
     }
-    // The line that takes the focus of one that goes: the closest one around it.
-    function heir(id, nextOrder) {
+    // The line that takes the focus of one that goes: the closest one around it. For a folder that
+    // the person hides it is the next one, and for one that is back its own line.
+    function heir(id, next, nextOrder) {
+        if (landed && !landed.hidden && goal !== "") return goal
+        if (landed) {
+            const from = order.get(id), line = lines[from]
+            const up = next[nextOrder.get(line?.up)]
+            if (up?.kind === "row" && !up.branch) return up.id
+            const stays = line => stops(line) && nextOrder.has(line.id)
+            const close = line && (lines.slice(from + 1).find(stays) ?? lines.slice(0, from).reverse().find(stays))
+            if (close) return close.id
+        }
         for (let line = at(id); line && line.up; line = at(line.up)) if (nextOrder.has(line.up)) return line.up
         return nextOrder.has(rows.choice()) ? rows.choice() : ""
     }
@@ -210,11 +237,16 @@ Item {
             if (!before) calm = false
             if (!before || seen === fresh && !held[account.id]) return account
             if (sameFolders(before.rows ?? [], fresh)) return account
-            const mayWait = busy && !release && (before.rows ?? []).some(row => row.folder !== "")
+            const own = asked?.account === account.id
+            if (own) {
+                landed = asked
+                asked = null
+            }
+            const mayWait = busy && !release && !own && (before.rows ?? []).some(row => row.folder !== "")
                 && !(account.id === sidebar.selectedAccount && sidebar.selectedFolder >= 0
                     && !rows.node(before, sidebar.selectedFolder))
             if (!mayWait) {
-                calm = false
+                calm = calm && own
                 return account
             }
             const shown = held[account.id]?.fresh === fresh ? before.rows : withNumbers(before.rows, fresh)
@@ -229,7 +261,8 @@ Item {
     function sameFolders(a, b) {
         if (a === b) return true
         return a.length === b.length && a.every((row, i) => row.id === b[i].id && row.key === b[i].key
-            && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail)
+            && row.label === b[i].label && row.parent === b[i].parent && row.holdsMail === b[i].holdsMail
+            && (row.hidden === true) === (b[i].hidden === true))
     }
     function withNumbers(shown, fresh) {
         const now = new Map(fresh.map(row => [row.key + row.id, row]))
@@ -398,6 +431,9 @@ Item {
             let last = i
             while (lines[last + 1] && !old.order.has(lines[last + 1].id)) last++
             if (last > i) need = Math.max(0, Math.min(places[last] + lines[last].size + 8 - from - height, places[i] - above - from))
+        } else if (order.has(goal)) {
+            const i = order.get(goal)
+            need = Math.max(places[i] + lines[i].size + below - height, Math.min(from, places[i] - above)) - from
         }
         const to = Math.min(from + need, Math.max(0, end - height))
         const top = Math.min(from, to), edge = Math.max(from, to) + height
@@ -575,7 +611,7 @@ Item {
             if (all) for (let i = 0; i < sidebar.accounts.length; i++) sidebar.accountToggled(i, open)
             else sidebar.accountToggled(line.index, open)
         } else {
-            branchToggled(line.account, all ? rows.branchesOf(line.node) : [line.key], open)
+            branchToggled(line.account, all && line.node ? rows.branchesOf(line.node) : [line.key], open)
         }
         refresh()
         own = false
@@ -593,6 +629,90 @@ Item {
         own = false
     }
 
+    // The hidden folders of a group show or go: the group opens with them.
+    function toggleHidden(id, open) {
+        const line = at(id)
+        own = true
+        branchToggled(line.account, ["hidden"], open)
+        if (open) sidebar.accountToggled(line.index, true)
+        refresh()
+        own = false
+    }
+
+    // ---- The menu of a folder, and of the line of the hidden ones. Nothing opens on a line without
+    // a command.
+    Loader {
+        id: menu
+        // The line that the menu is about, "" without one.
+        property string lineId
+        property bool byKey: false
+        // The line gets the focus when the menu closes. When the mouse opened it while the focus was
+        // outside the tree, Qt gives the focus back: a click in the panel does not take it from the list.
+        property bool focuses: false
+        active: false
+        sourceComponent: Menu {
+            id: card
+            property var items: []
+            onClosed: {
+                const id = menu.lineId
+                menu.lineId = ""
+                tree.menuOpen = false
+                if (menu.focuses) tree.focusLine(id, false, menu.byKey ? Qt.TabFocusReason : Qt.PopupFocusReason)
+            }
+            Instantiator {
+                model: card.items
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData.label
+                    icon.name: modelData.icon
+                    checkable: modelData.checked !== undefined
+                    checked: modelData.checked ?? false
+                    onTriggered: modelData.run()
+                }
+                onObjectAdded: (index, item) => card.insertItem(index, item)
+                onObjectRemoved: (index, item) => card.removeItem(item)
+            }
+        }
+    }
+    // `point`: where the pointer is in the row, null for a key.
+    function openMenu(id, point) {
+        const line = at(id)
+        if (line?.kind !== "row") return
+        const items = line.key === "hidden"
+            ? [{ label: qsTr("Show hidden folders"), icon: "eye", checked: line.open, run: () => toggle(id) }]
+            : FolderCommands.of(line.row).map(({ label, icon, command }) => ({ label, icon, run: () => folderCommand(line.account, line.row, command) }))
+        if (!items.length) return
+        menu.active = true
+        menu.item.items = items
+        menu.lineId = id
+        menu.byKey = !point
+        menu.focuses = menu.byKey || inside
+        menuOpen = true
+        const row = slots.get(id).face
+        if (point) menu.item.popup(row, point.x, point.y)
+        else menu.item.popupFromKeyboard(row)
+    }
+
+    // ---- The line that a command changed answers once: its hover fill, which goes again.
+    property string flashed
+    property real glow: 0
+    SequentialAnimation {
+        id: answer
+        PropertyAction { target: tree; property: "glow"; value: 1 }
+        PauseAnimation { duration: Theme.duration.settle * 0.7 }
+        NumberAnimation {
+            target: tree; property: "glow"; to: 0
+            duration: Theme.duration.settle * 1.3
+            easing.type: Easing.BezierSpline
+            easing.bezierCurve: Theme.easing.standard
+        }
+    }
+    function flash(id) {
+        if (reduced || !order.has(id)) return
+        flashed = id
+        answer.restart()
+    }
+
     // ---- The keys. The tree is one Tab stop: the line with the focus, else the open mailbox.
     property string focusId
     property bool inside: false
@@ -606,7 +726,10 @@ Item {
         if (scroll) reach(id)
         focusId = id
         if (!moving) place()
-        slots.get(id).face.forceActiveFocus(reason)
+        const face = slots.get(id).face
+        // Qt keeps the old reason of a row that has the focus already.
+        if (face.activeFocus) face.focusReason = reason
+        else face.forceActiveFocus(reason)
         return true
     }
     function focusCurrent(reason) { return focusLine(tabStop, true, reason) }
@@ -620,10 +743,13 @@ Item {
     // The keys of the tree go before the shortcuts of the mail page.
     function wants(event) {
         return event.modifiers & (Qt.ControlModifier | Qt.MetaModifier) ? false
-            : keyNames.has(event.key) || letters !== "" && (event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace) || letterOf(event) !== ""
+            : keyNames.has(event.key) || asksMenu(event) || letters !== "" && (event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace) || letterOf(event) !== ""
     }
     readonly property var keyNames: new Set([Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End, Qt.Key_Left, Qt.Key_Right,
         Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space])
+    function asksMenu(event) {
+        return event.key === Qt.Key_Menu || event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier) !== 0
+    }
     // A letter of a folder's name; "/" and "?" stay the page's own, a space needs a letter before it.
     function letterOf(event) {
         const text = event.text
@@ -646,6 +772,11 @@ Item {
         if (letters !== "" && event.key === Qt.Key_Escape) {
             event.accepted = true
             return endFind()
+        }
+        if (asksMenu(event)) {
+            event.accepted = true
+            endFind()
+            return openMenu(id, null)
         }
         if (!keyNames.has(event.key)) return
         event.accepted = true
@@ -729,7 +860,8 @@ Item {
     function reveal(node) {
         own = true
         const keys = []
-        for (let up = node.parent; up; up = up.parent) keys.push(up.key)
+        if (node.hidden) keys.push("hidden")
+        else for (let up = node.parent; up; up = up.parent) keys.push(up.key)
         if (keys.length) branchToggled(node.account, keys, true)
         const group = at("g:" + node.account)
         if (group && !group.open) sidebar.accountToggled(group.index, true)
@@ -773,6 +905,13 @@ Item {
             id: slot
             kind: "row"
             face: row
+            Rectangle {
+                visible: tree.glow > 0 && slot.lineId === tree.flashed
+                anchors.fill: row
+                radius: Theme.radiusMd
+                color: tree.sidebar.island ? Theme.surfaceHover : Theme.navHover
+                opacity: tree.glow
+            }
             SidebarItem {
                 id: row
                 // The row in `Mailboxes.json`, for tests.
@@ -783,6 +922,7 @@ Item {
                 onIsland: tree.sidebar.island
                 still: slot.still
                 hushed: slot.hushed
+                isMenuOpen: slot.lineId !== "" && slot.lineId === menu.lineId
                 focusPolicy: slot.stop || activeFocus ? Qt.TabFocus : Qt.NoFocus
                 icon.name: line?.icon ?? ""
                 text: line?.name ?? ""
@@ -819,6 +959,10 @@ Item {
                 // The second click of a double click does nothing.
                 onDoubleClicked: {}
                 onArrowClicked: all => tree.toggle(slot.lineId, all)
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: eventPoint => tree.openMenu(slot.lineId, eventPoint.position)
+                }
                 Keys.onShortcutOverride: event => { event.accepted = tree.wants(event) }
                 Keys.onPressed: event => tree.key(event, slot.lineId)
             }
@@ -871,7 +1015,10 @@ Item {
                 onMenuOpenChanged: tree.menuOpen = menuOpen
                 onFocusChanged: slot.focusMoved()
                 onActiveFocusChanged: tree.inside = activeFocus
+                hiddenFolders: line?.hidden ?? 0
+                hiddenOpen: line?.hiddenOpen ?? false
                 onSwitched: (open, all) => tree.toggleTo(slot.lineId, open, all)
+                onHiddenSwitched: open => tree.toggleHidden(slot.lineId, open)
                 Keys.onShortcutOverride: event => { event.accepted = tree.wants(event) }
                 Keys.onPressed: event => tree.key(event, slot.lineId)
             }

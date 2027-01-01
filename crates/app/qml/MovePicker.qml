@@ -7,9 +7,8 @@ import Hyperbox
 CommandPalette {
     id: picker
 
-    // The threads, and what is true of all of them: `folders` ({ id, path, role, off,
-    // label }, in
-    // the order of the panel) and `accountName`.
+    // The threads, and what is true of all of them: `folders` ({ id, path, role, hidden,
+    // off, label }, in the order of the panel) and `accountName`.
     property var rows: []
     property var facts: null
     // The rows are the selection's.
@@ -57,14 +56,14 @@ CommandPalette {
             label: folder.path[folder.path.length - 1], path: folder.path, marks,
             icon: icons[folder.role] ?? "folder", folderId: folder.id,
             current: present.includes(folder.id), off: off !== "",
-            side: off === "readOnly" ? qsTr("Read only") : off === "unopened" ? qsTr("Does not open") : "",
+            side: off === "readOnly" ? qsTr("Read only") : off === "unopened" ? qsTr("Does not open") : folder.hidden ? qsTr("Hidden") : "",
             tip: off === "readOnly" ? qsTr("You can only read this folder.")
                 : off === "unopened" ? qsTr("Hyperbox cannot open this folder.") : ""
         }
     }
     // Sent and Drafts take no mail: they show only when the person types their name, to say so.
     function idle() {
-        const places = folders.filter(f => f.off !== "never")
+        const places = folders.filter(f => f.off !== "never" && !f.hidden)
         const used = recent.map(id => places.find(f => f.id === id))
             .filter(f => f && !isBin(f) && f.off === "" && !present.includes(f.id)).slice(0, 5)
         const rest = places.filter(f => !isBin(f) && !used.includes(f))

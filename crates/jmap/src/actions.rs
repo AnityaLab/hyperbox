@@ -183,7 +183,7 @@ fn read(answer: &Value, part: &[Update<'_>], results: &mut Results) {
         } else {
             match answer["notUpdated"].get(one.id) {
                 Some(refusal) if refusal["type"] == "notFound" => Ok(Applied::Unchanged),
-                Some(refusal) => Err(set_error(refusal)),
+                Some(refusal) => Err(error::from_set("Email/set", refusal)),
                 None => Err(unnamed.get_or_insert_with(error::unreadable).clone()),
             }
         };
@@ -248,7 +248,7 @@ fn deleted(answer: &Value, id: &str) -> Result<Applied> {
         .or_else(|| answer["notUpdated"].get(id));
     match refusal {
         Some(refusal) if refusal["type"] == "notFound" => Ok(Applied::Gone),
-        Some(refusal) => Err(set_error(refusal)),
+        Some(refusal) => Err(error::from_set("Email/set", refusal)),
         None => Err(error::unreadable()),
     }
 }
@@ -287,7 +287,7 @@ pub(crate) async fn append(api: &Api, folder: &str, raw: &[u8], flags: Flags) ->
     if answer["created"].get("m").is_some() {
         return Ok(());
     }
-    Err(set_error(&answer["notCreated"]["m"]))
+    Err(error::from_set("Email/set", &answer["notCreated"]["m"]))
 }
 
 /// The keywords that change, as patch paths; `null` removes one.
@@ -342,19 +342,6 @@ async fn trash(api: &Api, lane: Lane) -> Result<String> {
     Ok(id.to_owned())
 }
 
-/// A refused update (a SetError, RFC 8620 §5.3). Only `rateLimit` (RFC 8621 §7.5) can work
-/// later; every other refusal fails again the same way.
-fn set_error(refusal: &Value) -> Error {
-    let kind = refusal["type"].as_str().unwrap_or("");
-    if kind == "rateLimit" {
-        return Error::Server {
-            message: "the JMAP server asked Hyperbox to wait".into(),
-            retry_after: None,
-        };
-    }
-    error::from_method("Email/set", &json!({ "type": kind }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +376,7 @@ mod tests {
     #[test]
     fn set_errors_map_to_what_the_app_does() {
         assert!(matches!(
-            set_error(&json!({ "type": "rateLimit" })),
+            error::from_set("Email/set", &json!({ "type": "rateLimit" })),
             Error::Server { .. }
         ));
         for kind in [
@@ -400,7 +387,10 @@ mod tests {
             "x",
         ] {
             assert!(
-                matches!(set_error(&json!({ "type": kind })), Error::Rejected(_)),
+                matches!(
+                    error::from_set("Email/set", &json!({ "type": kind })),
+                    Error::Rejected(_)
+                ),
                 "{kind}"
             );
         }

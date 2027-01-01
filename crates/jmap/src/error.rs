@@ -128,6 +128,19 @@ pub(crate) fn from_method(method: &str, args: &Value) -> Error {
     }
 }
 
+/// A refused update (a SetError, RFC 8620 §5.3). Only `rateLimit` (RFC 8621 §7.5) can work
+/// later; every other refusal fails again the same way.
+pub(crate) fn from_set(method: &str, refusal: &Value) -> Error {
+    let kind = refusal["type"].as_str().unwrap_or("");
+    if kind == "rateLimit" {
+        return Error::Server {
+            message: "the JMAP server asked Hyperbox to wait".into(),
+            retry_after: None,
+        };
+    }
+    from_method(method, refusal)
+}
+
 /// A JMAP error type with its `urn:ietf:params:jmap:error:` prefix taken off, only when it is
 /// a plain name: it is shown, so it holds nothing the server chose freely.
 fn plain(kind: &str) -> Option<&str> {
